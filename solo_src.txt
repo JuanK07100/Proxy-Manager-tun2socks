@@ -1,0 +1,4643 @@
+===== src/main.rs (2708 líneas) =====
+#!/usr/bin/env rust
+// Gestor unificado SOCKS5 + tun2socks + hotspot Wi-Fi / Ethernet para Fedora/Linux.
+// Traduccion a Rust de proxy-manager-v2.sh con correcciones.
+
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zip::ZipArchive;
+
+mod gui;
+
+// ========================= CONFIGURACION =========================
+const DEFAULT_PROXY_IP: &str = "10.221.171.82";
+const PROXY_PORT: u16 = 1080;
+
+const TUN: &str = "tun0";
+const METRIC: u32 = 1;
+const TUN_ADDRESS: &str = "198.18.0.1/15";
+
+const HOTSPOT_CONN: &str = "Proxy-Hotspot";
+const HOTSPOT_IFACE: &str = "wlp4s0";
+const HOTSPOT_SSID: &str = "P51-Proxy";
+const HOTSPOT_NETWORK: &str = "10.42.0.0/24";
+
+const ETHERNET_CONN: &str = "Proxy-Ethernet";
+const ETHERNET_IFACE: &str = "enp0s25";
+const ETHERNET_ADDRESS: &str = "192.168.1.2/24";
+const ETHERNET_NETWORK: &str = "192.168.1.0/24";
+const ETHERNET_DHCP_RANGE: &str = "192.168.1.117,192.168.1.254";
+
+const STATE: &str = "/run/proxy-toggle.state";
+const PIDFILE: &str = "/run/proxy-toggle.pid";
+const LOG: &str = "/tmp/proxy-toggle.log";
+const SAVED_IP: &str = "/etc/proxy-toggle-ip";
+const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
+const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
+const KILLSWITCH_TABLE: &str = "p51_proxy_guard";
+const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
+const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
+
+const TUN2SOCKS_VERSION: &str = "v2.7.0";
+const TUN2SOCKS_ASSET: &str = "tun2socks-linux-amd64.zip";
+const TUN2SOCKS_SHA256: &str = "a612baa287a3b6de6221f74fd02b442a50888508227ecf51e1288a5ccbb77381";
+const TUN2SOCKS_URL: &str =
+    "https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-linux-amd64.zip";
+const CONFIG_FILE: &str = "/etc/proxy-manager.conf";
+// =================================================================
+
+#[derive(Clone)]
+struct Config {
+    proxy_ip: String,
+    proxy_port: u16,
+    proxy_user: String,
+    proxy_pass: String,
+    tun2socks: String,
+    socks: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            proxy_ip: DEFAULT_PROXY_IP.to_string(),
+            proxy_port: PROXY_PORT,
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            tun2socks: TUN2SOCKS_DEFAULT.to_string(),
+            socks: String::new(),
+        }
+    }
+}
+
+struct ProxyState {
+    ip: String,
+    upstream_iface: String,
+    upstream_gw: String,
+    ipv6: String,
+    route_added: String,
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ------------------------- Utilidades -------------------------
+fn out_text(o: Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn ok_cmd(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn text_cmd(cmd: &str, args: &[&str]) -> String {
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .map(out_text)
+        .unwrap_or_default()
+}
+
+fn is_executable(p: &Path) -> bool {
+    fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return if is_executable(&p) { Some(p) } else { None };
+    }
+    let path = env::var_os("PATH")?;
+    for dir in env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn command_exists(name: &str) -> bool {
+    find_in_path(name).is_some()
+}
+
+fn read_line(prompt: &str) -> Option<String> {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    match io::stdin().read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s.trim_end_matches(['\n', '\r']).to_string()),
+    }
+}
+
+fn pausa() {
+    println!();
+    let _ = read_line("Presiona Enter para continuar...");
+}
+
+fn validar_ip(s: &str) -> bool {
+    Ipv4Addr::from_str(s).is_ok()
+}
+
+fn valid_iface(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn load_config(cfg: &mut Config) {
+    let content = match fs::read_to_string(CONFIG_FILE) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = match line.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let v = v.trim();
+        match k.trim() {
+            "proxy_ip" => {
+                if validar_ip(v) {
+                    cfg.proxy_ip = v.to_string();
+                }
+            }
+            "proxy_port" => {
+                if let Ok(p) = v.parse::<u16>() {
+                    if p >= 1 {
+                        cfg.proxy_port = p;
+                    }
+                }
+            }
+            "proxy_user" => cfg.proxy_user = percent_decode(v),
+            "proxy_pass" => cfg.proxy_pass = percent_decode(v),
+            _ => {}
+        }
+    }
+}
+
+fn save_config(cfg: &Config) -> io::Result<()> {
+    let content = format!(
+        "proxy_ip={}\nproxy_port={}\nproxy_user={}\nproxy_pass={}\n",
+        cfg.proxy_ip,
+        cfg.proxy_port,
+        percent_encode(&cfg.proxy_user),
+        percent_encode(&cfg.proxy_pass)
+    );
+    write_private(CONFIG_FILE, &content)
+}
+
+fn actualizar_proxy(cfg: &mut Config) {
+    if !cfg.proxy_user.is_empty() {
+        cfg.socks = format!(
+            "socks5://{}:{}@{}:{}",
+            percent_encode(&cfg.proxy_user),
+            percent_encode(&cfg.proxy_pass),
+            cfg.proxy_ip,
+            cfg.proxy_port
+        );
+    } else {
+        cfg.socks = format!("socks5://{}:{}", cfg.proxy_ip, cfg.proxy_port);
+    }
+}
+
+fn buscar_tun2socks(cfg: &mut Config) -> bool {
+    if is_executable(Path::new(&cfg.tun2socks)) {
+        return true;
+    }
+    if let Some(found) = find_in_path("tun2socks") {
+        cfg.tun2socks = found.to_string_lossy().into_owned();
+        return true;
+    }
+    false
+}
+
+fn write_private(path: &str, content: &str) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(content.as_bytes())
+}
+
+fn read_first_line(path: &str) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+}
+
+fn proxy_state_read() -> Option<ProxyState> {
+    let content = fs::read_to_string(STATE).ok()?;
+    let mut it = content.split_whitespace();
+    let ip = it.next()?.to_string();
+    let iface = it.next()?.to_string();
+    if ip.is_empty() || iface.is_empty() {
+        return None;
+    }
+    let gw_raw = it.next().unwrap_or("-");
+    let gw = if gw_raw == "-" { String::new() } else { gw_raw.to_string() };
+    let ipv6 = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
+    let route_added = it.next().filter(|s| !s.is_empty()).unwrap_or("1").to_string();
+    Some(ProxyState {
+        ip,
+        upstream_iface: iface,
+        upstream_gw: gw,
+        ipv6,
+        route_added,
+    })
+}
+
+fn proc_start_ticks(pid: i32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let idx = stat.rfind(") ")?;
+    let tail = &stat[idx + 2..];
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return None;
+    }
+    Some(fields[19].to_string())
+}
+
+fn pidfile_matches_process(cfg: &Config) -> bool {
+    let content = match fs::read_to_string(PIDFILE) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let mut it = content.split_whitespace();
+    let pid_s = match it.next() {
+        Some(s) => s,
+        None => return false,
+    };
+    let saved_start = it.next().unwrap_or("");
+    let pid: i32 = match pid_s.parse() {
+        Ok(p) if p > 0 => p,
+        _ => return false,
+    };
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let exe = match fs::read_link(format!("/proc/{}/exe", pid)) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let expected = match fs::canonicalize(&cfg.tun2socks) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if exe != expected {
+        return false;
+    }
+    let cmdline = match fs::read(format!("/proc/{}/cmdline", pid)) {
+        Ok(b) => String::from_utf8_lossy(&b).replace('\0', " "),
+        Err(_) => return false,
+    };
+    if !cmdline.contains(&format!("--device {}", TUN)) || !cmdline.contains("--proxy") {
+        return false;
+    }
+    if !saved_start.is_empty() {
+        match proc_start_ticks(pid) {
+            Some(actual) if actual == saved_start => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn iface_is_up(iface: &str) -> bool {
+    let o = match Command::new("ip").args(["link", "show", iface]).output() {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    let s = out_text(o);
+    let flags = s
+        .split_once('<')
+        .and_then(|(_, r)| r.split_once('>'))
+        .map(|(f, _)| f)
+        .unwrap_or("");
+    flags.split(',').any(|f| f == "UP")
+}
+
+fn proxy_activo(cfg: &Config) -> bool {
+    if !Path::new(STATE).is_file() || !Path::new(PIDFILE).is_file() {
+        return false;
+    }
+    pidfile_matches_process(cfg) && iface_is_up(TUN)
+}
+
+fn token_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let mut it = s.split_whitespace();
+    while let Some(t) = it.next() {
+        if t == key {
+            return it.next();
+        }
+    }
+    None
+}
+
+fn ruta_por_tunel() -> bool {
+    let o = Command::new("ip")
+        .args(["-4", "route", "get", "1.1.1.1"])
+        .output();
+    let s = match o {
+        Ok(o) => out_text(o),
+        Err(_) => return false,
+    };
+    let line = s.lines().next().unwrap_or("");
+    token_after(line, "dev") == Some(TUN)
+}
+
+fn killswitch_table_existe() -> bool {
+    ok_cmd("nft", &["list", "table", "inet", KILLSWITCH_TABLE])
+}
+
+fn killswitch_activo() -> bool {
+    let o = Command::new("nft")
+        .args(["list", "table", "inet", KILLSWITCH_TABLE])
+        .output();
+    let rules = match o {
+        Ok(o) => out_text(o),
+        Err(_) => return false,
+    };
+    rules.contains("chain output_guard")
+        && rules.contains("chain forward_guard")
+        && rules.contains("meta nfproto ipv6")
+        && rules.contains(&format!("oifname \"{}\"", TUN))
+        && rules.contains(&format!("iifname \"{}\"", ETHERNET_IFACE))
+        && rules.contains(ETHERNET_NETWORK)
+}
+
+fn nmcli_active_connections() -> Vec<(String, String)> {
+    let o = match Command::new("nmcli")
+        .args(["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let s = out_text(o);
+    let mut list = Vec::new();
+    for line in s.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, dev)) = line.split_once(':') {
+            list.push((name.to_string(), dev.to_string()));
+        } else {
+            list.push((line.to_string(), String::new()));
+        }
+    }
+    list
+}
+
+fn connection_activa(conn: &str) -> bool {
+    nmcli_active_connections().iter().any(|(n, _)| n == conn)
+}
+
+fn connection_en_interfaz(conn: &str, iface: &str) -> bool {
+    nmcli_active_connections()
+        .iter()
+        .any(|(n, d)| n == conn && d == iface)
+}
+
+fn hotspot_activo() -> bool {
+    connection_activa(HOTSPOT_CONN)
+}
+
+fn hotspot_en_interfaz_correcta() -> bool {
+    connection_en_interfaz(HOTSPOT_CONN, HOTSPOT_IFACE)
+}
+
+fn ethernet_activo() -> bool {
+    connection_activa(ETHERNET_CONN)
+}
+
+fn ethernet_en_interfaz_correcta() -> bool {
+    connection_en_interfaz(ETHERNET_CONN, ETHERNET_IFACE)
+}
+
+fn probar_proxy_tcp(cfg: &Config) -> bool {
+    let ip = match Ipv4Addr::from_str(&cfg.proxy_ip) {
+        Ok(ip) => ip,
+        Err(_) => return false,
+    };
+    let addr = SocketAddr::from((ip, cfg.proxy_port));
+    TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_ok()
+}
+
+// ------------------------- IP del proxy -------------------------
+fn cambiar_ip(cfg: &mut Config) -> bool {
+    if proxy_activo(cfg) || hotspot_activo() || ethernet_activo() {
+        println!("Desactiva primero el proxy y los modos de comparticion antes de cambiar la IP.");
+        return false;
+    }
+    println!("IP actual del proxy: {}", cfg.proxy_ip);
+    let nueva_ip = match read_line("Nueva IP: ") {
+        Some(s) => s.trim().to_string(),
+        None => return false,
+    };
+    if !validar_ip(&nueva_ip) {
+        println!("Direccion IPv4 no valida.");
+        return false;
+    }
+    cfg.proxy_ip = nueva_ip;
+    actualizar_proxy(cfg);
+    println!("IP actualizada: {}", cfg.proxy_ip);
+    true
+}
+
+fn guardar_ip(cfg: &Config) -> bool {
+    if !validar_ip(&cfg.proxy_ip) {
+        println!("La IP actual no es valida.");
+        return false;
+    }
+    if let Err(e) = write_private(SAVED_IP, &format!("{}\n", cfg.proxy_ip)) {
+        println!("No se pudo guardar la IP: {}", e);
+        return false;
+    }
+    if let Err(e) = save_config(cfg) {
+        println!("No se pudo guardar la configuracion: {}", e);
+        return false;
+    }
+    println!("IP guardada: {}", cfg.proxy_ip);
+    true
+}
+
+fn cargar_ip(cfg: &mut Config) -> bool {
+    if !Path::new(SAVED_IP).is_file() {
+        println!("No hay ninguna IP guardada.");
+        return false;
+    }
+    if proxy_activo(cfg) || hotspot_activo() || ethernet_activo() {
+        println!("Desactiva primero el proxy y los modos de comparticion antes de cambiar la IP.");
+        return false;
+    }
+    let nueva_ip = read_first_line(SAVED_IP).unwrap_or_default();
+    if !validar_ip(&nueva_ip) {
+        println!("La IP guardada no es valida.");
+        return false;
+    }
+    cfg.proxy_ip = nueva_ip;
+    actualizar_proxy(cfg);
+    if let Err(e) = save_config(cfg) {
+        println!("No se pudo guardar la configuracion: {}", e);
+        return false;
+    }
+    println!("IP cargada: {}", cfg.proxy_ip);
+    true
+}
+
+fn borrar_ip() -> bool {
+    if !Path::new(SAVED_IP).is_file() {
+        println!("No hay ninguna IP guardada.");
+        return false;
+    }
+    if let Err(e) = fs::remove_file(SAVED_IP) {
+        println!("No se pudo eliminar la IP guardada: {}", e);
+        return false;
+    }
+    println!("IP guardada eliminada.");
+    true
+}
+
+// ------------------------- Kill switch global -------------------------
+const NFT_TEMPLATE: &str = r##" table inet @TABLE@ {
+     chain output_guard {
+         type filter hook output priority -5; policy accept;
+         oifname "lo" counter accept
+         meta nfproto ipv6 counter drop
+         oifname "@TUN@" counter accept
+
+         # Respuestas/administracion en la LAN del hotspot Wi-Fi.
+         oifname "@HOTSPOT_IFACE@" ip daddr @HOTSPOT_NETWORK@ counter accept
+         oifname "@HOTSPOT_IFACE@" udp sport 67 udp dport 68 counter accept
+
+         # Respuestas DHCP/DNS y administracion en la LAN Ethernet.
+         oifname "@ETHERNET_IFACE@" ip daddr @ETHERNET_NETWORK@ counter accept
+         oifname "@ETHERNET_IFACE@" udp sport 67 udp dport 68 counter accept
+         # DHCP cliente, necesario si se restaura el perfil Ethernet normal.
+         oifname "@ETHERNET_IFACE@" udp sport 68 udp dport 67 counter accept
+
+         # El unico trafico externo permitido al host es el socket SOCKS5
+         # por su interfaz upstream y la renovacion DHCPv4 de esa interfaz.
+         oifname "@UPSTREAM@" ip daddr @PROXY_IP@ tcp dport @PROXY_PORT@ counter accept
+         oifname "@UPSTREAM@" ip daddr @PROXY_IP@ udp dport @PROXY_PORT@ counter accept
+         oifname "@UPSTREAM@" udp sport 68 udp dport 67 counter accept
+         counter drop
+     }
+     chain forward_guard {
+         type filter hook forward priority -5; policy accept;
+
+         # Clientes del hotspot Wi-Fi: solo IPv4 de la subred esperada hacia tun0.
+         iifname "@HOTSPOT_IFACE@" meta nfproto ipv6 counter drop
+         iifname "@HOTSPOT_IFACE@" ip saddr != @HOTSPOT_NETWORK@ counter drop
+         iifname "@HOTSPOT_IFACE@" oifname "@TUN@" counter accept
+         iifname "@HOTSPOT_IFACE@" counter drop
+
+         # Clientes conectados al Askey: solo IPv4 de la LAN hacia tun0.
+         iifname "@ETHERNET_IFACE@" meta nfproto ipv6 counter drop
+         iifname "@ETHERNET_IFACE@" ip saddr != @ETHERNET_NETWORK@ counter drop
+         iifname "@ETHERNET_IFACE@" oifname "@TUN@" counter accept
+         iifname "@ETHERNET_IFACE@" counter drop
+     }
+ }
+"##;
+
+fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) -> bool {
+    if !command_exists("nft") {
+        println!("No se encuentra nftables.");
+        return false;
+    }
+    if !valid_iface(upstream_iface) {
+        println!("Interfaz upstream no valida.");
+        return false;
+    }
+    if !valid_iface(HOTSPOT_IFACE) {
+        println!("Interfaz hotspot no valida.");
+        return false;
+    }
+    if !valid_iface(ETHERNET_IFACE) {
+        println!("Interfaz Ethernet no valida.");
+        return false;
+    }
+    if !validar_ip(proxy_ip) {
+        println!("IP SOCKS5 no valida para el kill switch.");
+        return false;
+    }
+    if proxy_port == 0 {
+        println!("Puerto SOCKS5 no valido para el kill switch.");
+        return false;
+    }
+
+    let mut batch = String::new();
+    if killswitch_table_existe() {
+        batch.push_str(&format!("delete table inet {}\n", KILLSWITCH_TABLE));
+    }
+    batch.push_str(
+        &NFT_TEMPLATE
+            .replace("@TABLE@", KILLSWITCH_TABLE)
+            .replace("@TUN@", TUN)
+            .replace("@HOTSPOT_IFACE@", HOTSPOT_IFACE)
+            .replace("@HOTSPOT_NETWORK@", HOTSPOT_NETWORK)
+            .replace("@ETHERNET_IFACE@", ETHERNET_IFACE)
+            .replace("@ETHERNET_NETWORK@", ETHERNET_NETWORK)
+            .replace("@UPSTREAM@", upstream_iface)
+            .replace("@PROXY_IP@", proxy_ip)
+            .replace("@PROXY_PORT@", &proxy_port.to_string()),
+    );
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = PathBuf::from(format!(
+        "/run/proxy-manager-nft-{}-{}.nft",
+        std::process::id(),
+        nanos
+    ));
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(batch.as_bytes()));
+    if let Err(e) = write_res {
+        println!("No se pudo preparar el batch de nftables: {}", e);
+        return false;
+    }
+    let ok = Command::new("nft")
+        .arg("-f")
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = fs::remove_file(&path);
+    if !ok {
+        println!("No se pudo instalar el kill switch nftables.");
+        return false;
+    }
+    true
+}
+
+fn quitar_killswitch() -> bool {
+    if killswitch_table_existe() {
+        let ok = Command::new("nft")
+            .args(["delete", "table", "inet", KILLSWITCH_TABLE])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            println!("No se pudo eliminar la tabla {}.", KILLSWITCH_TABLE);
+            return false;
+        }
+    }
+    true
+}
+
+fn configurar_dns_tunel() -> bool {
+    if !command_exists("resolvectl") || !ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+        println!("systemd-resolved/resolvectl no esta activo; no se puede garantizar la configuracion DNS.");
+        return false;
+    }
+    if !ok_cmd("resolvectl", &["dns", TUN, "1.1.1.1", "8.8.8.8"]) {
+        return false;
+    }
+    if !ok_cmd("resolvectl", &["domain", TUN, "~."]) {
+        return false;
+    }
+    let _ = ok_cmd("resolvectl", &["default-route", TUN, "yes"]);
+    let status = text_cmd("resolvectl", &["status", TUN]);
+    status.contains("1.1.1.1")
+}
+
+fn restaurar_dns() {
+    if command_exists("resolvectl") && ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+        let _ = Command::new("resolvectl")
+            .args(["revert", TUN])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+// ------------------------- Proxy tun2socks -------------------------
+fn activar_proxy(cfg: &mut Config) -> bool {
+    actualizar_proxy(cfg);
+    if proxy_activo(cfg) {
+        println!("El proxy ya esta activo.");
+        if !killswitch_activo() {
+            let st = match proxy_state_read() {
+                Some(s) => s,
+                None => {
+                    println!("Estado de proxy incompleto; no se modifica.");
+                    return false;
+                }
+            };
+            println!("Reinstalando la proteccion global que faltaba...");
+            if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
+                return false;
+            }
+        }
+        if !ruta_por_tunel() {
+            println!("Reparando la ruta IPv4 predeterminada...");
+            let ok = Command::new("ip")
+                .args(["-4", "route", "replace", "default", "dev", TUN, "metric"])
+                .arg(METRIC.to_string())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        if !configurar_dns_tunel() {
+            println!("No se pudo verificar DNS. Mantengo el kill switch activo.");
+            return false;
+        }
+        println!("Proxy y proteccion global verificados.");
+        return true;
+    }
+
+    if hotspot_activo() || ethernet_activo() {
+        println!("Desactiva primero el modo de comparticion activo antes de iniciar el proxy.");
+        println!("Asi se evita que los clientes compartan una conexion directa durante el cambio.");
+        return false;
+    }
+
+    if Path::new(STATE).is_file() || Path::new(PIDFILE).is_file() || killswitch_table_existe() {
+        println!("Se encontraron restos de una sesion anterior. Limpiando antes de iniciar...");
+        if !desactivar_proxy(cfg) {
+            return false;
+        }
+    }
+
+    if !buscar_tun2socks(cfg) {
+        println!("No encuentro tun2socks. Utiliza la opcion 11 para instalarlo.");
+        return false;
+    }
+    actualizar_proxy(cfg);
+    if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
+        println!("IP o puerto SOCKS5 no valido.");
+        return false;
+    }
+
+    let route_out = Command::new("ip")
+        .args(["-4", "route", "get"])
+        .arg(&cfg.proxy_ip)
+        .output();
+    let ruta = route_out.map(out_text).unwrap_or_default();
+    let first_line = ruta.lines().next().unwrap_or("");
+    let iface = token_after(first_line, "dev").unwrap_or("").to_string();
+    let gw = token_after(first_line, "via").unwrap_or("").to_string();
+    if iface.is_empty() || iface == TUN {
+        println!("No se pudo detectar la interfaz fisica para llegar al SOCKS5.");
+        println!("Ruta: {}", if first_line.is_empty() { "ninguna" } else { first_line });
+        return false;
+    }
+
+    if !probar_proxy_tcp(cfg) {
+        println!(
+            "No se puede abrir TCP hacia {}:{} por la ruta actual.",
+            cfg.proxy_ip, cfg.proxy_port
+        );
+        println!("Comprueba el tethering USB y la direccion del servidor SOCKS5.");
+        return false;
+    }
+
+    if Command::new("ip")
+        .args(["link", "show", TUN])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        println!("La interfaz {} ya existe sin una sesion registrada. No se modificara.", TUN);
+        return false;
+    }
+
+    let mut ruta_agregada = 0;
+    let exact = Command::new("ip")
+        .args(["-4", "route", "show", "exact"])
+        .arg(format!("{}/32", cfg.proxy_ip))
+        .output();
+    let exact_present = exact
+        .map(|o| o.status.success() && !out_text(o).trim().is_empty())
+        .unwrap_or(false);
+    if !exact_present {
+        let ok = if !gw.is_empty() {
+            Command::new("ip")
+                .args(["-4", "route", "add"])
+                .arg(format!("{}/32", cfg.proxy_ip))
+                .args(["via", &gw, "dev", &iface])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            Command::new("ip")
+                .args(["-4", "route", "add"])
+                .arg(format!("{}/32", cfg.proxy_ip))
+                .args(["dev", &iface, "scope", "link"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if !ok {
+            return false;
+        }
+        ruta_agregada = 1;
+    }
+
+    let add_link = Command::new("ip")
+        .args(["tuntap", "add", "dev", TUN, "mode", "tun"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !add_link {
+        if ruta_agregada == 1 {
+            let _ = Command::new("ip")
+                .args(["-4", "route", "del"])
+                .arg(format!("{}/32", cfg.proxy_ip))
+                .status();
+        }
+        return false;
+    }
+
+    let addr_ok = Command::new("ip")
+        .args(["addr", "add", TUN_ADDRESS, "dev", TUN])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let link_up = addr_ok
+        && Command::new("ip")
+            .args(["link", "set", TUN, "up"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if !link_up {
+        let _ = Command::new("ip").args(["link", "del", TUN]).status();
+        if ruta_agregada == 1 {
+            let _ = Command::new("ip")
+                .args(["-4", "route", "del"])
+                .arg(format!("{}/32", cfg.proxy_ip))
+                .status();
+        }
+        return false;
+    }
+
+    let ipv6 = if Command::new("ip")
+        .args(["-6", "route", "show", "default"])
+        .output()
+        .map(|o| !out_text(o).trim().is_empty())
+        .unwrap_or(false)
+    {
+        1
+    } else {
+        0
+    };
+    let gw_state = if gw.is_empty() { "-" } else { gw.as_str() };
+    if let Err(e) = write_private(
+        STATE,
+        &format!(
+            "{} {} {} {} {}\n",
+            cfg.proxy_ip, iface, gw_state, ipv6, ruta_agregada
+        ),
+    ) {
+        println!("No se pudo escribir el estado: {}", e);
+        let _ = Command::new("ip").args(["link", "del", TUN]).status();
+        if ruta_agregada == 1 {
+            let _ = Command::new("ip")
+                .args(["-4", "route", "del"])
+                .arg(format!("{}/32", cfg.proxy_ip))
+                .status();
+        }
+        return false;
+    }
+
+    let log = match OpenOptions::new().create(true).append(true).open(LOG) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("No se pudo abrir {}: {}", LOG, e);
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            println!("No se pudo abrir {}: {}", LOG, e);
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    let mut cmd = Command::new(&cfg.tun2socks);
+    cmd.args([
+        "--device",
+        TUN,
+        "--proxy",
+        &cfg.socks,
+        "--interface",
+        &iface,
+        "--udp-timeout",
+        "60s",
+        "--loglevel",
+        "info",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log))
+    .stderr(Stdio::from(log_err));
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("No se pudo iniciar tun2socks: {}", e);
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    let pid = child.id() as i32;
+    // Recolector en segundo plano para evitar procesos zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let start_ticks = match proc_start_ticks(pid) {
+        Some(t) => t,
+        None => {
+            println!("tun2socks no permanecio ejecutandose. Revisa {}", LOG);
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    if let Err(e) = write_private(PIDFILE, &format!("{} {}\n", pid, start_ticks)) {
+        println!("No se pudo escribir el PID: {}", e);
+        desactivar_proxy(cfg);
+        return false;
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    if !pidfile_matches_process(cfg) {
+        println!("No se pudo validar el proceso tun2socks. Revisa {}", LOG);
+        desactivar_proxy(cfg);
+        return false;
+    }
+
+    // La proteccion se instala ANTES de cambiar la ruta por defecto.
+    if !instalar_killswitch(&iface, &cfg.proxy_ip, cfg.proxy_port) {
+        println!("No se activa el proxy sin proteccion global.");
+        desactivar_proxy(cfg);
+        return false;
+    }
+
+    let default_ok = Command::new("ip")
+        .args(["-4", "route", "add", "default", "dev", TUN, "metric"])
+        .arg(METRIC.to_string())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !default_ok {
+        println!("No se pudo establecer la ruta IPv4 por {}.", TUN);
+        desactivar_proxy(cfg);
+        return false;
+    }
+
+    if !configurar_dns_tunel() {
+        println!("No se pudo aplicar/verificar DNS. Se revierte la activacion.");
+        desactivar_proxy(cfg);
+        return false;
+    }
+
+    if !ruta_por_tunel() {
+        println!("La ruta IPv4 no utiliza {}. Se revierte la activacion.", TUN);
+        desactivar_proxy(cfg);
+        return false;
+    }
+
+    println!();
+    println!("PROXY SOCKS5 ACTIVADO CON PROTECCION GLOBAL.");
+    println!("Servidor: {}:{}", cfg.proxy_ip, cfg.proxy_port);
+    println!("Interfaz fisica: {}", iface);
+    println!("Tunel: {}", TUN);
+    println!("Kill switch: Fedora + hotspot Wi-Fi + Ethernet");
+    println!("IPv6: bloqueado fuera del loopback mientras el proxy este activo");
+    println!("DNS: 1.1.1.1 / 8.8.8.8 por {}", TUN);
+    println!("Log: {}", LOG);
+    true
+}
+
+fn detener_proceso_tun2socks(cfg: &Config) -> bool {
+    if !Path::new(PIDFILE).is_file() {
+        return true;
+    }
+    let content = fs::read_to_string(PIDFILE).unwrap_or_default();
+    let pid_s = content.split_whitespace().next().unwrap_or("");
+    let pid: i32 = match pid_s.parse() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            println!("PIDFILE invalido; no se enviaran senales a ningun proceso.");
+            return false;
+        }
+    };
+    if pidfile_matches_process(cfg) {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        for _ in 0..20 {
+            if !pidfile_matches_process(cfg) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Revalidar identidad y starttime inmediatamente antes de SIGKILL.
+        if pidfile_matches_process(cfg) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    } else {
+        println!("El PID guardado ya no corresponde al ejecutable tun2socks; no se mata.");
+    }
+    true
+}
+
+fn desactivar_proxy(cfg: &mut Config) -> bool {
+    // Primero se detienen ambos modos de comparticion; el kill switch permanece
+    // instalado hasta retirar tun0 y sus rutas.
+    if hotspot_activo() || Path::new(HOTSPOT_STATE).is_file() {
+        if !desactivar_hotspot() {
+            println!("No se continua: el hotspot no pudo apagarse/restaurarse con seguridad.");
+            return false;
+        }
+    }
+    if ethernet_activo() || Path::new(ETHERNET_STATE).is_file() {
+        if !desactivar_ethernet() {
+            println!("No se continua: el modo Ethernet no pudo apagarse/restaurarse con seguridad.");
+            return false;
+        }
+    }
+
+    if !Path::new(STATE).is_file() && !Path::new(PIDFILE).is_file() {
+        if killswitch_table_existe() {
+            println!("No hay sesion tun2socks, pero existe una tabla kill switch residual.");
+            if !quitar_killswitch() {
+                return false;
+            }
+        } else {
+            println!("El proxy ya esta desactivado.");
+        }
+        return true;
+    }
+
+    let mut ip_guardada = String::new();
+    let mut iface = String::new();
+    let mut gw = String::new();
+    let mut ruta_agregada = "1".to_string();
+    if let Some(st) = proxy_state_read() {
+        ip_guardada = st.ip;
+        iface = st.upstream_iface;
+        gw = st.upstream_gw;
+        let _ = st.ipv6;
+        ruta_agregada = st.route_added;
+    } else if Path::new(STATE).is_file() {
+        println!("El archivo de estado esta incompleto; se hara limpieza conservadora.");
+    }
+
+    // Mantener el kill switch hasta que se hayan retirado tun0 y sus rutas.
+    let _ = Command::new("ip")
+        .args(["-4", "route", "del", "default", "dev", TUN, "metric"])
+        .arg(METRIC.to_string())
+        .status();
+    let _ = Command::new("ip")
+        .args(["-6", "route", "del", "default", "dev", TUN, "metric"])
+        .arg(METRIC.to_string())
+        .status();
+    restaurar_dns();
+    let _ = detener_proceso_tun2socks(cfg);
+
+    if ruta_agregada == "1" && !ip_guardada.is_empty() {
+        if !gw.is_empty() && !iface.is_empty() {
+            let _ = Command::new("ip")
+                .args(["-4", "route", "del"])
+                .arg(format!("{}/32", ip_guardada))
+                .args(["via", &gw, "dev", &iface])
+                .status();
+        } else if !iface.is_empty() {
+            let _ = Command::new("ip")
+                .args(["-4", "route", "del"])
+                .arg(format!("{}/32", ip_guardada))
+                .args(["dev", &iface])
+                .status();
+        }
+    }
+
+    let _ = Command::new("ip").args(["link", "del", TUN]).status();
+    let _ = fs::remove_file(PIDFILE);
+    let _ = fs::remove_file(STATE);
+
+    // La red normal se restaura al final, retirando el guard tras la limpieza.
+    if !quitar_killswitch() {
+        println!("ATENCION: se conserva el kill switch porque no se pudo retirar.");
+        println!(
+            "La conectividad normal podria seguir bloqueada; revisa nft list table inet {}.",
+            KILLSWITCH_TABLE
+        );
+        return false;
+    }
+
+    println!("Proxy DESACTIVADO.");
+    println!("DNS revertido; tunel y rutas retirados.");
+    println!("Conexion normal restaurada; kill switch desactivado por solicitud.");
+    true
+}
+
+// ------------------------- Hotspot -------------------------
+fn nmcli_get(conn: &str, field: &str) -> String {
+    let o = Command::new("nmcli")
+        .args(["-g", field, "connection", "show", conn])
+        .output();
+    o.map(|o| out_text(o).trim().to_string()).unwrap_or_default()
+}
+
+fn check_perfil_hotspot() -> Result<(), String> {
+    if !ok_cmd("nmcli", &["connection", "show", HOTSPOT_CONN]) {
+        return Err(format!("No existe el perfil NetworkManager '{}'.", HOTSPOT_CONN));
+    }
+    let iface = nmcli_get(HOTSPOT_CONN, "connection.interface-name");
+    let mode = nmcli_get(HOTSPOT_CONN, "802-11-wireless.mode");
+    let ipv4 = nmcli_get(HOTSPOT_CONN, "ipv4.method");
+    let ipv6 = nmcli_get(HOTSPOT_CONN, "ipv6.method");
+    if !iface.is_empty() && iface != HOTSPOT_IFACE {
+        return Err(format!(
+            "El perfil usa '{}', pero HOTSPOT_IFACE esta configurada como '{}'.",
+            iface, HOTSPOT_IFACE
+        ));
+    }
+    if mode != "ap" {
+        return Err("El perfil no esta configurado en modo AP.".to_string());
+    }
+    if ipv4 != "shared" {
+        return Err("El perfil debe utilizar ipv4.method shared.".to_string());
+    }
+    if ipv6 != "disabled" {
+        return Err(format!(
+            "El perfil debe tener ipv6.method disabled. Corrigelo con: sudo nmcli connection modify '{}' ipv6.method disabled",
+            HOTSPOT_CONN
+        ));
+    }
+    Ok(())
+}
+
+fn validar_perfil_hotspot() -> bool {
+    match check_perfil_hotspot() {
+        Ok(()) => true,
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
+}
+
+fn normalize_dhcp_range(s: &str) -> String {
+    s.split(',')
+        .map(|p| p.trim())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn check_perfil_ethernet() -> Result<(), String> {
+    if !ok_cmd("nmcli", &["connection", "show", ETHERNET_CONN]) {
+        return Err(format!(
+            "No existe el perfil NetworkManager '{}'.",
+            ETHERNET_CONN
+        ));
+    }
+    let iface = nmcli_get(ETHERNET_CONN, "connection.interface-name");
+    let method = nmcli_get(ETHERNET_CONN, "ipv4.method");
+    let addresses = nmcli_get(ETHERNET_CONN, "ipv4.addresses");
+    let dhcp_range = nmcli_get(ETHERNET_CONN, "ipv4.shared-dhcp-range");
+    let ipv6 = nmcli_get(ETHERNET_CONN, "ipv6.method");
+    let never_default = nmcli_get(ETHERNET_CONN, "ipv4.never-default");
+    let autoconnect = nmcli_get(ETHERNET_CONN, "connection.autoconnect");
+
+    if !iface.is_empty() && iface != ETHERNET_IFACE {
+        return Err(format!(
+            "El perfil '{}' esta ligado a '{}', no a '{}'.",
+            ETHERNET_CONN, iface, ETHERNET_IFACE
+        ));
+    }
+    if method != "shared" {
+        return Err("El perfil Ethernet debe usar ipv4.method shared.".to_string());
+    }
+    if addresses != ETHERNET_ADDRESS {
+        return Err(format!(
+            "Direccion incorrecta en {}: '{}' (esperada: {}).",
+            ETHERNET_CONN, addresses, ETHERNET_ADDRESS
+        ));
+    }
+    if normalize_dhcp_range(&dhcp_range) != normalize_dhcp_range(ETHERNET_DHCP_RANGE) {
+        return Err(format!(
+            "Rango DHCP incorrecto: '{}' (esperado: {}).",
+            dhcp_range, ETHERNET_DHCP_RANGE
+        ));
+    }
+    if ipv6 != "disabled" {
+        return Err("El perfil Ethernet debe tener IPv6 desactivado.".to_string());
+    }
+    if autoconnect != "no" {
+        return Err("El perfil debe mantener connection.autoconnect=no para evitar compartir sin el kill switch.".to_string());
+    }
+    match never_default.as_str() {
+        "yes" | "si" | "sí" | "true" | "1" => Ok(()),
+        _ => Err("El perfil debe tener ipv4.never-default=yes.".to_string()),
+    }
+}
+
+fn validar_perfil_ethernet() -> bool {
+    match check_perfil_ethernet() {
+        Ok(()) => true,
+        Err(e) => {
+            println!("{}", e);
+            if e.contains("No existe") {
+                println!("Crealo con la configuracion indicada antes de activar este modo.");
+            }
+            false
+        }
+    }
+}
+
+fn sysctl_get_ip_forward() -> String {
+    let v = text_cmd("sysctl", &["-n", "net.ipv4.ip_forward"]).trim().to_string();
+    if v == "0" || v == "1" { v } else { "0".to_string() }
+}
+
+fn sysctl_set_ip_forward(value: &str) -> bool {
+    Command::new("sysctl")
+        .arg("-w")
+        .arg(format!("net.ipv4.ip_forward={}", value))
+        .stdout(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn activar_hotspot(cfg: &mut Config) -> bool {
+    if ethernet_activo() {
+        println!("Desactiva primero el modo Ethernet antes de activar el hotspot Wi-Fi.");
+        return false;
+    }
+    if !proxy_activo(cfg) || !ruta_por_tunel() {
+        println!("No se puede activar el hotspot: primero activa y verifica tun2socks.");
+        return false;
+    }
+    if !killswitch_activo() {
+        let st = match proxy_state_read() {
+            Some(s) => s,
+            None => {
+                println!("No se puede recuperar el estado upstream del proxy.");
+                return false;
+            }
+        };
+        if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
+            return false;
+        }
+    }
+    if !validar_perfil_hotspot() {
+        return false;
+    }
+
+    if hotspot_activo() {
+        if !hotspot_en_interfaz_correcta() {
+            println!("El perfil esta activo, pero no aparece sobre {}.", HOTSPOT_IFACE);
+            return false;
+        }
+        println!("El hotspot ya esta activo y protegido por el kill switch global.");
+        return true;
+    }
+
+    let ip_forward_previo = sysctl_get_ip_forward();
+    if let Err(e) = write_private(HOTSPOT_STATE, &format!("{}\n", ip_forward_previo)) {
+        println!("No se pudo escribir el estado del hotspot: {}", e);
+        return false;
+    }
+    if !sysctl_set_ip_forward("1") {
+        let _ = fs::remove_file(HOTSPOT_STATE);
+        println!("No se pudo habilitar ip_forward.");
+        return false;
+    }
+
+    let up_ok = Command::new("nmcli")
+        .args(["connection", "up", HOTSPOT_CONN])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !up_ok {
+        println!("No se pudo activar el hotspot sin interaccion. Intentando con solicitud de clave...");
+        let ask_ok = Command::new("nmcli")
+            .args(["--ask", "connection", "up", HOTSPOT_CONN])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ask_ok {
+            let _ = sysctl_set_ip_forward(&ip_forward_previo);
+            let _ = fs::remove_file(HOTSPOT_STATE);
+            println!("No se pudo activar el hotspot. El proxy permanece protegido.");
+            return false;
+        }
+    }
+
+    if !hotspot_activo() || !hotspot_en_interfaz_correcta() {
+        println!("NetworkManager no activo el perfil en la interfaz esperada.");
+        let _ = Command::new("nmcli")
+            .args(["connection", "down", HOTSPOT_CONN])
+            .status();
+        let _ = sysctl_set_ip_forward(&ip_forward_previo);
+        let _ = fs::remove_file(HOTSPOT_STATE);
+        return false;
+    }
+
+    println!();
+    println!("HOTSPOT ACTIVADO Y PROTEGIDO.");
+    println!("SSID: {}", HOTSPOT_SSID);
+    println!("Interfaz: {}", HOTSPOT_IFACE);
+    print!("{}", text_cmd("ip", &["-br", "-4", "address", "show", HOTSPOT_IFACE]));
+    println!("Red: {}", HOTSPOT_NETWORK);
+    println!("Salida: {}", TUN);
+    println!("IPv6 de clientes: desactivado/bloqueado");
+    true
+}
+
+fn desactivar_hotspot() -> bool {
+    let estado_previo = read_first_line(HOTSPOT_STATE).unwrap_or_default();
+    if hotspot_activo() {
+        let ok = Command::new("nmcli")
+            .args(["connection", "down", HOTSPOT_CONN])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            println!("No se pudo desactivar el hotspot; se conserva la proteccion y el estado.");
+            return false;
+        }
+        println!("Hotspot desactivado.");
+    } else {
+        println!("El hotspot ya estaba desactivado (incluido apagado desde KDE).");
+    }
+
+    if estado_previo == "0" || estado_previo == "1" {
+        if !sysctl_set_ip_forward(&estado_previo) {
+            println!(
+                "No se pudo restaurar ip_forward={}. Se conserva el archivo de estado.",
+                estado_previo
+            );
+            return false;
+        }
+        let _ = fs::remove_file(HOTSPOT_STATE);
+        println!("Reenvio IPv4 restaurado a: {}", estado_previo);
+    } else if Path::new(HOTSPOT_STATE).is_file() {
+        println!("Estado de ip_forward invalido; no se modifico el valor actual.");
+        return false;
+    }
+    // El guard global NO se retira aqui.
+    true
+}
+
+fn estado_hotspot() {
+    println!("========== HOTSPOT ==========");
+    if hotspot_activo() {
+        println!("Estado: ACTIVADO");
+        if hotspot_en_interfaz_correcta() {
+            println!("Interfaz activa: {}", HOTSPOT_IFACE);
+        } else {
+            println!("ADVERTENCIA: interfaz activa distinta de la esperada.");
+        }
+    } else {
+        println!("Estado: DESACTIVADO");
+    }
+    println!("Perfil: {}", HOTSPOT_CONN);
+    println!("Interfaz configurada: {}", HOTSPOT_IFACE);
+    println!("Red esperada: {}", HOTSPOT_NETWORK);
+    if killswitch_activo() {
+        println!("Kill switch global: ACTIVADO");
+    } else {
+        println!("Kill switch global: DESACTIVADO");
+    }
+    print!(
+        "{}",
+        text_cmd(
+            "nmcli",
+            &["-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", HOTSPOT_IFACE]
+        )
+    );
+    print!(
+        "{}",
+        text_cmd("ip", &["-br", "-4", "address", "show", HOTSPOT_IFACE])
+    );
+
+    println!();
+    println!("========== CLIENTES CONECTADOS ==========");
+    if command_exists("iw") {
+        let dump = text_cmd("iw", &["dev", HOTSPOT_IFACE, "station", "dump"]);
+        let mut any = false;
+        for line in dump.lines() {
+            if line.contains("Station ")
+                || line.contains("signal:")
+                || line.contains("connected time:")
+            {
+                println!("{}", line);
+                any = true;
+            }
+        }
+        if !any {
+            println!("No se detectan clientes.");
+        }
+    } else {
+        println!("El comando iw no esta instalado.");
+    }
+
+    println!();
+    println!("========== CONCESIONES DHCP ==========");
+    let leases = format!("/var/lib/NetworkManager/dnsmasq-{}.leases", HOTSPOT_IFACE);
+    match fs::read_to_string(&leases) {
+        Ok(s) => print!("{}", s),
+        Err(_) => println!("No se encontro el archivo de concesiones DHCP."),
+    }
+}
+
+// ------------------------- Comparticion Ethernet -------------------------
+fn nmcli_device_connection(iface: &str) -> String {
+    let o = Command::new("nmcli")
+        .args(["-g", "GENERAL.CONNECTION", "device", "show", iface])
+        .output();
+    o.map(|o| out_text(o).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn restaurar_perfil_previo_ethernet(previous_connection: &str) -> bool {
+    if previous_connection.is_empty()
+        || previous_connection == "--"
+        || previous_connection == ETHERNET_CONN
+    {
+        return true;
+    }
+    let current = nmcli_device_connection(ETHERNET_IFACE);
+    if current == previous_connection {
+        return true;
+    }
+    let ok = Command::new("nmcli")
+        .args(["--wait", "8", "connection", "up", previous_connection, "ifname", ETHERNET_IFACE])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        println!("Aviso: no se pudo restaurar el perfil anterior '{}'.", previous_connection);
+        println!("Si el DHCP del Askey sigue desactivado, puede no obtener una concesion.");
+        return false;
+    }
+    true
+}
+
+fn rollback_ethernet(previous_connection: &str, ip_forward_previo: &str) {
+    let _ = Command::new("nmcli")
+        .args(["connection", "down", ETHERNET_CONN])
+        .status();
+    let _ = restaurar_perfil_previo_ethernet(previous_connection);
+    let _ = sysctl_set_ip_forward(ip_forward_previo);
+    let _ = fs::remove_file(ETHERNET_STATE);
+}
+
+fn interface_has_address(iface: &str, address: &str) -> bool {
+    let o = Command::new("ip")
+        .args(["-4", "-o", "address", "show", "dev", iface])
+        .output();
+    o.map(|o| out_text(o).contains(address)).unwrap_or(false)
+}
+
+fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool {
+    if !proxy_activo(cfg) || !ruta_por_tunel() {
+        println!("No se puede activar Ethernet: primero activa y verifica tun2socks.");
+        return false;
+    }
+    if hotspot_activo() || Path::new(HOTSPOT_STATE).is_file() {
+        println!("Desactiva el hotspot Wi-Fi antes de activar el modo Ethernet.");
+        return false;
+    }
+    if !validar_perfil_ethernet() {
+        return false;
+    }
+    if Path::new(ETHERNET_STATE).is_file() && !ethernet_activo() {
+        println!("Existe un estado Ethernet anterior, pero el perfil no esta activo.");
+        println!("Ejecuta la opcion 13 para limpiar y restaurar el estado anterior.");
+        return false;
+    }
+    if !killswitch_activo() {
+        let st = match proxy_state_read() {
+            Some(s) => s,
+            None => {
+                println!("No se puede recuperar el estado upstream del proxy.");
+                return false;
+            }
+        };
+        if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
+            return false;
+        }
+    }
+
+    if ethernet_activo() {
+        if ethernet_en_interfaz_correcta()
+            && Path::new(ETHERNET_STATE).is_file()
+            && ruta_por_tunel()
+        {
+            println!("El modo Ethernet ya esta activo y protegido.");
+            return true;
+        }
+        println!("El perfil Ethernet ya estaba activo fuera de una sesion segura del script.");
+        println!("Desactivalo desde NetworkManager y vuelve a usar la opcion 12.");
+        return false;
+    }
+
+    println!();
+    println!("IMPORTANTE: antes de continuar, ambos pools DHCP del Askey deben estar en Disable:");
+    println!("  Indice 0: TEF_IPTV");
+    println!("  Indice 1: DHCP general");
+    println!("Si alguno sigue activo, puede entregar gateway 192.168.1.1 y evitar el tunel.");
+    let confirmacion = match confirmacion_previa {
+        Some(c) => c.to_string(),
+        None => read_line("Escribe DESACTIVADOS para confirmar ambos pools apagados: ")
+            .unwrap_or_default(),
+    };
+    if confirmacion.trim() != "DESACTIVADOS" {
+        println!("Confirmacion no recibida. No se activa Ethernet.");
+        return false;
+    }
+
+    let ip_forward_previo = sysctl_get_ip_forward();
+    let mut previous_connection = nmcli_device_connection(ETHERNET_IFACE);
+    if previous_connection.is_empty() {
+        previous_connection = "--".to_string();
+    }
+    if let Err(e) = write_private(
+        ETHERNET_STATE,
+        &format!("{}\n{}\n", ip_forward_previo, previous_connection),
+    ) {
+        println!("No se pudo escribir el estado Ethernet: {}", e);
+        return false;
+    }
+    if !sysctl_set_ip_forward("1") {
+        let _ = fs::remove_file(ETHERNET_STATE);
+        println!("No se pudo habilitar ip_forward.");
+        return false;
+    }
+
+    let up_ok = Command::new("nmcli")
+        .args(["connection", "up", ETHERNET_CONN, "ifname", ETHERNET_IFACE])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !up_ok {
+        let _ = restaurar_perfil_previo_ethernet(&previous_connection);
+        let _ = sysctl_set_ip_forward(&ip_forward_previo);
+        let _ = fs::remove_file(ETHERNET_STATE);
+        println!("No se pudo activar {}. El kill switch permanece activo.", ETHERNET_CONN);
+        return false;
+    }
+
+    if !ethernet_activo() || !ethernet_en_interfaz_correcta() {
+        println!("NetworkManager no activo el perfil en {}.", ETHERNET_IFACE);
+        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        return false;
+    }
+
+    if !interface_has_address(ETHERNET_IFACE, ETHERNET_ADDRESS) {
+        println!("La interfaz no recibio la direccion esperada {}.", ETHERNET_ADDRESS);
+        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        return false;
+    }
+
+    if !ruta_por_tunel() {
+        println!("La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.", TUN);
+        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        return false;
+    }
+
+    println!();
+    println!("COMPARTICION ETHERNET ACTIVADA Y PROTEGIDA.");
+    println!("Interfaz: {}", ETHERNET_IFACE);
+    println!("IP del P51: {}", ETHERNET_ADDRESS);
+    println!("DHCP: {}", ETHERNET_DHCP_RANGE);
+    println!("Gateway y DNS anunciados: 192.168.1.2");
+    println!("Salida: {}", TUN);
+    println!("IPv6: desactivado/bloqueado");
+    println!("Kill switch: activo; Ethernet no puede salir directamente por la interfaz fisica.");
+    println!(
+        "Comprueba las concesiones en /var/lib/NetworkManager/dnsmasq-{}.leases",
+        ETHERNET_IFACE
+    );
+    true
+}
+
+fn desactivar_ethernet() -> bool {
+    let mut ip_forward_previo = String::new();
+    let mut previous_connection = String::new();
+    if Path::new(ETHERNET_STATE).is_file() {
+        if let Ok(content) = fs::read_to_string(ETHERNET_STATE) {
+            let mut lines = content.lines();
+            ip_forward_previo = lines.next().unwrap_or("").trim().to_string();
+            previous_connection = lines.next().unwrap_or("").trim().to_string();
+        }
+    }
+
+    if ethernet_activo() {
+        let ok = Command::new("nmcli")
+            .args(["connection", "down", ETHERNET_CONN])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            println!("No se pudo desactivar Ethernet; se conserva la proteccion y el estado.");
+            return false;
+        }
+        println!("Comparticion Ethernet desactivada.");
+    } else {
+        println!("La comparticion Ethernet ya estaba desactivada.");
+    }
+
+    let _ = restaurar_perfil_previo_ethernet(&previous_connection);
+
+    if ip_forward_previo == "0" || ip_forward_previo == "1" {
+        if !sysctl_set_ip_forward(&ip_forward_previo) {
+            println!(
+                "No se pudo restaurar ip_forward={}. Se conserva el archivo de estado.",
+                ip_forward_previo
+            );
+            return false;
+        }
+        println!("Reenvio IPv4 restaurado a: {}", ip_forward_previo);
+    } else if Path::new(ETHERNET_STATE).is_file() {
+        println!("Estado ip_forward invalido; no se modifico el valor actual.");
+        return false;
+    }
+    let _ = fs::remove_file(ETHERNET_STATE);
+    true
+}
+
+fn estado_ethernet() {
+    println!("========== ETHERNET COMPARTIDO ==========");
+    if ethernet_activo() {
+        println!("Estado: ACTIVADO");
+        if ethernet_en_interfaz_correcta() {
+            println!("Interfaz activa: {}", ETHERNET_IFACE);
+        } else {
+            println!("ADVERTENCIA: perfil activo en una interfaz inesperada.");
+        }
+    } else {
+        println!("Estado: DESACTIVADO");
+    }
+    println!("Perfil: {}", ETHERNET_CONN);
+    println!("IP esperada: {}", ETHERNET_ADDRESS);
+    println!("Rango DHCP: {}", ETHERNET_DHCP_RANGE);
+    print!(
+        "{}",
+        text_cmd(
+            "nmcli",
+            &[
+                "-f",
+                "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY",
+                "device",
+                "show",
+                ETHERNET_IFACE
+            ]
+        )
+    );
+    print!(
+        "{}",
+        text_cmd("ip", &["-br", "-4", "address", "show", ETHERNET_IFACE])
+    );
+    println!();
+    println!("========== CONCESIONES DHCP ETHERNET ==========");
+    let leases = format!("/var/lib/NetworkManager/dnsmasq-{}.leases", ETHERNET_IFACE);
+    match fs::read_to_string(&leases) {
+        Ok(s) => print!("{}", s),
+        Err(_) => println!("No se encontro el archivo de concesiones DHCP."),
+    }
+    if let Ok(s) = fs::read_to_string(ETHERNET_STATE) {
+        let flat: String = s
+            .lines()
+            .map(|l| format!("{} ", l))
+            .collect::<Vec<_>>()
+            .join("");
+        println!("Estado previo ip_forward/perfil: {}", flat);
+    }
+}
+
+fn estado_proxy(cfg: &mut Config) {
+    println!("========== PROXY SOCKS5 ==========");
+    if proxy_activo(cfg) {
+        println!("Proceso tun2socks: ACTIVO y verificado");
+    } else if Path::new(STATE).is_file() || Path::new(PIDFILE).is_file() {
+        println!("Proceso tun2socks: INCONSISTENTE (hay archivos de estado, pero no se valida el proceso)");
+    } else {
+        println!("Proceso tun2socks: DESACTIVADO");
+    }
+    println!("Servidor: {}:{}", cfg.proxy_ip, cfg.proxy_port);
+    if buscar_tun2socks(cfg) {
+        println!("Ejecutable: {}", cfg.tun2socks);
+    } else {
+        println!("tun2socks: no instalado");
+    }
+    println!();
+    println!("========== PROTECCION ==========");
+    if killswitch_activo() {
+        println!("Kill switch global: ACTIVADO");
+        println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", TUN);
+        println!("Hotspot y Ethernet: solo reenvio IPv4 por {}.", TUN);
+    } else {
+        println!("Kill switch global: DESACTIVADO");
+    }
+    println!();
+    println!("========== RUTAS IPV4 ==========");
+    print!("{}", text_cmd("ip", &["-4", "route", "show", "default"]));
+    println!();
+    println!("========== RUTAS IPV6 ==========");
+    print!("{}", text_cmd("ip", &["-6", "route", "show", "default"]));
+    println!();
+    if command_exists("resolvectl") {
+        print!("{}", text_cmd("resolvectl", &["status", TUN]));
+    }
+    println!();
+    estado_hotspot();
+    println!();
+    estado_ethernet();
+    println!();
+    if let Ok(s) = fs::read_to_string(HOTSPOT_STATE) {
+        println!("Estado previo ip_forward: {}", s.trim());
+    }
+    match read_first_line(SAVED_IP) {
+        Some(ip) => println!("IP guardada: {}", ip),
+        None => println!("IP guardada: ninguna"),
+    }
+}
+
+// ------------------------- Instalador tun2socks -------------------------
+fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
+    if buscar_tun2socks(cfg) {
+        println!("tun2socks ya esta instalado: {}", cfg.tun2socks);
+        println!("No se descargara ni se reemplazara.");
+        let _ = Command::new(&cfg.tun2socks)
+            .arg("--version")
+            .stderr(Stdio::null())
+            .status();
+        return true;
+    }
+    if Path::new(TUN2SOCKS_DEFAULT).exists() {
+        println!(
+            "Existe {}, pero no es ejecutable. No se sobrescribira automaticamente.",
+            TUN2SOCKS_DEFAULT
+        );
+        return false;
+    }
+    if proxy_activo(cfg) || hotspot_activo() || ethernet_activo() {
+        println!("Desactiva proxy y los modos de comparticion antes de instalar tun2socks.");
+        return false;
+    }
+    let arch = text_cmd("uname", &["-m"]).trim().to_string();
+    if arch != "x86_64" {
+        println!("Instalador preparado para Linux x86_64; arquitectura: {}", arch);
+        return false;
+    }
+    if !command_exists("curl") {
+        println!("Falta curl. Instala con: sudo dnf install curl");
+        return false;
+    }
+
+    println!("Version oficial: {}", TUN2SOCKS_VERSION);
+    println!("SHA-256 esperado: {}", TUN2SOCKS_SHA256);
+    println!("Destino: /usr/local/bin/tun2socks");
+    println!();
+    println!("1) Descargar directamente (sin proxy)");
+    println!("2) Descargar mediante SOCKS5 ({}:{})", cfg.proxy_ip, cfg.proxy_port);
+    let metodo = match metodo_previo {
+        Some(m) => m.trim().to_string(),
+        None => read_line("Metodo de descarga: ")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    };
+
+    let tmpdir = TempDir(PathBuf::from(format!(
+        "/tmp/proxy-tun2socks-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )));
+    if let Err(e) = fs::create_dir(&tmpdir.0) {
+        println!("No se pudo crear el directorio temporal: {}", e);
+        return false;
+    }
+    let _ = fs::set_permissions(&tmpdir.0, fs::Permissions::from_mode(0o700));
+    let zipfile = tmpdir.0.join(TUN2SOCKS_ASSET);
+    let tmpbin = tmpdir.0.join("tun2socks");
+
+    match metodo.as_str() {
+        "1" => {
+            println!("Descargando desde GitHub sin proxy...");
+            let ok = Command::new("curl")
+                .args(["--fail", "--location", "--show-error", "--retry", "2"])
+                .arg(TUN2SOCKS_URL)
+                .arg("-o")
+                .arg(&zipfile)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                println!("Fallo la descarga directa.");
+                return false;
+            }
+        }
+        "2" => {
+            actualizar_proxy(cfg);
+            if !probar_proxy_tcp(cfg) {
+                println!("No se puede alcanzar {}:{}.", cfg.proxy_ip, cfg.proxy_port);
+                return false;
+            }
+            let proxy_url = format!("socks5h://{}:{}", cfg.proxy_ip, cfg.proxy_port);
+            let mut cmd = Command::new("curl");
+            cmd.args(["--fail", "--location", "--show-error", "--retry", "2"])
+                .args(["--proxy", &proxy_url]);
+            if !cfg.proxy_user.is_empty() {
+                cmd.args([
+                    "--proxy-user",
+                    &format!("{}:{}", cfg.proxy_user, cfg.proxy_pass),
+                ]);
+            }
+            cmd.arg(TUN2SOCKS_URL).arg("-o").arg(&zipfile);
+            println!("Descargando mediante SOCKS5...");
+            let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+            if !ok {
+                println!("Fallo la descarga mediante SOCKS5.");
+                return false;
+            }
+        }
+        _ => {
+            println!("Opcion no valida.");
+            return false;
+        }
+    }
+
+    // Verificar SHA-256 del archivo descargado.
+    let mut hasher = Sha256::new();
+    match File::open(&zipfile) {
+        Ok(mut f) => {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => {
+                        println!("SHA-256 incorrecto. No se instalara el archivo.");
+                        return false;
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            println!("SHA-256 incorrecto. No se instalara el archivo.");
+            return false;
+        }
+    }
+    let got = format!("{:x}", hasher.finalize());
+    if !got.eq_ignore_ascii_case(TUN2SOCKS_SHA256) {
+        println!("SHA-256 incorrecto. No se instalara el archivo.");
+        return false;
+    }
+
+    // Extraer el ejecutable. Se acepta el nombre real del release
+    // (tun2socks-linux-amd64) y tambien "tun2socks".
+    let result: Result<(), String> = (|| {
+        let file = File::open(&zipfile).map_err(|e| format!("No se pudo abrir el zip: {}", e))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| format!("Zip invalido: {}", e))?;
+        let mut candidates = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Entrada zip invalida: {}", e))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = Path::new(entry.name())
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name == "tun2socks" || name.starts_with("tun2socks-") {
+                candidates.push(i);
+            }
+        }
+        if candidates.len() != 1 {
+            return Err(format!(
+                "Se esperaba un ejecutable tun2socks; encontrados: {}",
+                candidates.len()
+            ));
+        }
+        let mut entry = archive
+            .by_index(candidates[0])
+            .map_err(|e| format!("Entrada zip invalida: {}", e))?;
+        if entry.size() == 0 || entry.size() > 100 * 1024 * 1024 {
+            return Err("Tamano del ejecutable inesperado".to_string());
+        }
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmpbin)
+            .map_err(|e| format!("No se pudo crear el binario extraido: {}", e))?;
+        io::copy(&mut entry, &mut out).map_err(|e| format!("Error escribiendo binario: {}", e))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        println!("Error extrayendo tun2socks: {}", e);
+        return false;
+    }
+
+    let _ = fs::set_permissions(&tmpbin, fs::Permissions::from_mode(0o755));
+    let version_ok = Command::new("timeout")
+        .arg("8")
+        .arg(&tmpbin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !version_ok {
+        println!("El binario extraido no supera la prueba --version. No se instalara.");
+        return false;
+    }
+
+    // Instalar sin sobrescribir un archivo que aparezca durante la descarga.
+    let final_path = Path::new(TUN2SOCKS_DEFAULT);
+    if final_path.exists() {
+        println!(
+            "{} aparecio durante la descarga; no se reemplazo.",
+            TUN2SOCKS_DEFAULT
+        );
+        return false;
+    }
+    let staged = format!("/usr/local/bin/.tun2socks.install.{}", std::process::id());
+    if fs::copy(&tmpbin, &staged).is_err() {
+        let _ = fs::remove_file(&staged);
+        println!("No se pudo preparar el binario en /usr/local/bin.");
+        return false;
+    }
+    let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+    // link() falla si el destino ya existe: instalacion atomica sin sobrescribir.
+    let linked = unsafe {
+        let c_path = std::ffi::CString::new(staged.as_bytes()).unwrap();
+        let c_dest = std::ffi::CString::new(TUN2SOCKS_DEFAULT.as_bytes()).unwrap();
+        libc::link(c_path.as_ptr(), c_dest.as_ptr()) == 0
+    };
+    let _ = fs::remove_file(&staged);
+    if !linked {
+        if final_path.exists() {
+            println!(
+                "{} aparecio durante la instalacion; no se reemplazo.",
+                TUN2SOCKS_DEFAULT
+            );
+        } else {
+            println!("No se pudo instalar tun2socks.");
+        }
+        return false;
+    }
+    drop(tmpdir);
+
+    cfg.tun2socks = TUN2SOCKS_DEFAULT.to_string();
+    if is_executable(Path::new(&cfg.tun2socks))
+        && Command::new("timeout")
+            .arg("8")
+            .arg(&cfg.tun2socks)
+            .arg("--version")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    {
+        println!("tun2socks instalado y verificado en {}.", cfg.tun2socks);
+        return true;
+    }
+    println!("La instalacion no pudo verificarse correctamente.");
+    false
+}
+
+// ------------------------- Menu -------------------------
+fn menu(cfg: &mut Config) {
+    loop {
+        actualizar_proxy(cfg);
+        println!();
+        println!("======== PROXY SOCKS5 + COMPARTICION ========");
+        println!("Proxy: {}:{}", cfg.proxy_ip, cfg.proxy_port);
+        if buscar_tun2socks(cfg) {
+            println!("tun2socks: instalado ({})", cfg.tun2socks);
+        } else {
+            println!("tun2socks: no instalado");
+        }
+        println!("----------------------------------------------");
+        println!("1) Activar proxy (kill switch global)");
+        println!("2) Desactivar proxy y restaurar red normal");
+        println!("3) Consultar estado completo");
+        println!("----------------------------------------------");
+        println!("4) Cambiar IP del proxy");
+        println!("5) Guardar IP actual");
+        println!("6) Cargar IP guardada");
+        println!("7) Eliminar IP guardada");
+        println!("----------------------------------------------");
+        println!("8) Activar hotspot Wi-Fi (requiere proxy activo)");
+        println!("9) Desactivar hotspot Wi-Fi");
+        println!("10) Consultar estado del hotspot/clientes");
+        println!("----------------------------------------------");
+        println!("11) Descargar / instalar tun2socks");
+        println!("12) Activar comparticion Ethernet (Askey)");
+        println!("13) Desactivar comparticion Ethernet");
+        println!("14) Consultar estado Ethernet/clientes");
+        println!("----------------------------------------------");
+        println!("0) Salir");
+        println!("==============================================");
+        let opcion = match read_line("Selecciona: ") {
+            Some(s) => s.trim().to_string(),
+            None => return,
+        };
+        match opcion.as_str() {
+            "1" => {
+                activar_proxy(cfg);
+            }
+            "2" => {
+                desactivar_proxy(cfg);
+            }
+            "3" => estado_proxy(cfg),
+            "4" => {
+                cambiar_ip(cfg);
+            }
+            "5" => {
+                guardar_ip(cfg);
+            }
+            "6" => {
+                cargar_ip(cfg);
+            }
+            "7" => {
+                borrar_ip();
+            }
+            "8" => {
+                activar_hotspot(cfg);
+            }
+            "9" => {
+                desactivar_hotspot();
+            }
+            "10" => estado_hotspot(),
+            "11" => {
+                instalar_tun2socks(cfg, None);
+            }
+            "12" => {
+                activar_ethernet(cfg, None);
+            }
+            "13" => {
+                desactivar_ethernet();
+            }
+            "14" => estado_ethernet(),
+            "0" => return,
+            _ => println!("Opcion incorrecta."),
+        }
+        pausa();
+    }
+}
+
+// ------------------------- Reparacion de perfiles -------------------------
+fn repair_hotspot_profile(password: Option<&str>) -> bool {
+    let exists = ok_cmd("nmcli", &["connection", "show", HOTSPOT_CONN]);
+    if exists {
+        let ok = Command::new("nmcli")
+            .args([
+                "connection",
+                "modify",
+                HOTSPOT_CONN,
+                "connection.interface-name",
+                HOTSPOT_IFACE,
+                "connection.autoconnect",
+                "no",
+                "802-11-wireless.mode",
+                "ap",
+                "802-11-wireless.ssid",
+                HOTSPOT_SSID,
+                "ipv4.method",
+                "shared",
+                "ipv4.addresses",
+                "10.42.0.1/24",
+                "ipv6.method",
+                "disabled",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            println!("No se pudo modificar el perfil '{}'.", HOTSPOT_CONN);
+            return false;
+        }
+        println!("Perfil '{}' reparado.", HOTSPOT_CONN);
+    } else {
+        let pwd = password.unwrap_or("").trim();
+        if pwd.len() < 8 {
+            println!(
+                "No existe el perfil '{}'. Indica una clave WPA de al menos 8 caracteres para crearlo.",
+                HOTSPOT_CONN
+            );
+            return false;
+        }
+        let ok = Command::new("nmcli")
+            .args([
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "ifname",
+                HOTSPOT_IFACE,
+                "con-name",
+                HOTSPOT_CONN,
+                "autoconnect",
+                "no",
+                "ssid",
+                HOTSPOT_SSID,
+                "802-11-wireless.mode",
+                "ap",
+                "ipv4.method",
+                "shared",
+                "ipv4.addresses",
+                "10.42.0.1/24",
+                "ipv6.method",
+                "disabled",
+                "wifi-sec.key-mgmt",
+                "wpa-psk",
+                "wifi-sec.psk",
+                pwd,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            println!("No se pudo crear el perfil '{}'.", HOTSPOT_CONN);
+            return false;
+        }
+        println!("Perfil '{}' creado.", HOTSPOT_CONN);
+    }
+    match check_perfil_hotspot() {
+        Ok(()) => {
+            println!("Perfil hotspot validado correctamente.");
+            true
+        }
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
+}
+
+fn repair_ethernet_profile() -> bool {
+    let exists = ok_cmd("nmcli", &["connection", "show", ETHERNET_CONN]);
+    let ok = if exists {
+        Command::new("nmcli")
+            .args([
+                "connection",
+                "modify",
+                ETHERNET_CONN,
+                "connection.interface-name",
+                ETHERNET_IFACE,
+                "connection.autoconnect",
+                "no",
+                "ipv4.method",
+                "shared",
+                "ipv4.addresses",
+                ETHERNET_ADDRESS,
+                "ipv4.shared-dhcp-range",
+                ETHERNET_DHCP_RANGE,
+                "ipv4.never-default",
+                "yes",
+                "ipv6.method",
+                "disabled",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        Command::new("nmcli")
+            .args([
+                "connection",
+                "add",
+                "type",
+                "ethernet",
+                "ifname",
+                ETHERNET_IFACE,
+                "con-name",
+                ETHERNET_CONN,
+                "autoconnect",
+                "no",
+                "ipv4.method",
+                "shared",
+                "ipv4.addresses",
+                ETHERNET_ADDRESS,
+                "ipv4.shared-dhcp-range",
+                ETHERNET_DHCP_RANGE,
+                "ipv4.never-default",
+                "yes",
+                "ipv6.method",
+                "disabled",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if !ok {
+        println!("No se pudo crear/reparar el perfil '{}'.", ETHERNET_CONN);
+        return false;
+    }
+    match check_perfil_ethernet() {
+        Ok(()) => {
+            println!("Perfil Ethernet validado correctamente.");
+            true
+        }
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
+}
+
+// ------------------------- Acciones internas (GUI/CLI) -------------------------
+fn run_internal_action(args: &[String]) -> i32 {
+    let action = args.first().map(String::as_str).unwrap_or("");
+    match action {
+        "probe-tcp" => {
+            let host = args.get(1).cloned().unwrap_or_default();
+            let port_s = args.get(2).cloned().unwrap_or_default();
+            if host.trim().is_empty() {
+                println!("Host no valido.");
+                return 1;
+            }
+            let port: u16 = match port_s.parse() {
+                Ok(p) if p >= 1 => p,
+                _ => {
+                    println!("Puerto no valido: {}", port_s);
+                    return 1;
+                }
+            };
+            let addr: SocketAddr = if validar_ip(&host) {
+                SocketAddr::from((Ipv4Addr::from_str(&host).unwrap(), port))
+            } else {
+                match (host.as_str(), port).to_socket_addrs() {
+                    Ok(mut addrs) => match addrs.next() {
+                        Some(a) => a,
+                        None => {
+                            println!("No se pudo resolver {}:{}", host, port);
+                            return 1;
+                        }
+                    },
+                    Err(e) => {
+                        println!("No se pudo resolver {}:{}: {}", host, port, e);
+                        return 1;
+                    }
+                }
+            };
+            let start = std::time::Instant::now();
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(_) => {
+                    println!(
+                        "TCP {}:{} accesible ({} ms) via {}.",
+                        host,
+                        port,
+                        start.elapsed().as_millis(),
+                        addr
+                    );
+                    0
+                }
+                Err(e) => {
+                    println!("No se pudo conectar a {}:{} ({}): {}", host, port, addr, e);
+                    1
+                }
+            }
+        }
+        "gui-env" => {
+            hydrate_gui_env();
+            for k in [
+                "WAYLAND_DISPLAY",
+                "WAYLAND_SOCKET",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "XAUTHORITY",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ] {
+                match env::var(k) {
+                    Ok(v) => println!("{}={}", k, v),
+                    Err(_) => println!("{}=(no definido)", k),
+                }
+            }
+            0
+        }
+        "check-system" => {
+            for (cmd, arg) in [
+                ("ip", "-V"),
+                ("nmcli", "--version"),
+                ("nft", "--version"),
+                ("sysctl", "--version"),
+                ("resolvectl", "--version"),
+                ("curl", "--version"),
+                ("tun2socks", "--version"),
+                ("uname", "-m"),
+            ] {
+                if command_exists(cmd) {
+                    let out = text_cmd(cmd, &[arg]);
+                    let line = out.lines().next().unwrap_or("").trim();
+                    println!("[OK] {}: {}", cmd, line);
+                } else {
+                    println!("[FALTA] {}", cmd);
+                }
+            }
+            println!(
+                "systemd-resolved: {}",
+                if ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+                    "activo"
+                } else {
+                    "inactivo"
+                }
+            );
+            for p in [TUN2SOCKS_DEFAULT, CONFIG_FILE, SAVED_IP, LOG] {
+                println!(
+                    "{}: {}",
+                    p,
+                    if Path::new(p).exists() { "existe" } else { "no existe" }
+                );
+            }
+            0
+        }
+        "repair-hotspot" => {
+            let pwd = args.get(1).map(String::as_str);
+            if repair_hotspot_profile(pwd) { 0 } else { 1 }
+        }
+        "repair-ethernet" => {
+            if repair_ethernet_profile() { 0 } else { 1 }
+        }
+        _ => {
+            let mut cfg = Config::default();
+            load_config(&mut cfg);
+            actualizar_proxy(&mut cfg);
+            let ok = match action {
+                "activate-proxy" => activar_proxy(&mut cfg),
+                "deactivate-proxy" => desactivar_proxy(&mut cfg),
+                "save-ip" => guardar_ip(&cfg),
+                "load-ip" => cargar_ip(&mut cfg),
+                "delete-ip" => borrar_ip(),
+                "validate-hotspot" => validar_perfil_hotspot(),
+                "validate-ethernet" => validar_perfil_ethernet(),
+                "activate-hotspot" => activar_hotspot(&mut cfg),
+                "deactivate-hotspot" => desactivar_hotspot(),
+                "activate-ethernet" => {
+                    let conf = args.get(1).map(String::as_str).unwrap_or("");
+                    activar_ethernet(&mut cfg, Some(conf))
+                }
+                "deactivate-ethernet" => desactivar_ethernet(),
+                "install-tun2socks" => {
+                    let m = args.get(1).map(String::as_str).unwrap_or("1");
+                    instalar_tun2socks(&mut cfg, Some(m))
+                }
+                _ => {
+                    println!("Accion interna desconocida: {}", action);
+                    false
+                }
+            };
+            if ok { 0 } else { 1 }
+        }
+    }
+}
+
+fn current_exe() -> PathBuf {
+    env::current_exe().unwrap_or_else(|_| PathBuf::from("proxy-manager"))
+}
+
+fn acquire_lock() -> Option<File> {
+    let _ = fs::create_dir_all("/run/lock");
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(LOCKFILE)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("No se pudo abrir {}: {}", LOCKFILE, e);
+            return None;
+        }
+    };
+    unsafe {
+        libc::fcntl(lock_file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        println!("Ya hay otra instancia de proxy-manager ejecutandose.");
+        return None;
+    }
+    Some(lock_file)
+}
+
+fn gui_env_vars() -> Vec<String> {
+    let mut vars = Vec::new();
+    for name in [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+    ] {
+        if let Ok(v) = env::var(name) {
+            if !v.is_empty() {
+                vars.push(format!("{}={}", name, v));
+            }
+        }
+    }
+    vars
+}
+
+// Recupera el entorno grafico del usuario original cuando la GUI se inicia
+// como root (por ejemplo con `sudo ./proxy-manager`): sudo suele eliminar
+// WAYLAND_DISPLAY/XDG_RUNTIME_DIR y dejar DISPLAY sin cookie X11.
+fn hydrate_gui_env() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let uid: Option<u32> = env::var("SUDO_UID")
+        .ok()
+        .or_else(|| env::var("PKEXEC_UID").ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .or_else(|| {
+            env::var("SUDO_USER").ok().and_then(|name| {
+                let out = text_cmd("id", &["-u", &name]);
+                out.trim().parse::<u32>().ok()
+            })
+        });
+    let uid = match uid {
+        Some(u) if u != 0 => u,
+        _ => return,
+    };
+    let runtime = format!("/run/user/{}", uid);
+    if !Path::new(&runtime).is_dir() {
+        return;
+    }
+
+    // Reunir variables de sesion desde los procesos del usuario original.
+    // WAYLAND_SOCKET es un descriptor de archivo valido solo en el proceso
+    // original; nunca debe copiarse a otro proceso.
+    env::remove_var("WAYLAND_SOCKET");
+    let wanted = [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    ];
+    let mut found: Vec<(String, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let proc_path = entry.path();
+            let meta = match fs::metadata(&proc_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.uid() != uid {
+                continue;
+            }
+            let environ = match fs::read(proc_path.join("environ")) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            for kv in environ.split(|b| *b == 0) {
+                let kv = String::from_utf8_lossy(kv);
+                if let Some((k, v)) = kv.split_once('=') {
+                    if !v.is_empty()
+                        && wanted.contains(&k)
+                        && !found.iter().any(|(fk, _)| fk == k)
+                    {
+                        found.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+            if found.len() >= wanted.len() {
+                break;
+            }
+        }
+    }
+
+    for (k, v) in &found {
+        env::set_var(k, v);
+    }
+    // El runtime del usuario es la referencia fiable para Wayland.
+    env::set_var("XDG_RUNTIME_DIR", &runtime);
+    if env::var("DBUS_SESSION_BUS_ADDRESS").is_err()
+        && Path::new(&format!("{}/bus", runtime)).exists()
+    {
+        env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/bus", runtime),
+        );
+    }
+
+    let wayland_ok = env::var("WAYLAND_DISPLAY")
+        .ok()
+        .map(|d| Path::new(&runtime).join(d).exists())
+        .unwrap_or(false);
+    if !wayland_ok {
+        if let Ok(entries) = fs::read_dir(&runtime) {
+            let mut sockets: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                        return None;
+                    }
+                    let ft = e.file_type().ok()?;
+                    if ft.is_socket() {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            sockets.sort();
+            if let Some(sock) = sockets.first() {
+                env::set_var("WAYLAND_DISPLAY", sock);
+            }
+        }
+    }
+    // Si XAUTHORITY apunta a un archivo inexistente, no molesta a Wayland,
+    // pero se limpia para evitar avisos si se cae a X11.
+    if let Ok(xa) = env::var("XAUTHORITY") {
+        if !xa.is_empty() && !Path::new(&xa).exists() {
+            env::remove_var("XAUTHORITY");
+        }
+    }
+}
+
+fn elevate_and_run_gui(exe: &Path) -> i32 {
+    let envs = gui_env_vars();
+    let tty = unsafe { libc::isatty(0) } == 1;
+    let status = if tty {
+        let mut cmd = Command::new("sudo");
+        cmd.arg("--").arg("env");
+        for e in &envs {
+            cmd.arg(e);
+        }
+        cmd.arg(exe).arg("--gui");
+        cmd.status()
+    } else {
+        let env_bin = find_in_path("env").unwrap_or_else(|| PathBuf::from("/usr/bin/env"));
+        let mut cmd = Command::new("pkexec");
+        cmd.arg(env_bin);
+        for e in &envs {
+            cmd.arg(e);
+        }
+        cmd.arg(exe).arg("--gui");
+        cmd.status()
+    };
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("No se pudo elevar privilegios para la GUI: {}", e);
+            1
+        }
+    }
+}
+
+fn main() {
+    unsafe {
+        libc::umask(0o077);
+    }
+    let args: Vec<String> = env::args().collect();
+
+    // Modo interno no interactivo usado por la GUI (se ejecuta ya como root).
+    if let Some(pos) = args.iter().position(|a| a == "--internal-action") {
+        std::process::exit(run_internal_action(&args[pos + 1..]));
+    }
+
+    let exe = current_exe();
+    let cli_mode = args.iter().skip(1).any(|a| a == "--cli");
+
+    if !cli_mode {
+        // Interfaz grafica por defecto.
+        if unsafe { libc::geteuid() } != 0 {
+            std::process::exit(elevate_and_run_gui(&exe));
+        }
+        let _lock_guard = match acquire_lock() {
+            Some(l) => l,
+            None => std::process::exit(1),
+        };
+        for cmd in ["ip", "nmcli", "nft", "sysctl", "systemctl"] {
+            if !command_exists(cmd) {
+                eprintln!("Falta el comando requerido: {}", cmd);
+                std::process::exit(1);
+            }
+        }
+        hydrate_gui_env();
+        let mut cfg = Config::default();
+        load_config(&mut cfg);
+        actualizar_proxy(&mut cfg);
+        if let Err(e) = gui::run_gui(cfg) {
+            eprintln!("No se pudo iniciar la interfaz grafica: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Modo CLI clasico (--cli).
+    if unsafe { libc::isatty(0) } != 1 {
+        if command_exists("konsole") {
+            let status = Command::new("konsole")
+                .arg("-e")
+                .arg(&exe)
+                .args(env::args_os().skip(1))
+                .status();
+            std::process::exit(status.ok().and_then(|s| s.code()).unwrap_or(1));
+        }
+        eprintln!("Ejecuta este script desde una terminal.");
+        std::process::exit(1);
+    }
+
+    if unsafe { libc::geteuid() } != 0 {
+        let status = Command::new("sudo")
+            .arg("--")
+            .arg(&exe)
+            .args(env::args_os().skip(1))
+            .status();
+        match status {
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("No se pudo ejecutar sudo: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let _lock_guard = match acquire_lock() {
+        Some(l) => l,
+        None => std::process::exit(1),
+    };
+    for cmd in ["ip", "nmcli", "nft", "sysctl", "systemctl"] {
+        if !command_exists(cmd) {
+            eprintln!("Falta el comando requerido: {}", cmd);
+            std::process::exit(1);
+        }
+    }
+
+    let mut cfg = Config::default();
+    load_config(&mut cfg);
+    actualizar_proxy(&mut cfg);
+    menu(&mut cfg);
+}
+
+===== src/gui.rs (1932 líneas) =====
+// Interfaz grafica completa (egui/eframe) para proxy-manager.
+use super::*;
+use eframe::egui::{self, Color32, RichText};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Instant;
+
+const GREEN_BG: Color32 = Color32::from_rgb(22, 78, 48);
+const GREEN_FG: Color32 = Color32::from_rgb(180, 245, 200);
+const RED_BG: Color32 = Color32::from_rgb(94, 32, 38);
+const RED_FG: Color32 = Color32::from_rgb(255, 200, 200);
+const AMBER_FG: Color32 = Color32::from_rgb(255, 228, 160);
+const BLUE_FG: Color32 = Color32::from_rgb(190, 222, 255);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Dashboard,
+    Proxy,
+    Hotspot,
+    Ethernet,
+    Tools,
+    Log,
+    Settings,
+    About,
+}
+
+#[derive(Clone, Default)]
+struct ProxyInfo {
+    ip: String,
+    iface: String,
+    gw: String,
+    ipv6: String,
+    route_added: String,
+}
+
+#[derive(Clone, Default)]
+struct Status {
+    proxy_active: bool,
+    proxy_info: Option<ProxyInfo>,
+    killswitch: bool,
+    route_tun: bool,
+    dns_tun: bool,
+    tun_exists: bool,
+    tun_up: bool,
+    tun2socks_installed: bool,
+    tun2socks_path: String,
+    tun2socks_version: String,
+    hotspot_active: bool,
+    hotspot_on_iface: bool,
+    hotspot_error: Option<String>,
+    ethernet_active: bool,
+    ethernet_on_iface: bool,
+    ethernet_error: Option<String>,
+    ipv4_default: String,
+    ipv6_default: String,
+    ip_forward: String,
+    saved_ip: Option<String>,
+    hotspot_leases: String,
+    ethernet_leases: String,
+    clients: String,
+    updated: String,
+}
+
+impl Status {
+    fn gather(cfg: &mut Config) -> Self {
+        let mut s = Status::default();
+        s.proxy_active = proxy_activo(cfg);
+        if let Some(st) = proxy_state_read() {
+            s.proxy_info = Some(ProxyInfo {
+                ip: st.ip,
+                iface: st.upstream_iface,
+                gw: st.upstream_gw,
+                ipv6: st.ipv6,
+                route_added: st.route_added,
+            });
+        }
+        s.killswitch = killswitch_activo();
+        s.route_tun = ruta_por_tunel();
+        s.dns_tun = text_cmd("resolvectl", &["status", TUN]).contains("1.1.1.1");
+        s.tun_exists = Path::new("/sys/class/net").join(TUN).exists();
+        s.tun_up = iface_is_up(TUN);
+        s.tun2socks_installed = buscar_tun2socks(cfg);
+        s.tun2socks_path = cfg.tun2socks.clone();
+        if s.tun2socks_installed {
+            let out = Command::new("timeout")
+                .arg("2")
+                .arg(&cfg.tun2socks)
+                .arg("--version")
+                .output();
+            s.tun2socks_version = out
+                .map(|o| out_text(o).trim().to_string())
+                .unwrap_or_default();
+        }
+        s.hotspot_active = hotspot_activo();
+        s.hotspot_on_iface = hotspot_en_interfaz_correcta();
+        s.hotspot_error = check_perfil_hotspot().err();
+        s.ethernet_active = ethernet_activo();
+        s.ethernet_on_iface = ethernet_en_interfaz_correcta();
+        s.ethernet_error = check_perfil_ethernet().err();
+        s.ipv4_default = text_cmd("ip", &["-4", "route", "show", "default"]).trim().to_string();
+        s.ipv6_default = text_cmd("ip", &["-6", "route", "show", "default"]).trim().to_string();
+        s.ip_forward = sysctl_get_ip_forward();
+        s.saved_ip = read_first_line(SAVED_IP);
+        s.hotspot_leases =
+            fs::read_to_string(format!("/var/lib/NetworkManager/dnsmasq-{}.leases", HOTSPOT_IFACE))
+                .unwrap_or_default();
+        s.ethernet_leases =
+            fs::read_to_string(format!("/var/lib/NetworkManager/dnsmasq-{}.leases", ETHERNET_IFACE))
+                .unwrap_or_default();
+        if command_exists("iw") {
+            s.clients = text_cmd("iw", &["dev", HOTSPOT_IFACE, "station", "dump"]);
+        } else {
+            s.clients = "El comando iw no esta instalado.".to_string();
+        }
+        s.updated = time_hms();
+        s
+    }
+}
+
+fn time_hms() -> String {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Action,
+    Tool,
+}
+
+struct JobResult {
+    title: String,
+    success: bool,
+    output: String,
+    kind: JobKind,
+}
+
+struct LogEntry {
+    time: String,
+    title: String,
+    detail: String,
+    success: bool,
+}
+
+pub struct ProxyApp {
+    cfg: Config,
+    status: Status,
+    tab: Tab,
+    edit_ip: String,
+    edit_port: String,
+    edit_user: String,
+    edit_pass: String,
+    show_pass: bool,
+    confirm_ethernet: bool,
+    install_method: String,
+    hotspot_password: String,
+    host_input: String,
+    url_input: String,
+    auto_refresh: bool,
+    refresh_secs: u64,
+    last_refresh: Instant,
+    dark: bool,
+    job_rx: Option<Receiver<JobResult>>,
+    job_running: Option<String>,
+    activity: Vec<LogEntry>,
+    last_msg: String,
+    last_ok: Option<bool>,
+    tool_output: String,
+    tool_title: String,
+    tool_success: Option<bool>,
+    log_text: String,
+    log_auto: bool,
+    last_log_refresh: Instant,
+}
+
+impl ProxyApp {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: Config) -> Self {
+        apply_theme(&cc.egui_ctx, true);
+        let edit_ip = cfg.proxy_ip.clone();
+        let edit_port = cfg.proxy_port.to_string();
+        let edit_user = cfg.proxy_user.clone();
+        let edit_pass = cfg.proxy_pass.clone();
+        let mut app = Self {
+            cfg,
+            status: Status::default(),
+            tab: Tab::Dashboard,
+            edit_ip,
+            edit_port,
+            edit_user,
+            edit_pass,
+            show_pass: false,
+            confirm_ethernet: false,
+            install_method: "1".to_string(),
+            hotspot_password: String::new(),
+            host_input: "1.1.1.1".to_string(),
+            url_input: "https://api.ipify.org".to_string(),
+            auto_refresh: true,
+            refresh_secs: 3,
+            last_refresh: Instant::now(),
+            dark: true,
+            job_rx: None,
+            job_running: None,
+            activity: Vec::new(),
+            last_msg: "Listo. Interfaz iniciada como root.".to_string(),
+            last_ok: None,
+            tool_output: String::new(),
+            tool_title: String::new(),
+            tool_success: None,
+            log_text: String::new(),
+            log_auto: true,
+            last_log_refresh: Instant::now(),
+        };
+        app.refresh_status();
+        app.reload_log();
+        app
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = Status::gather(&mut self.cfg);
+        self.last_refresh = Instant::now();
+    }
+
+    fn edits_dirty(&self) -> bool {
+        self.edit_ip.trim() != self.cfg.proxy_ip
+            || self.edit_port.trim() != self.cfg.proxy_port.to_string()
+            || self.edit_user != self.cfg.proxy_user
+            || self.edit_pass != self.cfg.proxy_pass
+    }
+
+    fn apply_edits(&mut self, save: bool) -> Result<(), String> {
+        let ip = self.edit_ip.trim().to_string();
+        if !validar_ip(&ip) {
+            return Err("Direccion IPv4 del proxy no valida.".to_string());
+        }
+        let port: u16 = self
+            .edit_port
+            .trim()
+            .parse()
+            .map_err(|_| "Puerto del proxy no valido (1-65535).".to_string())?;
+        if port == 0 {
+            return Err("Puerto del proxy no valido (1-65535).".to_string());
+        }
+        self.cfg.proxy_ip = ip;
+        self.cfg.proxy_port = port;
+        self.cfg.proxy_user = self.edit_user.trim().to_string();
+        self.cfg.proxy_pass = self.edit_pass.clone();
+        actualizar_proxy(&mut self.cfg);
+        if save {
+            save_config(&self.cfg).map_err(|e| format!("No se pudo guardar {}: {}", CONFIG_FILE, e))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_edits(&mut self) -> bool {
+        if self.edits_dirty() {
+            match self.apply_edits(true) {
+                Ok(()) => {
+                    self.last_msg = format!("Configuracion guardada en {}.", CONFIG_FILE);
+                    self.last_ok = Some(true);
+                    self.refresh_status();
+                    true
+                }
+                Err(e) => {
+                    self.last_msg = e;
+                    self.last_ok = Some(false);
+                    false
+                }
+            }
+        } else {
+            true
+        }
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        kind: JobKind,
+        title: &str,
+        program: String,
+        args: Vec<String>,
+    ) {
+        if self.job_rx.is_some() {
+            self.last_msg = format!(
+                "Ya hay una tarea en curso: {}. Espera a que termine.",
+                self.job_running.clone().unwrap_or_default()
+            );
+            self.last_ok = Some(false);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.job_rx = Some(rx);
+        self.job_running = Some(title.to_string());
+        self.last_msg = format!("Ejecutando: {}...", title);
+        self.last_ok = None;
+        let title_s = title.to_string();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let result = Command::new(&program).args(&args).output();
+            let (success, output) = match result {
+                Ok(o) => {
+                    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    if !err.trim().is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&err);
+                    }
+                    (o.status.success(), text.trim().to_string())
+                }
+                Err(e) => (false, format!("No se pudo ejecutar '{}': {}", program, e)),
+            };
+            let _ = tx.send(JobResult {
+                title: title_s,
+                success,
+                output,
+                kind,
+            });
+            repaint.request_repaint();
+        });
+    }
+
+    fn run_action(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        action: &str,
+        extra_args: &[&str],
+    ) {
+        if !self.prepare_edits() {
+            return;
+        }
+        let exe = current_exe().to_string_lossy().into_owned();
+        let mut args = vec!["--internal-action".to_string(), action.to_string()];
+        args.extend(extra_args.iter().map(|s| s.to_string()));
+        self.start_job(ctx, JobKind::Action, title, exe, args);
+    }
+
+    fn run_tool_internal(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        action: &str,
+        extra_args: &[&str],
+    ) {
+        let exe = current_exe().to_string_lossy().into_owned();
+        let mut args = vec!["--internal-action".to_string(), action.to_string()];
+        args.extend(extra_args.iter().map(|s| s.to_string()));
+        self.start_job(ctx, JobKind::Tool, title, exe, args);
+    }
+
+    fn run_tool(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        program: &str,
+        args: Vec<String>,
+    ) {
+        self.start_job(
+            ctx,
+            JobKind::Tool,
+            title,
+            program.to_string(),
+            args,
+        );
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let mut disconnected = false;
+        let recv = match &self.job_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(res) = recv {
+            self.job_rx = None;
+            self.job_running = None;
+            let detail = if res.output.is_empty() {
+                if res.success {
+                    "Completado.".to_string()
+                } else {
+                    "Fallo sin salida.".to_string()
+                }
+            } else {
+                res.output.clone()
+            };
+            let summary = detail
+                .lines()
+                .last()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            self.last_msg = format!(
+                "{}: {}",
+                res.title,
+                if summary.is_empty() {
+                    if res.success { "OK" } else { "error" }
+                } else {
+                    summary.as_str()
+                }
+            );
+            self.last_ok = Some(res.success);
+            self.activity.push(LogEntry {
+                time: time_hms(),
+                title: res.title.clone(),
+                detail,
+                success: res.success,
+            });
+            if self.activity.len() > 300 {
+                let excess = self.activity.len() - 300;
+                self.activity.drain(0..excess);
+            }
+            match res.kind {
+                JobKind::Action => {
+                    if res.success && res.title == "Cargar IP" {
+                        let mut fresh = Config::default();
+                        load_config(&mut fresh);
+                        actualizar_proxy(&mut fresh);
+                        self.cfg = fresh;
+                        self.edit_ip = self.cfg.proxy_ip.clone();
+                        self.edit_port = self.cfg.proxy_port.to_string();
+                        self.edit_user = self.cfg.proxy_user.clone();
+                        self.edit_pass = self.cfg.proxy_pass.clone();
+                    }
+                    self.refresh_status();
+                }
+                JobKind::Tool => {
+                    self.tool_title = res.title;
+                    self.tool_success = Some(res.success);
+                    self.tool_output = if res.output.is_empty() {
+                        if res.success {
+                            "(sin salida)".to_string()
+                        } else {
+                            "(fallo sin salida)".to_string()
+                        }
+                    } else {
+                        res.output
+                    };
+                }
+            }
+            self.reload_log();
+            ctx.request_repaint();
+        } else if disconnected {
+            self.job_rx = None;
+            self.job_running = None;
+            self.last_msg = "La tarea en segundo plano se interrumpio.".to_string();
+            self.last_ok = Some(false);
+        }
+    }
+
+    fn reload_log(&mut self) {
+        const MAX_BYTES: u64 = 256 * 1024;
+        if let Ok(meta) = fs::metadata(LOG) {
+            let len = meta.len();
+            let start = len.saturating_sub(MAX_BYTES);
+            if let Ok(mut f) = File::open(LOG) {
+                use std::io::{Seek, SeekFrom};
+                let _ = f.seek(SeekFrom::Start(start));
+                let mut buf = Vec::new();
+                let _ = f.read_to_end(&mut buf);
+                self.log_text = String::from_utf8_lossy(&buf).into_owned();
+            }
+        } else {
+            self.log_text = String::new();
+        }
+        self.last_log_refresh = Instant::now();
+    }
+
+    fn copy(&mut self, ctx: &egui::Context, text: &str, what: &str) {
+        ctx.copy_text(text.to_string());
+        self.last_msg = format!("{} copiado al portapapeles.", what);
+        self.last_ok = Some(true);
+    }
+
+    fn diagnostics_text(&self) -> String {
+        let cfg = &self.cfg;
+        let s = &self.status;
+        let mut o = String::new();
+        o.push_str("===== PROXY MANAGER - DIAGNOSTICO =====\n");
+        o.push_str(&format!("Fecha: {}\n", time_hms()));
+        o.push_str(&format!(
+            "Proxy configurado: {}:{} (usuario: {})\n",
+            cfg.proxy_ip,
+            cfg.proxy_port,
+            if cfg.proxy_user.is_empty() { "ninguno" } else { &cfg.proxy_user }
+        ));
+        o.push_str(&format!("Proxy activo: {}\n", yesno(s.proxy_active)));
+        if let Some(p) = &s.proxy_info {
+            o.push_str(&format!(
+                "Estado: ip={} iface={} gw={} ipv6={} ruta_agregada={}\n",
+                p.ip,
+                p.iface,
+                if p.gw.is_empty() { "-" } else { &p.gw },
+                p.ipv6,
+                p.route_added
+            ));
+        }
+        o.push_str(&format!("Kill switch: {}\n", yesno(s.killswitch)));
+        o.push_str(&format!("Ruta por {}: {}\n", TUN, yesno(s.route_tun)));
+        o.push_str(&format!("DNS en {}: {}\n", TUN, yesno(s.dns_tun)));
+        o.push_str(&format!("Interfaz {} existe/up: {}/{}\n", TUN, yesno(s.tun_exists), yesno(s.tun_up)));
+        o.push_str(&format!(
+            "tun2socks: {} ({}) {}\n",
+            yesno(s.tun2socks_installed),
+            s.tun2socks_path,
+            s.tun2socks_version
+        ));
+        o.push_str(&format!(
+            "Hotspot activo/en iface: {}/{}\n",
+            yesno(s.hotspot_active),
+            yesno(s.hotspot_on_iface)
+        ));
+        if let Some(e) = &s.hotspot_error {
+            o.push_str(&format!("Perfil hotspot: ERROR: {}\n", e));
+        } else {
+            o.push_str("Perfil hotspot: OK\n");
+        }
+        o.push_str(&format!(
+            "Ethernet activo/en iface: {}/{}\n",
+            yesno(s.ethernet_active),
+            yesno(s.ethernet_on_iface)
+        ));
+        if let Some(e) = &s.ethernet_error {
+            o.push_str(&format!("Perfil Ethernet: ERROR: {}\n", e));
+        } else {
+            o.push_str("Perfil Ethernet: OK\n");
+        }
+        o.push_str(&format!("ip_forward: {}\n", s.ip_forward));
+        o.push_str(&format!("IP guardada: {}\n", s.saved_ip.as_deref().unwrap_or("ninguna")));
+        o.push_str(&format!("Rutas IPv4 default:\n{}\n", s.ipv4_default));
+        o.push_str(&format!("Rutas IPv6 default:\n{}\n", s.ipv6_default));
+        o.push_str("----- nft list table inet p51_proxy_guard -----\n");
+        o.push_str(&text_cmd("nft", &["list", "table", "inet", KILLSWITCH_TABLE]));
+        o.push_str("\n----- resolvectl status tun0 -----\n");
+        o.push_str(&text_cmd("resolvectl", &["status", TUN]));
+        o.push_str("\n----- ip -4 route -----\n");
+        o.push_str(&text_cmd("ip", &["-4", "route"]));
+        o.push_str("\n----- ip -6 route -----\n");
+        o.push_str(&text_cmd("ip", &["-6", "route"]));
+        o.push_str("\n----- ip -br address -----\n");
+        o.push_str(&text_cmd("ip", &["-br", "address"]));
+        o.push_str("\n----- nmcli device status -----\n");
+        o.push_str(&text_cmd("nmcli", &["device", "status"]));
+        o.push_str("\n----- nmcli connection show --active -----\n");
+        o.push_str(&text_cmd("nmcli", &["connection", "show", "--active"]));
+        o.push_str("\n----- tun2socks --version -----\n");
+        o.push_str(&s.tun2socks_version);
+        o.push('\n');
+        o
+    }
+
+    // ------------------------- Barra superior -------------------------
+    fn ui_top(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PROXY MANAGER").size(20.0).strong().color(BLUE_FG));
+            ui.separator();
+            ui.label(RichText::new("SOCKS5 + tun2socks + Kill Switch").color(Color32::from_gray(170)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Salir").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Actualizar").clicked() {
+                    self.refresh_status();
+                    self.reload_log();
+                    self.last_msg = format!("Estado actualizado ({}).", self.status.updated);
+                    self.last_ok = Some(true);
+                }
+                ui.checkbox(&mut self.auto_refresh, "Auto");
+                if self.auto_refresh {
+                    egui::ComboBox::from_id_salt("refresh_secs")
+                        .selected_text(format!("{}s", self.refresh_secs))
+                        .width(48.0)
+                        .show_ui(ui, |ui| {
+                            for v in [1u64, 2, 3, 5, 10] {
+                                ui.selectable_value(&mut self.refresh_secs, v, format!("{}s", v));
+                            }
+                        });
+                }
+                let theme_text = if self.dark { "Tema claro" } else { "Tema oscuro" };
+                if ui.button(theme_text).clicked() {
+                    self.dark = !self.dark;
+                    apply_theme(ctx, self.dark);
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            chip(ui, "Proxy", self.status.proxy_active);
+            chip(ui, "Kill switch", self.status.killswitch);
+            chip(ui, "Ruta tun0", self.status.route_tun);
+            chip(ui, "DNS tunel", self.status.dns_tun);
+            chip(ui, "Hotspot", self.status.hotspot_active);
+            chip(ui, "Ethernet", self.status.ethernet_active);
+            chip(ui, "tun2socks", self.status.tun2socks_installed);
+        });
+        ui.add_space(4.0);
+    }
+
+    // ------------------------- Navegacion -------------------------
+    fn ui_nav(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Navegacion").small().color(Color32::from_gray(150)));
+        ui.add_space(4.0);
+        let items = [
+            (Tab::Dashboard, "Panel principal", "Inicio"),
+            (Tab::Proxy, "Proxy SOCKS5", "Proxy"),
+            (Tab::Hotspot, "Hotspot Wi-Fi", "WiFi"),
+            (Tab::Ethernet, "Ethernet / Askey", "LAN"),
+            (Tab::Tools, "Herramientas", "Tools"),
+            (Tab::Log, "Registro y actividad", "Log"),
+            (Tab::Settings, "Ajustes", "Config"),
+            (Tab::About, "Ayuda / Acerca de", "Info"),
+        ];
+        for (tab, label, _tag) in items {
+            let selected = self.tab == tab;
+            let text = if selected {
+                RichText::new(label).strong()
+            } else {
+                RichText::new(label)
+            };
+            if ui
+                .add_sized([170.0, 30.0], egui::Button::new(text).selected(selected))
+                .clicked()
+            {
+                self.tab = tab;
+            }
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        if self.status.proxy_active {
+            ui.colored_label(GREEN_FG, "Proxy activo");
+        } else {
+            ui.colored_label(Color32::from_gray(160), "Proxy desactivado");
+        }
+        if self.status.killswitch {
+            ui.colored_label(GREEN_FG, "Proteccion activa");
+        } else if self.status.proxy_active {
+            ui.colored_label(AMBER_FG, "Sin kill switch!");
+        } else {
+            ui.colored_label(Color32::from_gray(140), "Sin proteccion");
+        }
+        ui.add_space(8.0);
+        if ui.button("Activar proxy").clicked() {
+            self.run_action(ui.ctx(), "Activar proxy", "activate-proxy", &[]);
+        }
+        if ui.button("Desactivar proxy").clicked() {
+            self.run_action(ui.ctx(), "Desactivar proxy", "deactivate-proxy", &[]);
+        }
+        ui.add_space(8.0);
+        if self.job_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.colored_label(AMBER_FG, self.job_running.as_deref().unwrap_or("Trabajando...").to_string());
+            });
+        }
+    }
+
+    // ------------------------- Barra inferior -------------------------
+    fn ui_bottom(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if self.job_rx.is_some() {
+                ui.spinner();
+                ui.label(format!("{}...", self.job_running.clone().unwrap_or_default()));
+            } else {
+                let color = match self.last_ok {
+                    Some(true) => GREEN_FG,
+                    Some(false) => RED_FG,
+                    None => Color32::from_gray(190),
+                };
+                ui.colored_label(color, &self.last_msg);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("Actualizado: {}", self.status.updated))
+                        .small()
+                        .color(Color32::from_gray(150)),
+                );
+            });
+        });
+    }
+
+    // ------------------------- Dashboard -------------------------
+    fn ui_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.status.clone();
+        ui.heading("Panel principal");
+        ui.label(
+            RichText::new("Estado en tiempo real del tunel, la proteccion y los modos de comparticion.")
+                .color(Color32::from_gray(170)),
+        );
+        ui.add_space(8.0);
+
+        ui.columns(2, |cols| {
+            // Tarjeta Proxy
+            card(&mut cols[0], "Proxy SOCKS5", |ui| {
+                ui.horizontal(|ui| {
+                    big_state(ui, "ACTIVADO", s.proxy_active);
+                    ui.label(format!("{}:{}", self.cfg.proxy_ip, self.cfg.proxy_port));
+                });
+                ui.add_space(4.0);
+                kv(ui, "Proceso tun2socks", if s.proxy_active { "Activo y verificado" } else { "Inactivo" });
+                kv(
+                    ui,
+                    "Kill switch",
+                    if s.killswitch { "Activado" } else { "Desactivado" },
+                );
+                kv(ui, "Ruta por tun0", if s.route_tun { "Si" } else { "No" });
+                kv(ui, "DNS por tunel", if s.dns_tun { "Si (1.1.1.1 / 8.8.8.8)" } else { "No" });
+                kv(ui, "Interfaz tun0", if s.tun_up { "Up" } else if s.tun_exists { "Down" } else { "No existe" });
+                if let Some(p) = &s.proxy_info {
+                    kv(ui, "Interfaz fisica", &p.iface);
+                    kv(ui, "Gateway", if p.gw.is_empty() { "-" } else { &p.gw });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if s.proxy_active {
+                        if ui.button("Desactivar proxy").clicked() {
+                            self.run_action(ctx, "Desactivar proxy", "deactivate-proxy", &[]);
+                        }
+                        if ui.button("Verificar / reparar").clicked() {
+                            self.run_action(ctx, "Verificar proxy", "activate-proxy", &[]);
+                        }
+                    } else if ui.button("Activar proxy").clicked() {
+                        self.run_action(ctx, "Activar proxy", "activate-proxy", &[]);
+                    }
+                });
+            });
+
+            // Tarjeta proteccion / salud
+            card(&mut cols[1], "Salud de la proteccion", |ui| {
+                health_row(ui, "Kill switch nftables", s.killswitch);
+                health_row(ui, "Salida IPv4 por tun0", s.route_tun);
+                health_row(ui, "DNS del tunel configurado", s.dns_tun);
+                health_row(ui, "IPv6 bloqueado fuera de loopback", s.killswitch);
+                health_row(ui, "ip_forward IPv4", s.ip_forward == "1");
+                health_row(ui, "tun2socks instalado", s.tun2socks_installed);
+                if !s.ipv6_default.is_empty() {
+                    ui.colored_label(AMBER_FG, "Aviso: existe ruta IPv6 predeterminada (bloqueada por el kill switch).");
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let diag = self.diagnostics_text();
+                    if ui.button("Copiar diagnostico").clicked() {
+                        self.copy(ctx, &diag, "Diagnostico");
+                    }
+                    if ui.button("Guardar diagnostico").clicked() {
+                        let path = "/tmp/proxy-manager-diagnostico.txt";
+                        match write_private(path, &diag) {
+                            Ok(()) => {
+                                self.last_msg = format!("Diagnostico guardado en {}", path);
+                                self.last_ok = Some(true);
+                            }
+                            Err(e) => {
+                                self.last_msg = format!("No se pudo guardar diagnostico: {}", e);
+                                self.last_ok = Some(false);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.columns(2, |cols| {
+            // Hotspot
+            card(&mut cols[0], "Hotspot Wi-Fi", |ui| {
+                ui.horizontal(|ui| {
+                    big_state(ui, "ACTIVADO", s.hotspot_active);
+                    ui.label(format!("{} ({})", HOTSPOT_SSID, HOTSPOT_IFACE));
+                });
+                kv(ui, "Red", HOTSPOT_NETWORK);
+                kv(ui, "Perfil", HOTSPOT_CONN);
+                match &s.hotspot_error {
+                    Some(e) => {
+                        ui.colored_label(RED_FG, format!("Perfil con problemas: {}", e));
+                    }
+                    None => {
+                        ui.colored_label(GREEN_FG, "Perfil valido.");
+                    }
+                }
+                if s.hotspot_active && !s.hotspot_on_iface {
+                    ui.colored_label(AMBER_FG, "El perfil activo no esta sobre la interfaz esperada.");
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if s.hotspot_active {
+                        if ui.button("Desactivar hotspot").clicked() {
+                            self.run_action(ctx, "Desactivar hotspot", "deactivate-hotspot", &[]);
+                        }
+                    } else if ui
+                        .add_enabled(s.proxy_active, egui::Button::new("Activar hotspot"))
+                        .clicked()
+                    {
+                        self.run_action(ctx, "Activar hotspot", "activate-hotspot", &[]);
+                    }
+                    if ui.button("Ver detalle").clicked() {
+                        self.tab = Tab::Hotspot;
+                    }
+                });
+                if !s.proxy_active {
+                    ui.label(RichText::new("Requiere proxy activo.").small().color(Color32::from_gray(150)));
+                }
+            });
+
+            // Ethernet
+            card(&mut cols[1], "Comparticion Ethernet (Askey)", |ui| {
+                ui.horizontal(|ui| {
+                    big_state(ui, "ACTIVADO", s.ethernet_active);
+                    ui.label(format!("{} ({})", ETHERNET_CONN, ETHERNET_IFACE));
+                });
+                kv(ui, "IP P51", ETHERNET_ADDRESS);
+                kv(ui, "DHCP", ETHERNET_DHCP_RANGE);
+                match &s.ethernet_error {
+                    Some(e) => {
+                        ui.colored_label(RED_FG, format!("Perfil con problemas: {}", e));
+                    }
+                    None => {
+                        ui.colored_label(GREEN_FG, "Perfil valido.");
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if s.ethernet_active {
+                        if ui.button("Desactivar Ethernet").clicked() {
+                            self.run_action(ctx, "Desactivar Ethernet", "deactivate-ethernet", &[]);
+                        }
+                    } else if ui
+                        .add_enabled(
+                            s.proxy_active && !s.hotspot_active,
+                            egui::Button::new("Activar Ethernet"),
+                        )
+                        .clicked()
+                    {
+                        self.tab = Tab::Ethernet;
+                    }
+                    if ui.button("Ver detalle").clicked() {
+                        self.tab = Tab::Ethernet;
+                    }
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+        card(ui, "Resumen rapido", |ui| {
+            if let Some(ip) = &s.saved_ip {
+                ui.label(format!("IP guardada: {}", ip));
+            } else {
+                ui.label("IP guardada: ninguna");
+            }
+            ui.label(format!(
+                "tun2socks: {}",
+                if s.tun2socks_installed {
+                    format!("{} {}", s.tun2socks_path, s.tun2socks_version)
+                } else {
+                    "no instalado (pestana Proxy para instalarlo)".to_string()
+                }
+            ));
+            ui.label(format!("Ruta IPv4: {}", s.ipv4_default.lines().next().unwrap_or("(sin ruta)")));
+            let total_clients = if s.hotspot_active {
+                s.clients.matches("Station ").count()
+            } else {
+                0
+            };
+            ui.label(format!("Clientes Wi-Fi detectados: {}", total_clients));
+        });
+    }
+
+    // ------------------------- Proxy -------------------------
+    fn ui_proxy(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.status.clone();
+        ui.heading("Proxy SOCKS5 + tun2socks");
+        ui.add_space(6.0);
+
+        card(ui, "Servidor SOCKS5", |ui| {
+            egui::Grid::new("proxy_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("IP del servidor");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ip).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Puerto");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(90.0));
+                    ui.end_row();
+                    ui.label("Usuario (opcional)");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_user).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Clave (opcional)");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_pass)
+                                .password(!self.show_pass)
+                                .desired_width(220.0),
+                        );
+                        ui.checkbox(&mut self.show_pass, "Mostrar");
+                    });
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Guardar configuracion").clicked() {
+                    match self.apply_edits(true) {
+                        Ok(()) => {
+                            self.last_msg = format!("Configuracion guardada en {}.", CONFIG_FILE);
+                            self.last_ok = Some(true);
+                            self.refresh_status();
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+                if ui.button("Probar TCP").clicked() {
+                    if self.prepare_edits() {
+                        let ip = self.cfg.proxy_ip.clone();
+                        let port = self.cfg.proxy_port.to_string();
+                        self.run_tool_internal(ctx, "Prueba TCP al proxy", "probe-tcp", &[&ip, &port]);
+                    }
+                }
+                if self.edits_dirty() {
+                    ui.colored_label(AMBER_FG, "Cambios sin guardar");
+                } else {
+                    ui.colored_label(GREEN_FG, "Configuracion al dia");
+                }
+            });
+            if !self.edit_user.is_empty() {
+                ui.label(
+                    RichText::new("Con autenticacion SOCKS5: el usuario y la clave se codifican en la URL de tun2socks.")
+                        .small()
+                        .color(Color32::from_gray(150)),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, "Control del tunel", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if s.proxy_active {
+                    if ui.button("Desactivar proxy").clicked() {
+                        self.run_action(ctx, "Desactivar proxy", "deactivate-proxy", &[]);
+                    }
+                    if ui.button("Verificar / reparar").clicked() {
+                        self.run_action(ctx, "Verificar proxy", "activate-proxy", &[]);
+                    }
+                } else if ui.button("Activar proxy (kill switch global)").clicked() {
+                    self.run_action(ctx, "Activar proxy", "activate-proxy", &[]);
+                }
+                if ui.button("Estado completo").clicked() {
+                    self.run_tool_internal(ctx, "Estado del proxy", "check-system", &[]);
+                }
+            });
+            ui.add_space(6.0);
+            kv(ui, "Estado", if s.proxy_active { "ACTIVO y verificado" } else { "DESACTIVADO / inconsistente" });
+            kv(ui, "Kill switch", if s.killswitch { "ACTIVADO" } else { "DESACTIVADO" });
+            kv(ui, "Ruta default IPv4", s.ipv4_default.lines().next().unwrap_or("(ninguna)"));
+            kv(ui, "Ruta default IPv6", s.ipv6_default.lines().next().unwrap_or("(ninguna)"));
+            if let Some(p) = &s.proxy_info {
+                kv(ui, "IP en estado", &p.ip);
+                kv(ui, "Interfaz upstream", &p.iface);
+                kv(ui, "Gateway upstream", if p.gw.is_empty() { "-" } else { &p.gw });
+                kv(ui, "Ruta /32 agregada", if p.route_added == "1" { "Si" } else { "No" });
+                kv(ui, "IPv6 previo", &p.ipv6);
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, "IP guardada", |ui| {
+            ui.label(format!("Actual: {}", self.cfg.proxy_ip));
+            ui.label(format!(
+                "Guardada: {}",
+                s.saved_ip.as_deref().unwrap_or("ninguna")
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Guardar IP actual").clicked() {
+                    if self.prepare_edits() {
+                        self.run_action(ctx, "Guardar IP", "save-ip", &[]);
+                    }
+                }
+                if ui.button("Cargar IP guardada").clicked() {
+                    self.run_action(ctx, "Cargar IP", "load-ip", &[]);
+                    // Tras cargar se refresca la edicion en el siguiente polling.
+                }
+                if ui.button("Eliminar IP guardada").clicked() {
+                    self.run_action(ctx, "Eliminar IP", "delete-ip", &[]);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        card(ui, "Instalador de tun2socks", |ui| {
+            if s.tun2socks_installed {
+                ui.colored_label(
+                    GREEN_FG,
+                    format!("Instalado: {} ({})", s.tun2socks_path, s.tun2socks_version),
+                );
+                ui.label("No se descargara ni reemplazara mientras exista.");
+            } else {
+                ui.colored_label(RED_FG, "tun2socks no instalado.");
+                ui.label(format!("Destino: {}", TUN2SOCKS_DEFAULT));
+                ui.label(format!("Version: {}  |  SHA-256 verificado", TUN2SOCKS_VERSION));
+                ui.horizontal(|ui| {
+                    ui.label("Metodo:");
+                    ui.radio_value(&mut self.install_method, "1".to_string(), "Descarga directa");
+                    ui.radio_value(&mut self.install_method, "2".to_string(), "Mediante SOCKS5");
+                });
+                if ui.button("Descargar e instalar tun2socks").clicked() {
+                    let method = self.install_method.clone();
+                    self.run_action(ctx, "Instalar tun2socks", "install-tun2socks", &[&method]);
+                }
+                ui.label(
+                    RichText::new("Solo Linux x86_64. Requiere curl. Verifica SHA-256 y --version antes de instalar.")
+                        .small()
+                        .color(Color32::from_gray(150)),
+                );
+            }
+        });
+    }
+
+    // ------------------------- Hotspot -------------------------
+    fn ui_hotspot(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.status.clone();
+        ui.heading("Hotspot Wi-Fi");
+        ui.add_space(6.0);
+        card(ui, "Estado del hotspot", |ui| {
+            ui.horizontal(|ui| {
+                big_state(ui, "ACTIVADO", s.hotspot_active);
+                ui.label(format!("SSID: {}", HOTSPOT_SSID));
+            });
+            kv(ui, "Perfil NetworkManager", HOTSPOT_CONN);
+            kv(ui, "Interfaz", HOTSPOT_IFACE);
+            kv(ui, "Subred", HOTSPOT_NETWORK);
+            kv(ui, "Salida", TUN);
+            kv(ui, "ip_forward", &s.ip_forward);
+            kv(ui, "Kill switch", if s.killswitch { "ACTIVADO" } else { "DESACTIVADO" });
+            match &s.hotspot_error {
+                Some(e) => {
+                    ui.colored_label(RED_FG, format!("Perfil: {}", e));
+                }
+                None => {
+                    ui.colored_label(GREEN_FG, "Perfil hotspot valido.");
+                }
+            }
+            if s.hotspot_active && !s.hotspot_on_iface {
+                ui.colored_label(AMBER_FG, "El perfil activo esta en otra interfaz.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if s.hotspot_active {
+                    if ui.button("Desactivar hotspot").clicked() {
+                        self.run_action(ctx, "Desactivar hotspot", "deactivate-hotspot", &[]);
+                    }
+                } else if ui
+                    .add_enabled(s.proxy_active, egui::Button::new("Activar hotspot"))
+                    .clicked()
+                {
+                    self.run_action(ctx, "Activar hotspot", "activate-hotspot", &[]);
+                }
+                if ui.button("Validar perfil").clicked() {
+                    self.run_action(ctx, "Validar hotspot", "validate-hotspot", &[]);
+                }
+            });
+            if !s.proxy_active {
+                ui.colored_label(AMBER_FG, "Primero activa y verifica el proxy tun2socks.");
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, "Perfil / reparacion", |ui| {
+            ui.label("Repara el perfil existente o crealo si no existe.");
+            ui.horizontal(|ui| {
+                ui.label("Clave WPA (solo si hay que crearlo):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hotspot_password)
+                        .password(true)
+                        .desired_width(180.0),
+                );
+            });
+            if ui.button("Crear / reparar perfil hotspot").clicked() {
+                let pwd = self.hotspot_password.clone();
+                if pwd.is_empty() {
+                    self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[]);
+                } else {
+                    self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[&pwd]);
+                }
+            }
+            ui.label(
+                RichText::new("Configura: AP, ipv4.method shared (10.42.0.1/24), IPv6 disabled y autoconnect no.")
+                    .small()
+                    .color(Color32::from_gray(150)),
+            );
+        });
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            card(&mut cols[0], "Clientes conectados", |ui| {
+                if s.clients.trim().is_empty() || s.clients.contains("no esta instalado") {
+                    ui.label(if s.clients.trim().is_empty() {
+                        "No se detectan clientes."
+                    } else {
+                        s.clients.as_str()
+                    });
+                } else {
+                    let mut any = false;
+                    for line in s.clients.lines() {
+                        if line.contains("Station ")
+                            || line.contains("signal:")
+                            || line.contains("connected time:")
+                            || line.contains("rx bitrate:")
+                            || line.contains("tx bitrate:")
+                        {
+                            ui.monospace(line.trim());
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        ui.label("No se detectan clientes.");
+                    }
+                }
+            });
+            card(&mut cols[1], "Concesiones DHCP", |ui| {
+                leases_view(ui, &s.hotspot_leases);
+            });
+        });
+    }
+
+    // ------------------------- Ethernet -------------------------
+    fn ui_ethernet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.status.clone();
+        ui.heading("Comparticion Ethernet hacia Askey");
+        ui.add_space(6.0);
+        card(ui, "Estado Ethernet", |ui| {
+            ui.horizontal(|ui| {
+                big_state(ui, "ACTIVADO", s.ethernet_active);
+                ui.label(format!("Perfil: {}", ETHERNET_CONN));
+            });
+            kv(ui, "Interfaz", ETHERNET_IFACE);
+            kv(ui, "IP del P51", ETHERNET_ADDRESS);
+            kv(ui, "Rango DHCP", ETHERNET_DHCP_RANGE);
+            kv(ui, "Red", ETHERNET_NETWORK);
+            kv(ui, "Gateway/DNS anunciado", "192.168.1.2");
+            kv(ui, "ip_forward", &s.ip_forward);
+            match &s.ethernet_error {
+                Some(e) => {
+                    ui.colored_label(RED_FG, format!("Perfil: {}", e));
+                }
+                None => {
+                    ui.colored_label(GREEN_FG, "Perfil Ethernet valido.");
+                }
+            }
+            if s.ethernet_active && !s.ethernet_on_iface {
+                ui.colored_label(AMBER_FG, "El perfil activo esta en una interfaz inesperada.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if s.ethernet_active {
+                    if ui.button("Desactivar Ethernet").clicked() {
+                        self.run_action(ctx, "Desactivar Ethernet", "deactivate-ethernet", &[]);
+                    }
+                }
+                if ui.button("Validar perfil").clicked() {
+                    self.run_action(ctx, "Validar Ethernet", "validate-ethernet", &[]);
+                }
+                if ui.button("Crear / reparar perfil").clicked() {
+                    self.run_action(ctx, "Reparar perfil Ethernet", "repair-ethernet", &[]);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Activar comparticion Ethernet", |ui| {
+            ui.colored_label(
+                AMBER_FG,
+                "IMPORTANTE: antes de continuar, ambos pools DHCP del Askey deben estar en Disable:",
+            );
+            ui.label("  Indice 0: TEF_IPTV");
+            ui.label("  Indice 1: DHCP general");
+            ui.label("Si alguno sigue activo, puede entregar gateway 192.168.1.1 y evitar el tunel.");
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.confirm_ethernet,
+                "Confirmo que ambos pools DHCP del Askey estan desactivados",
+            );
+            let can_activate = s.proxy_active
+                && !s.hotspot_active
+                && self.confirm_ethernet
+                && !s.ethernet_active;
+            if ui
+                .add_enabled(can_activate, egui::Button::new("Activar comparticion Ethernet"))
+                .clicked()
+            {
+                self.run_action(
+                    ctx,
+                    "Activar Ethernet",
+                    "activate-ethernet",
+                    &["DESACTIVADOS"],
+                );
+            }
+            if !s.proxy_active {
+                ui.label(RichText::new("Requiere proxy activo y verificado.").small().color(Color32::from_gray(150)));
+            }
+            if s.hotspot_active {
+                ui.label(RichText::new("Desactiva antes el hotspot Wi-Fi.").small().color(Color32::from_gray(150)));
+            }
+            if !self.confirm_ethernet {
+                ui.label(RichText::new("Marca la confirmacion para habilitar el boton.").small().color(Color32::from_gray(150)));
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, "Concesiones DHCP Ethernet", |ui| {
+            leases_view(ui, &s.ethernet_leases);
+        });
+    }
+
+    // ------------------------- Herramientas -------------------------
+    fn ui_tools(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Herramientas utiles");
+        ui.label(RichText::new("Diagnostico, pruebas de red y utilidades del sistema.").color(Color32::from_gray(170)));
+        ui.add_space(6.0);
+
+        card(ui, "Pruebas de conectividad", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Probar TCP al proxy").clicked() {
+                    if self.prepare_edits() {
+                        let ip = self.cfg.proxy_ip.clone();
+                        let port = self.cfg.proxy_port.to_string();
+                        self.run_tool_internal(ctx, "Prueba TCP proxy", "probe-tcp", &[&ip, &port]);
+                    }
+                }
+                if ui.button("Comprobar sistema y dependencias").clicked() {
+                    self.run_tool_internal(ctx, "Comprobacion del sistema", "check-system", &[]);
+                }
+                if ui.button("Estado completo del gestor").clicked() {
+                    let mut lines = String::new();
+                    lines.push_str(&format!("Proxy activo: {}\n", yesno(self.status.proxy_active)));
+                    lines.push_str(&format!("Kill switch: {}\n", yesno(self.status.killswitch)));
+                    lines.push_str(&format!("Ruta tun0: {}\n", yesno(self.status.route_tun)));
+                    lines.push_str(&format!("DNS tunel: {}\n", yesno(self.status.dns_tun)));
+                    lines.push_str(&format!("Hotspot: {}\n", yesno(self.status.hotspot_active)));
+                    lines.push_str(&format!("Ethernet: {}\n", yesno(self.status.ethernet_active)));
+                    lines.push_str(&self.status.ipv4_default);
+                    lines.push_str(&self.status.ipv6_default);
+                    self.tool_title = "Estado del gestor".to_string();
+                    self.tool_success = Some(true);
+                    self.tool_output = lines;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Host / IP:");
+                ui.add(egui::TextEdit::singleline(&mut self.host_input).desired_width(160.0));
+                if ui.button("Ping").clicked() {
+                    let host = self.host_input.trim().to_string();
+                    if host.is_empty() {
+                        self.last_msg = "Indica un host o IP.".to_string();
+                        self.last_ok = Some(false);
+                    } else {
+                        self.run_tool(
+                            ctx,
+                            "Ping",
+                            "ping",
+                            vec!["-c".into(), "3".into(), "-W".into(), "2".into(), host],
+                        );
+                    }
+                }
+                if ui.button("Resolver DNS").clicked() {
+                    let host = self.host_input.trim().to_string();
+                    if host.is_empty() {
+                        self.last_msg = "Indica un host o IP.".to_string();
+                        self.last_ok = Some(false);
+                    } else {
+                        self.run_tool(
+                            ctx,
+                            "Resolucion DNS",
+                            "getent",
+                            vec!["hosts".into(), host],
+                        );
+                    }
+                }
+                if ui.button("Probar puerto HTTP 80").clicked() {
+                    let host = self.host_input.trim().to_string();
+                    if host.is_empty() {
+                        self.last_msg = "Indica un host o IP.".to_string();
+                        self.last_ok = Some(false);
+                    } else {
+                        self.run_tool_internal(ctx, "Prueba TCP 80", "probe-tcp", &[&host, "80"]);
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "IP publica y pruebas HTTP", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("URL:");
+                ui.add(egui::TextEdit::singleline(&mut self.url_input).desired_width(300.0));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("IP publica directa").clicked() {
+                    self.run_tool(
+                        ctx,
+                        "IP publica directa",
+                        "curl",
+                        vec![
+                            "-sS".into(),
+                            "--max-time".into(),
+                            "8".into(),
+                            "https://api.ipify.org".into(),
+                        ],
+                    );
+                }
+                if ui.button("IP publica via proxy").clicked() {
+                    if self.prepare_edits() {
+                        let mut args = vec![
+                            "-sS".into(),
+                            "--max-time".into(),
+                            "12".into(),
+                            "--socks5-hostname".into(),
+                            format!("{}:{}", self.cfg.proxy_ip, self.cfg.proxy_port),
+                        ];
+                        if !self.cfg.proxy_user.is_empty() {
+                            args.push("--proxy-user".into());
+                            args.push(format!("{}:{}", self.cfg.proxy_user, self.cfg.proxy_pass));
+                        }
+                        args.push("https://api.ipify.org".into());
+                        self.run_tool(ctx, "IP publica via proxy", "curl", args);
+                    }
+                }
+                if ui.button("Descargar URL").clicked() {
+                    let url = self.url_input.trim().to_string();
+                    if url.is_empty() {
+                        self.last_msg = "Indica una URL.".to_string();
+                        self.last_ok = Some(false);
+                    } else {
+                        self.run_tool(
+                            ctx,
+                            "Descarga HTTP",
+                            "curl",
+                            vec![
+                                "-sS".into(),
+                                "-I".into(),
+                                "--max-time".into(),
+                                "10".into(),
+                                url,
+                            ],
+                        );
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Inspeccion del sistema", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rutas IPv4").clicked() {
+                    self.run_tool(ctx, "Rutas IPv4", "ip", vec!["-4".into(), "route".into()]);
+                }
+                if ui.button("Rutas IPv6").clicked() {
+                    self.run_tool(ctx, "Rutas IPv6", "ip", vec!["-6".into(), "route".into()]);
+                }
+                if ui.button("Direcciones").clicked() {
+                    self.run_tool(ctx, "Direcciones", "ip", vec!["-br".into(), "address".into()]);
+                }
+                if ui.button("Reglas nftables").clicked() {
+                    self.run_tool(
+                        ctx,
+                        "Tabla kill switch",
+                        "nft",
+                        vec!["list".into(), "table".into(), "inet".into(), KILLSWITCH_TABLE.into()],
+                    );
+                }
+                if ui.button("resolvectl").clicked() {
+                    self.run_tool(ctx, "resolvectl", "resolvectl", vec!["status".into(), TUN.into()]);
+                }
+                if ui.button("nmcli dispositivos").clicked() {
+                    self.run_tool(ctx, "nmcli devices", "nmcli", vec!["device".into(), "status".into()]);
+                }
+                if ui.button("nmcli conexiones").clicked() {
+                    self.run_tool(
+                        ctx,
+                        "nmcli connections",
+                        "nmcli",
+                        vec!["connection".into(), "show".into()],
+                    );
+                }
+                if ui.button("Puertos escuchando").clicked() {
+                    self.run_tool(ctx, "Puertos", "ss", vec!["-lntup".into()]);
+                }
+                if ui.button("Vecinos ARP").clicked() {
+                    self.run_tool(ctx, "Vecinos", "ip", vec!["neigh".into()]);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Salida de la ultima herramienta", |ui| {
+            ui.horizontal(|ui| {
+                if !self.tool_title.is_empty() {
+                    let color = match self.tool_success {
+                        Some(true) => GREEN_FG,
+                        Some(false) => RED_FG,
+                        None => Color32::from_gray(190),
+                    };
+                    ui.colored_label(color, &self.tool_title);
+                    if ui.button("Copiar salida").clicked() {
+                        let t = self.tool_output.clone();
+                        self.copy(ctx, &t, "Salida");
+                    }
+                } else {
+                    ui.label("Ejecuta una herramienta para ver la salida aqui.");
+                }
+                if self.job_rx.is_some() {
+                    ui.spinner();
+                }
+            });
+            if !self.tool_output.is_empty() {
+                ui.separator();
+                egui::ScrollArea::both().max_height(280.0).show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&self.tool_output).monospace())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+            }
+        });
+        ui.add_space(8.0);
+        card(ui, "Perfiles NetworkManager", |ui| {
+            ui.label("Si los perfiles no existen o son incorrectos, crealos/reparalos desde aqui.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Reparar perfil Ethernet").clicked() {
+                    self.run_action(ctx, "Reparar perfil Ethernet", "repair-ethernet", &[]);
+                }
+                if ui.button("Reparar perfil hotspot").clicked() {
+                    self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[]);
+                }
+            });
+        });
+    }
+
+    // ------------------------- Log -------------------------
+    fn ui_log(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Registro y actividad");
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            card(&mut cols[0], "Actividad de la interfaz", |ui| {
+                if ui.button("Limpiar historial").clicked() {
+                    self.activity.clear();
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    if self.activity.is_empty() {
+                        ui.label("Sin actividad todavia.");
+                    }
+                    for entry in self.activity.iter().rev() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(&entry.time);
+                            let color = if entry.success { GREEN_FG } else { RED_FG };
+                            ui.colored_label(color, if entry.success { "OK" } else { "ERROR" });
+                            ui.label(RichText::new(&entry.title).strong());
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.detail).monospace().small(),
+                            )
+                            .wrap(),
+                        );
+                        ui.separator();
+                    }
+                });
+            });
+            card(&mut cols[1], "Log de tun2socks", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.log_auto, "Auto-actualizar");
+                    if ui.button("Actualizar log").clicked() {
+                        self.reload_log();
+                    }
+                    if ui.button("Copiar log").clicked() {
+                        let t = self.log_text.clone();
+                        self.copy(ctx, &t, "Log");
+                    }
+                    if ui.button("Vaciar log").clicked() {
+                        match fs::write(LOG, "") {
+                            Ok(()) => {
+                                self.log_text.clear();
+                                self.last_msg = "Log vaciado.".to_string();
+                                self.last_ok = Some(true);
+                            }
+                            Err(e) => {
+                                self.last_msg = format!("No se pudo vaciar el log: {}", e);
+                                self.last_ok = Some(false);
+                            }
+                        }
+                    }
+                });
+                ui.label(RichText::new(LOG).small().monospace().color(Color32::from_gray(150)));
+                ui.separator();
+                egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
+                    if self.log_text.is_empty() {
+                        ui.label("(log vacio o inexistente)");
+                    } else {
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.log_text).monospace().small())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Diagnostico completo", |ui| {
+            let diag = self.diagnostics_text();
+            egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&diag).monospace().small())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copiar diagnostico").clicked() {
+                    self.copy(ctx, &diag, "Diagnostico");
+                }
+                if ui.button("Guardar en /tmp").clicked() {
+                    let path = "/tmp/proxy-manager-diagnostico.txt";
+                    match write_private(path, &diag) {
+                        Ok(()) => {
+                            self.last_msg = format!("Diagnostico guardado en {}.", path);
+                            self.last_ok = Some(true);
+                        }
+                        Err(e) => {
+                            self.last_msg = format!("Error guardando diagnostico: {}", e);
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // ------------------------- Ajustes -------------------------
+    fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Ajustes");
+        ui.add_space(6.0);
+        card(ui, "Configuracion del proxy", |ui| {
+            ui.label(format!(
+                "Archivo de configuracion persistente: {} (permisos 600)",
+                CONFIG_FILE
+            ));
+            egui::Grid::new("settings_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("IP SOCKS5");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ip).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Puerto SOCKS5");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(90.0));
+                    ui.end_row();
+                    ui.label("Usuario");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_user).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Clave");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_pass)
+                                .password(!self.show_pass)
+                                .desired_width(220.0),
+                        );
+                        ui.checkbox(&mut self.show_pass, "Mostrar");
+                    });
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Guardar configuracion").clicked() {
+                    match self.apply_edits(true) {
+                        Ok(()) => {
+                            self.last_msg = format!("Configuracion guardada en {}.", CONFIG_FILE);
+                            self.last_ok = Some(true);
+                            self.refresh_status();
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+                if ui.button("Restaurar valores por defecto").clicked() {
+                    self.edit_ip = DEFAULT_PROXY_IP.to_string();
+                    self.edit_port = PROXY_PORT.to_string();
+                    self.edit_user.clear();
+                    self.edit_pass.clear();
+                    match self.apply_edits(true) {
+                        Ok(()) => {
+                            self.last_msg = "Valores por defecto restaurados y guardados.".to_string();
+                            self.last_ok = Some(true);
+                            self.refresh_status();
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new("Los cambios se aplican a los comandos ejecutados desde la GUI (se guardan antes de cada accion).")
+                    .small()
+                    .color(Color32::from_gray(150)),
+            );
+        });
+        ui.add_space(8.0);
+        card(ui, "Comportamiento de la interfaz", |ui| {
+            ui.checkbox(&mut self.auto_refresh, "Actualizar estado automaticamente");
+            ui.horizontal(|ui| {
+                ui.label("Intervalo:");
+                ui.add(egui::Slider::new(&mut self.refresh_secs, 1..=30).suffix(" s"));
+            });
+            ui.checkbox(&mut self.log_auto, "Actualizar log automaticamente en la pestana Registro");
+            ui.horizontal(|ui| {
+                ui.label("Tema:");
+                if ui.button("Oscuro").clicked() {
+                    self.dark = true;
+                    apply_theme(ctx, true);
+                }
+                if ui.button("Claro").clicked() {
+                    self.dark = false;
+                    apply_theme(ctx, false);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        card(ui, "Rutas y archivos", |ui| {
+            egui::Grid::new("paths_grid")
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    for (k, v) in [
+                        ("Configuracion", CONFIG_FILE),
+                        ("Estado proxy", STATE),
+                        ("PID tun2socks", PIDFILE),
+                        ("Log", LOG),
+                        ("IP guardada", SAVED_IP),
+                        ("Estado hotspot", HOTSPOT_STATE),
+                        ("Estado Ethernet", ETHERNET_STATE),
+                        ("Bloqueo", LOCKFILE),
+                        ("Tabla nftables", KILLSWITCH_TABLE),
+                        ("tun2socks", &self.status.tun2socks_path),
+                    ] {
+                        ui.label(RichText::new(k).color(Color32::from_gray(170)));
+                        ui.monospace(v);
+                        ui.end_row();
+                    }
+                });
+            ui.label(
+                RichText::new("Configuracion de red: hotspot en wlp4s0 (10.42.0.0/24), Ethernet en enp0s25 (192.168.1.0/24).")
+                    .small()
+                    .color(Color32::from_gray(150)),
+            );
+        });
+        ui.add_space(8.0);
+        card(ui, "Zona de riesgo", |ui| {
+            ui.colored_label(
+                AMBER_FG,
+                "Desactivar el proxy restaura la red normal y retira el kill switch.",
+            );
+            if ui.button("Desactivar proxy y restaurar red").clicked() {
+                self.run_action(ctx, "Desactivar proxy", "deactivate-proxy", &[]);
+            }
+        });
+    }
+
+    fn ui_about(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        ui.heading("Ayuda / Acerca de");
+        ui.add_space(6.0);
+        card(ui, "Proxy Manager 2.x (Rust + egui)", |ui| {
+            ui.label("Gestor unificado de SOCKS5 + tun2socks + hotspot Wi-Fi + Ethernet compartido.");
+            ui.label("Proteccion fail-closed: el host solo sale por tun0; clientes solo IPv4 hacia tun0.");
+            ui.label("IPv6 bloqueado fuera de loopback; DNS del tunel via systemd-resolved.");
+        });
+        ui.add_space(8.0);
+        card(ui, "Flujo recomendado", |ui| {
+            ui.label("1. Configura IP/puerto/usuario del proxy en Proxy o Ajustes y guarda.");
+            ui.label("2. Instala tun2socks si no esta instalado (pestana Proxy).");
+            ui.label("3. Pulsa 'Activar proxy'. Se instala el kill switch antes de cambiar la ruta.");
+            ui.label("4. Opcional: activa hotspot Wi-Fi o comparticion Ethernet.");
+            ui.label("5. Usa Herramientas para diagnostico y Registro para revisar el log.");
+        });
+        ui.add_space(8.0);
+        card(ui, "Seguridad", |ui| {
+            ui.label("La GUI se ejecuta como root mediante sudo o pkexec.");
+            ui.label("Las acciones se lanzan como procesos internos y no se solapan con el menu CLI.");
+            ui.label("El archivo de configuracion se guarda con permisos 600.");
+        });
+        ui.add_space(8.0);
+        card(ui, "Modo terminal", |ui| {
+            ui.label("Ejecuta 'proxy-manager --cli' para usar el menu clasico de terminal.");
+        });
+    }
+}
+
+impl eframe::App for ProxyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_job(ctx);
+        let now = Instant::now();
+        if self.auto_refresh && now.duration_since(self.last_refresh).as_secs() >= self.refresh_secs {
+            self.refresh_status();
+        }
+        if self.log_auto
+            && self.tab == Tab::Log
+            && now.duration_since(self.last_log_refresh).as_secs() >= 1
+        {
+            self.reload_log();
+        }
+        if self.job_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else if self.auto_refresh {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+            self.ui_top(ui, ctx);
+        });
+        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+            self.ui_bottom(ui);
+        });
+        egui::SidePanel::left("nav_panel")
+            .resizable(false)
+            .exact_width(196.0)
+            .show(ctx, |ui| {
+                self.ui_nav(ui);
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab {
+                    Tab::Dashboard => self.ui_dashboard(ui, ctx),
+                    Tab::Proxy => self.ui_proxy(ui, ctx),
+                    Tab::Hotspot => self.ui_hotspot(ui, ctx),
+                    Tab::Ethernet => self.ui_ethernet(ui, ctx),
+                    Tab::Tools => self.ui_tools(ui, ctx),
+                    Tab::Log => self.ui_log(ui, ctx),
+                    Tab::Settings => self.ui_settings(ui, ctx),
+                    Tab::About => self.ui_about(ui, ctx),
+                });
+        });
+    }
+}
+
+// ------------------------- Helpers visuales -------------------------
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = Color32::from_rgb(19, 22, 29);
+        v.window_fill = Color32::from_rgb(25, 29, 38);
+        v.extreme_bg_color = Color32::from_rgb(12, 14, 19);
+        v.faint_bg_color = Color32::from_rgb(30, 35, 46);
+        v.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        v
+    } else {
+        let mut v = egui::Visuals::light();
+        v.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        v
+    };
+    visuals.widgets.inactive.corner_radius = 6.into();
+    visuals.widgets.hovered.corner_radius = 6.into();
+    visuals.widgets.active.corner_radius = 6.into();
+    ctx.set_visuals(visuals);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    ctx.set_style(style);
+}
+
+fn yesno(b: bool) -> &'static str {
+    if b { "si" } else { "no" }
+}
+
+fn chip(ui: &mut egui::Ui, label: &str, active: bool) {
+    let (bg, fg) = if active {
+        (GREEN_BG, GREEN_FG)
+    } else {
+        (Color32::from_rgb(48, 52, 62), Color32::from_rgb(190, 195, 205))
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(format!("{}: {}", label, if active { "ON" } else { "OFF" })).color(fg).strong().size(12.0));
+        });
+}
+
+fn big_state(ui: &mut egui::Ui, text: &str, active: bool) {
+    let (bg, fg) = if active { (GREEN_BG, GREEN_FG) } else { (RED_BG, RED_FG) };
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(fg).strong());
+        });
+}
+
+fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(key).color(Color32::from_gray(165)));
+        ui.label(RichText::new(value).strong());
+    });
+}
+
+fn health_row(ui: &mut egui::Ui, label: &str, ok: bool) {
+    ui.horizontal(|ui| {
+        let (bg, fg, txt) = if ok {
+            (GREEN_BG, GREEN_FG, "OK")
+        } else {
+            (RED_BG, RED_FG, "FALLO")
+        };
+        egui::Frame::new()
+            .fill(bg)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(txt).color(fg).strong().size(11.0));
+            });
+        ui.label(label);
+    });
+}
+
+fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(27, 31, 41)
+    } else {
+        Color32::from_rgb(248, 249, 252)
+    };
+    let stroke = if ui.visuals().dark_mode {
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(45, 51, 65))
+    } else {
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(210, 215, 225))
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(title).size(16.0).strong());
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(4.0);
+            add(ui);
+        });
+}
+
+fn leases_view(ui: &mut egui::Ui, leases: &str) {
+    if leases.trim().is_empty() {
+        ui.label("No se encontro el archivo de concesiones DHCP o esta vacio.");
+        return;
+    }
+    egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new("Vence              MAC                IP              Nombre  Cliente-ID\n")
+                    .monospace()
+                    .strong()
+                    .small(),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        for line in leases.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let text = if parts.len() >= 4 {
+                format!(
+                    "{:<18} {:<18} {:<15} {:<8} {}",
+                    parts[0],
+                    parts[1],
+                    parts[2],
+                    parts[3],
+                    parts.get(4).copied().unwrap_or("")
+                )
+            } else {
+                line.to_string()
+            };
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().small())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+        }
+    });
+}
+
+// ------------------------- Punto de entrada GUI -------------------------
+fn launch_gui(cfg: Config) -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_app_id("proxy-manager")
+            .with_title("Proxy Manager - SOCKS5 + tun2socks"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Proxy Manager - SOCKS5 + tun2socks",
+        options,
+        Box::new(move |cc| Ok(Box::new(ProxyApp::new(cc, cfg)))),
+    )
+    .map_err(|e| format!("{}", e))
+}
+
+pub fn run_gui(cfg: Config) -> Result<(), String> {
+    match launch_gui(cfg.clone()) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if env::var_os("WAYLAND_DISPLAY").is_some() {
+                eprintln!(
+                    "No se pudo iniciar con Wayland ({}); reintentando con X11...",
+                    first_err
+                );
+                env::remove_var("WAYLAND_DISPLAY");
+                launch_gui(cfg)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
