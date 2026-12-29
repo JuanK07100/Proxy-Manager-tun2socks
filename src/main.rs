@@ -8499,6 +8499,22 @@ mod tests {
     }
 
     #[test]
+    fn diagnostico_gui_no_expone_credenciales_socks5() {
+        let gui_src = include_str!("gui.rs");
+        let ini = gui_src.find("fn diagnostics_text(").unwrap();
+        let fin = gui_src[ini..]
+            .find("// ------------------------- Barra superior")
+            .unwrap()
+            + ini;
+        let diag = &gui_src[ini..fin];
+        assert!(!diag.contains("proxy_user"));
+        assert!(!diag.contains("proxy_pass"));
+        assert!(!diag.contains("cfg.socks"));
+        assert!(!diag.contains("socks5://"));
+        assert!(!diag.contains("usuario"));
+    }
+
+    #[test]
     fn sha256_archivo_y_descarga_conservan_comportamiento() {
         if !command_exists("curl") {
             return;

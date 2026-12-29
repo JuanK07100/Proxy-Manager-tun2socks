@@ -722,10 +722,9 @@ impl ProxyApp {
         o.push_str("===== PROXY MANAGER - DIAGNOSTICO =====\n");
         o.push_str(&format!("Fecha: {}\n", time_hms()));
         o.push_str(&format!(
-            "Proxy configurado: {}:{} (usuario: {})\n",
+            "Proxy configurado: {}:{}\n",
             cfg.proxy_ip,
-            cfg.proxy_port,
-            if cfg.proxy_user.is_empty() { "ninguno" } else { &cfg.proxy_user }
+            cfg.proxy_port
         ));
         o.push_str(&format!("Proxy activo: {}\n", yesno(s.proxy_active)));
         if let Some(p) = &s.proxy_info {

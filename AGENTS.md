@@ -219,21 +219,33 @@ La prueba con el binario `tun2socks` v2.7.0 instalado validó el parseo del YAML
 
 ### 5.2. Credenciales en logs de tun2socks
 
-tun2socks v2.7.0 contiene esta llamada:
+Auditoría de Fase 1 (ver `docs/FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md`):
+
+tun2socks v2.7.0 contiene esta llamada en `engine/engine.go:250`:
 
 ```go
 log.Infof("[STACK] %s <-> %s", k.Device, k.Proxy)
 ```
 
-La URI del proxy puede contener usuario y contraseña.
+La URI del proxy puede contener usuario y contraseña. La exposición en nivel
+`info` está confirmada con el binario real en namespace aislado. La auditoría
+también confirmó una ruta `Fatal` que puede incluir la URI si una URI
+malformada hace fallar `url.Parse`; el YAML validado de Proxy Manager no puede
+generar esa URI, pero un YAML manipulado por root sí.
 
-Por tanto:
-- El nivel `info` puede registrar secretos.
-- U1A-3 configura `loglevel: warn` en el YAML como mitigación inicial; no asumir que cambiar el nivel elimina todas las filtraciones.
-- Revisar también los demás caminos de logging.
+Garantías y reglas vigentes:
+- U1A-3 configura `loglevel: warn` fijo en el YAML tipado; esta mitigación es
+  la que mantiene los mensajes `warn`/`error` libres de credenciales en los
+  caminos probados. No cambiar a `info` ni permitir niveles configurables.
+- No asumir que `loglevel: warn` elimina todas las filtraciones posibles; las
+  rutas de logging deben revisarse ante cualquier cambio de versión o flujo.
 - No registrar el contenido del YAML ni la URI completa.
+- El diagnóstico de la GUI no debe mostrar usuario, contraseña ni URI SOCKS5;
+  la prueba `diagnostico_gui_no_expone_credenciales_socks5` lo cubre.
+- No filtrar logs con sustituciones superficiales; si aparece una fuga nueva,
+  evaluar el camino exacto y conservar diagnósticos útiles.
 
-Cada corrección o cambio de este flujo debe probarse con credenciales ficticias identificables (`SOCKS_USER_MARKER` / `SOCKS_PASSWORD_MARKER`), verificando argv, stdout/stderr, log, diagnóstico y mensajes de error.
+Cada corrección o cambio de este flujo debe probarse con credenciales ficticias identificables (`SOCKS_USER_MARKER_2026` / `SOCKS_PASSWORD_MARKER_2026`), verificando argv, stdout/stderr, log, diagnóstico y mensajes de error.
 
 ### 5.3. Credenciales de curl
 
