@@ -618,8 +618,8 @@ sudo pacman -S clang mold
 ### Compilar
 
 ```bash
-git clone https://github.com/TU_USUARIO/proxy-manager.git
-cd proxy-manager
+git clone https://github.com/JuanK07100/Proxy-Manager-tun2socks.git
+cd Proxy-Manager-tun2socks
 ./build.sh
 ```
 
@@ -697,13 +697,10 @@ proxy-manager-rust/
 
 ## Licencia
 
-*(Elige una licencia y sustituye este bloque. Opciones comunes:)*
 
-- MIT — permisiva, común en proyectos Rust.
-- Apache-2.0 — permisiva con concesión explícita de patentes.
-- GPL-3.0 — copyleft, obliga a liberar derivados.
+Este proyecto está distribuido bajo la licencia **MIT**.
+Consulta el archivo [LICENSE](LICENSE) para conocer los términos completos
 
-Añade un archivo `LICENSE` en la raíz y actualiza esta sección.
 
 ---
 
