@@ -1,0 +1,42 @@
+# ------------------------------------------------------------
+# Rust / Cargo
+# ------------------------------------------------------------
+# Artefactos de compilación (carpeta generada por Cargo)
+/target/
+**/target/
+
+# Binario copiado a la raíz por build.sh
+/proxy-manager
+
+# Backups y archivos de depurac4ión que genera rustfmt / debuggers
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock: en proyectos BINARIO se versiona, NO se ignora.
+# (Si algún día convertís esto en librería, descomentad la línea)
+# Cargo.lock
+
+# ------------------------------------------------------------
+# IDEs / editores
+# ------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ------------------------------------------------------------
+# Sistema operativo
+# ------------------------------------------------------------
+.DS_Store
+Thumbs.db
+
+# ------------------------------------------------------------
+# Archivos temporales del proyecto
+# ------------------------------------------------------------
+# Salida de dump_context.sh (si lo usas para debug)
+contexto.txt
+solo_src.txt
+solo_main.rs
+solo_gui.rs
+main_part_*.rs

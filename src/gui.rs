@@ -30,6 +30,7 @@ struct ProxyInfo {
     gw: String,
     ipv6: String,
     route_added: String,
+    udp_supported: bool,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +40,7 @@ struct Status {
     killswitch: bool,
     route_tun: bool,
     dns_tun: bool,
+    dot_active: bool,
     tun_exists: bool,
     tun_up: bool,
     tun2socks_installed: bool,
@@ -71,13 +73,17 @@ impl Status {
                 gw: st.upstream_gw,
                 ipv6: st.ipv6,
                 route_added: st.route_added,
+                udp_supported: st.udp_supported == "1",
             });
         }
         s.killswitch = killswitch_activo();
         s.route_tun = ruta_por_tunel();
-        s.dns_tun = text_cmd("resolvectl", &["status", TUN]).contains("1.1.1.1");
-        s.tun_exists = Path::new("/sys/class/net").join(TUN).exists();
-        s.tun_up = iface_is_up(TUN);
+        let tun_dev = tun();
+        let dns_status = text_cmd("resolvectl", &["status", tun_dev.as_str()]);
+        s.dns_tun = dns_status.contains("1.1.1.1");
+        s.dot_active = dns_status.contains("+DNSOverTLS");
+        s.tun_exists = Path::new("/sys/class/net").join(&tun_dev).exists();
+        s.tun_up = iface_is_up(&tun_dev);
         s.tun2socks_installed = buscar_tun2socks(cfg);
         s.tun2socks_path = cfg.tun2socks.clone();
         if s.tun2socks_installed {
@@ -161,6 +167,17 @@ pub struct ProxyApp {
     edit_pass: String,
     edit_ethernet_iface: String,
     edit_hotspot_iface: String,
+    edit_tun: String,
+    edit_tun_address: String,
+    edit_metric: String,
+    edit_hotspot_ssid: String,
+    edit_hotspot_network: String,
+    edit_hotspot_conn: String,
+    edit_ethernet_conn: String,
+    edit_ethernet_address: String,
+    edit_ethernet_network: String,
+    edit_ethernet_dhcp_range: String,
+    edit_killswitch_table: String,
     show_pass: bool,
     confirm_ethernet: bool,
     install_method: String,
@@ -201,6 +218,24 @@ impl ProxyApp {
         } else {
             cfg.hotspot_iface.clone()
         };
+        let edit_tun = cfg.tun.clone();
+        let edit_tun_address = cfg.tun_address.clone();
+        let edit_metric = cfg.metric.to_string();
+        let edit_hotspot_ssid = cfg.hotspot_ssid.clone();
+        let edit_hotspot_network = cfg.hotspot_network.clone();
+        let edit_hotspot_conn = cfg.hotspot_conn.clone();
+        let edit_ethernet_conn = cfg.ethernet_conn.clone();
+        let edit_ethernet_address = cfg.ethernet_address.clone();
+        let edit_ethernet_network = cfg.ethernet_network.clone();
+        let edit_ethernet_dhcp_range = cfg.ethernet_dhcp_range.clone();
+        let edit_killswitch_table = cfg.killswitch_table.clone();
+        let install_method = if cfg.proxy_user.is_empty()
+            && cfg.proxy_ip == DEFAULT_PROXY_IP
+        {
+            "1".to_string()
+        } else {
+            "2".to_string()
+        };
         let mut app = Self {
             cfg,
             status: Status::default(),
@@ -211,9 +246,20 @@ impl ProxyApp {
             edit_pass,
             edit_ethernet_iface,
             edit_hotspot_iface,
+            edit_tun,
+            edit_tun_address,
+            edit_metric,
+            edit_hotspot_ssid,
+            edit_hotspot_network,
+            edit_hotspot_conn,
+            edit_ethernet_conn,
+            edit_ethernet_address,
+            edit_ethernet_network,
+            edit_ethernet_dhcp_range,
+            edit_killswitch_table,
             show_pass: false,
             confirm_ethernet: false,
-            install_method: "1".to_string(),
+            install_method,
             hotspot_password: String::new(),
             host_input: "1.1.1.1".to_string(),
             url_input: "https://api.ipify.org".to_string(),
@@ -241,6 +287,139 @@ impl ProxyApp {
     fn refresh_status(&mut self) {
         self.status = Status::gather(&mut self.cfg);
         self.last_refresh = Instant::now();
+    }
+
+    fn load_edits_from_cfg(&mut self) {
+        self.edit_ip = self.cfg.proxy_ip.clone();
+        self.edit_port = self.cfg.proxy_port.to_string();
+        self.edit_user = self.cfg.proxy_user.clone();
+        self.edit_pass = self.cfg.proxy_pass.clone();
+        self.edit_ethernet_iface = if self.cfg.ethernet_iface.is_empty() {
+            ethernet_iface()
+        } else {
+            self.cfg.ethernet_iface.clone()
+        };
+        self.edit_hotspot_iface = if self.cfg.hotspot_iface.is_empty() {
+            hotspot_iface()
+        } else {
+            self.cfg.hotspot_iface.clone()
+        };
+        self.edit_tun = self.cfg.tun.clone();
+        self.edit_tun_address = self.cfg.tun_address.clone();
+        self.edit_metric = self.cfg.metric.to_string();
+        self.edit_hotspot_ssid = self.cfg.hotspot_ssid.clone();
+        self.edit_hotspot_network = self.cfg.hotspot_network.clone();
+        self.edit_hotspot_conn = self.cfg.hotspot_conn.clone();
+        self.edit_ethernet_conn = self.cfg.ethernet_conn.clone();
+        self.edit_ethernet_address = self.cfg.ethernet_address.clone();
+        self.edit_ethernet_network = self.cfg.ethernet_network.clone();
+        self.edit_ethernet_dhcp_range = self.cfg.ethernet_dhcp_range.clone();
+        self.edit_killswitch_table = self.cfg.killswitch_table.clone();
+    }
+
+    fn reset_network_defaults(&mut self) {
+        let d = Config::default();
+        self.edit_tun = d.tun.clone();
+        self.edit_tun_address = d.tun_address.clone();
+        self.edit_metric = d.metric.to_string();
+        self.edit_hotspot_ssid = d.hotspot_ssid.clone();
+        self.edit_hotspot_network = d.hotspot_network.clone();
+        self.edit_hotspot_conn = d.hotspot_conn.clone();
+        self.edit_ethernet_conn = d.ethernet_conn.clone();
+        self.edit_ethernet_address = d.ethernet_address.clone();
+        self.edit_ethernet_network = d.ethernet_network.clone();
+        self.edit_ethernet_dhcp_range = d.ethernet_dhcp_range.clone();
+        self.edit_killswitch_table = d.killswitch_table.clone();
+        self.cfg.tun = d.tun;
+        self.cfg.tun_address = d.tun_address;
+        self.cfg.metric = d.metric;
+        self.cfg.hotspot_ssid = d.hotspot_ssid;
+        self.cfg.hotspot_network = d.hotspot_network;
+        self.cfg.hotspot_conn = d.hotspot_conn;
+        self.cfg.ethernet_conn = d.ethernet_conn;
+        self.cfg.ethernet_address = d.ethernet_address;
+        self.cfg.ethernet_network = d.ethernet_network;
+        self.cfg.ethernet_dhcp_range = d.ethernet_dhcp_range;
+        self.cfg.killswitch_table = d.killswitch_table;
+    }
+
+    fn apply_network_edits(&mut self) -> Result<(), String> {
+        let tun = self.edit_tun.trim().to_string();
+        if !valid_iface(&tun) {
+            return Err("Interfaz del tunel no valida (vacia, >15 bytes o caracteres no permitidos).".to_string());
+        }
+        let tun_address = self.edit_tun_address.trim().to_string();
+        if !validar_cidr(&tun_address) {
+            return Err("Direccion del tunel no valida (CIDR IPv4 o IPv6).".to_string());
+        }
+        let metric: u32 = self
+            .edit_metric
+            .trim()
+            .parse()
+            .map_err(|_| "Metrica de ruta no valida (numero entero u32).".to_string())?;
+        let hotspot_ssid = self.edit_hotspot_ssid.clone();
+        if !validar_ssid(&hotspot_ssid) {
+            return Err("SSID del hotspot no valido (vacio, >32 bytes o caracteres de control).".to_string());
+        }
+        let hotspot_network = self.edit_hotspot_network.trim().to_string();
+        if !validar_cidr_v4(&hotspot_network) {
+            return Err("Red del hotspot no valida (IPv4/CIDR).".to_string());
+        }
+        let hotspot_conn = self.edit_hotspot_conn.clone();
+        if !validar_perfil_nm(&hotspot_conn) {
+            return Err("Nombre de perfil NetworkManager del hotspot no valido.".to_string());
+        }
+        let ethernet_conn = self.edit_ethernet_conn.clone();
+        if !validar_perfil_nm(&ethernet_conn) {
+            return Err("Nombre de perfil NetworkManager Ethernet no valido.".to_string());
+        }
+        let ethernet_address = self.edit_ethernet_address.trim().to_string();
+        if !validar_cidr_v4(&ethernet_address) {
+            return Err("Direccion Ethernet no valida (CIDR IPv4).".to_string());
+        }
+        let ethernet_network = self.edit_ethernet_network.trim().to_string();
+        if !validar_cidr_v4(&ethernet_network) {
+            return Err("Red Ethernet no valida (IPv4/CIDR).".to_string());
+        }
+        let ethernet_dhcp_range = self.edit_ethernet_dhcp_range.trim().to_string();
+        if !validar_dhcp_range(&ethernet_dhcp_range) {
+            return Err("Rango DHCP Ethernet no valido (dos IPv4 separadas por coma).".to_string());
+        }
+        let killswitch_table = self.edit_killswitch_table.trim().to_string();
+        if !validar_nft_table(&killswitch_table) {
+            return Err("Nombre de tabla nftables no valido (letras, digitos o _, empezando por letra o _).".to_string());
+        }
+
+        let prev_cfg = self.cfg.clone();
+        self.cfg.tun = tun;
+        self.cfg.tun_address = tun_address;
+        self.cfg.metric = metric;
+        self.cfg.hotspot_ssid = hotspot_ssid;
+        self.cfg.hotspot_network = hotspot_network;
+        self.cfg.hotspot_conn = hotspot_conn;
+        self.cfg.ethernet_conn = ethernet_conn;
+        self.cfg.ethernet_address = ethernet_address;
+        self.cfg.ethernet_network = ethernet_network;
+        self.cfg.ethernet_dhcp_range = ethernet_dhcp_range;
+        self.cfg.killswitch_table = killswitch_table;
+        self.cfg.apply_runtime();
+        if let Err(e) = save_config(&self.cfg) {
+            self.cfg = prev_cfg;
+            self.cfg.apply_runtime();
+            return Err(format!("No se pudo guardar {}: {}", CONFIG_FILE, e));
+        }
+        self.edit_tun = self.cfg.tun.clone();
+        self.edit_tun_address = self.cfg.tun_address.clone();
+        self.edit_metric = self.cfg.metric.to_string();
+        self.edit_hotspot_ssid = self.cfg.hotspot_ssid.clone();
+        self.edit_hotspot_network = self.cfg.hotspot_network.clone();
+        self.edit_hotspot_conn = self.cfg.hotspot_conn.clone();
+        self.edit_ethernet_conn = self.cfg.ethernet_conn.clone();
+        self.edit_ethernet_address = self.cfg.ethernet_address.clone();
+        self.edit_ethernet_network = self.cfg.ethernet_network.clone();
+        self.edit_ethernet_dhcp_range = self.cfg.ethernet_dhcp_range.clone();
+        self.edit_killswitch_table = self.cfg.killswitch_table.clone();
+        Ok(())
     }
 
     fn edits_dirty(&self) -> bool {
@@ -447,20 +626,7 @@ impl ProxyApp {
                         fresh.apply_runtime();
                         actualizar_proxy(&mut fresh);
                         self.cfg = fresh;
-                        self.edit_ip = self.cfg.proxy_ip.clone();
-                        self.edit_port = self.cfg.proxy_port.to_string();
-                        self.edit_user = self.cfg.proxy_user.clone();
-                        self.edit_pass = self.cfg.proxy_pass.clone();
-                        self.edit_ethernet_iface = if self.cfg.ethernet_iface.is_empty() {
-                            ethernet_iface()
-                        } else {
-                            self.cfg.ethernet_iface.clone()
-                        };
-                        self.edit_hotspot_iface = if self.cfg.hotspot_iface.is_empty() {
-                            hotspot_iface()
-                        } else {
-                            self.cfg.hotspot_iface.clone()
-                        };
+                        self.load_edits_from_cfg();
                     }
                     self.refresh_status();
                 }
@@ -527,18 +693,21 @@ impl ProxyApp {
         o.push_str(&format!("Proxy activo: {}\n", yesno(s.proxy_active)));
         if let Some(p) = &s.proxy_info {
             o.push_str(&format!(
-                "Estado: ip={} iface={} gw={} ipv6={} ruta_agregada={}\n",
+                "Estado: ip={} iface={} gw={} ipv6={} ruta_agregada={} udp_soportado={}\n",
                 p.ip,
                 p.iface,
                 if p.gw.is_empty() { "-" } else { &p.gw },
                 p.ipv6,
-                p.route_added
+                p.route_added,
+                yesno(p.udp_supported),
             ));
         }
+        let tun_dev = tun();
+        o.push_str(&format!("DoT activo: {}\n", yesno(s.dot_active)));
         o.push_str(&format!("Kill switch: {}\n", yesno(s.killswitch)));
-        o.push_str(&format!("Ruta por {}: {}\n", TUN, yesno(s.route_tun)));
-        o.push_str(&format!("DNS en {}: {}\n", TUN, yesno(s.dns_tun)));
-        o.push_str(&format!("Interfaz {} existe/up: {}/{}\n", TUN, yesno(s.tun_exists), yesno(s.tun_up)));
+        o.push_str(&format!("Ruta por {}: {}\n", tun_dev, yesno(s.route_tun)));
+        o.push_str(&format!("DNS en {}: {}\n", tun_dev, yesno(s.dns_tun)));
+        o.push_str(&format!("Interfaz {} existe/up: {}/{}\n", tun_dev, yesno(s.tun_exists), yesno(s.tun_up)));
         o.push_str(&format!(
             "tun2socks: {} ({}) {}\n",
             yesno(s.tun2socks_installed),
@@ -569,10 +738,11 @@ impl ProxyApp {
         o.push_str(&format!("IP guardada: {}\n", s.saved_ip.as_deref().unwrap_or("ninguna")));
         o.push_str(&format!("Rutas IPv4 default:\n{}\n", s.ipv4_default));
         o.push_str(&format!("Rutas IPv6 default:\n{}\n", s.ipv6_default));
-        o.push_str("----- nft list table inet p51_proxy_guard -----\n");
-        o.push_str(&text_cmd("nft", &["list", "table", "inet", KILLSWITCH_TABLE]));
-        o.push_str("\n----- resolvectl status tun0 -----\n");
-        o.push_str(&text_cmd("resolvectl", &["status", TUN]));
+        let table = killswitch_table();
+        o.push_str(&format!("----- nft list table inet {} -----\n", table));
+        o.push_str(&text_cmd("nft", &["list", "table", "inet", table.as_str()]));
+        o.push_str(&format!("\n----- resolvectl status {} -----\n", tun_dev));
+        o.push_str(&text_cmd("resolvectl", &["status", tun_dev.as_str()]));
         o.push_str("\n----- ip -4 route -----\n");
         o.push_str(&text_cmd("ip", &["-4", "route"]));
         o.push_str("\n----- ip -6 route -----\n");
@@ -630,7 +800,7 @@ impl ProxyApp {
         ui.horizontal_wrapped(|ui| {
             chip(ui, "Proxy", self.status.proxy_active);
             chip(ui, "Kill switch", self.status.killswitch);
-            chip(ui, "Ruta tun0", self.status.route_tun);
+            chip(ui, &format!("Ruta {}", tun()), self.status.route_tun);
             chip(ui, "DNS tunel", self.status.dns_tun);
             chip(ui, "Hotspot", self.status.hotspot_active);
             chip(ui, "Ethernet", self.status.ethernet_active);
@@ -747,12 +917,23 @@ impl ProxyApp {
                     "Kill switch",
                     if s.killswitch { "Activado" } else { "Desactivado" },
                 );
-                kv(ui, "Ruta por tun0", if s.route_tun { "Si" } else { "No" });
+                let tun_dev = tun();
+                kv(ui, &format!("Ruta por {}", tun_dev), if s.route_tun { "Si" } else { "No" });
                 kv(ui, "DNS por tunel", if s.dns_tun { "Si (1.1.1.1 / 8.8.8.8)" } else { "No" });
-                kv(ui, "Interfaz tun0", if s.tun_up { "Up" } else if s.tun_exists { "Down" } else { "No existe" });
+                kv(ui, "DoT activo", if s.dot_active { "Si" } else { "No" });
+                kv(ui, &format!("Interfaz {}", tun_dev), if s.tun_up { "Up" } else if s.tun_exists { "Down" } else { "No existe" });
                 if let Some(p) = &s.proxy_info {
                     kv(ui, "Interfaz fisica", &p.iface);
                     kv(ui, "Gateway", if p.gw.is_empty() { "-" } else { &p.gw });
+                    kv(
+                        ui,
+                        "UDP ASSOCIATE",
+                        if p.udp_supported {
+                            "Soportado (DNS UDP/53)"
+                        } else {
+                            "No soportado (DNS DoT)"
+                        },
+                    );
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -772,7 +953,7 @@ impl ProxyApp {
             // Tarjeta proteccion / salud
             card(&mut cols[1], "Salud de la proteccion", |ui| {
                 health_row(ui, "Kill switch nftables", s.killswitch);
-                health_row(ui, "Salida IPv4 por tun0", s.route_tun);
+                health_row(ui, &format!("Salida IPv4 por {}", tun()), s.route_tun);
                 health_row(ui, "DNS del tunel configurado", s.dns_tun);
                 health_row(ui, "IPv6 bloqueado fuera de loopback", s.killswitch);
                 health_row(ui, "ip_forward IPv4", s.ip_forward == "1");
@@ -809,10 +990,10 @@ impl ProxyApp {
             card(&mut cols[0], "Hotspot Wi-Fi", |ui| {
                 ui.horizontal(|ui| {
                     big_state(ui, "ACTIVADO", s.hotspot_active);
-                    ui.label(format!("{} ({})", HOTSPOT_SSID, hotspot_iface()));
+                    ui.label(format!("{} ({})", hotspot_ssid(), hotspot_iface()));
                 });
-                kv(ui, "Red", HOTSPOT_NETWORK);
-                kv(ui, "Perfil", HOTSPOT_CONN);
+                kv(ui, "Red", &hotspot_network());
+                kv(ui, "Perfil", &hotspot_conn());
                 match &s.hotspot_error {
                     Some(e) => {
                         ui.colored_label(RED_FG, format!("Perfil con problemas: {}", e));
@@ -849,10 +1030,10 @@ impl ProxyApp {
             card(&mut cols[1], "Comparticion Ethernet (Askey)", |ui| {
                 ui.horizontal(|ui| {
                     big_state(ui, "ACTIVADO", s.ethernet_active);
-                    ui.label(format!("{} ({})", ETHERNET_CONN, ethernet_iface()));
+                    ui.label(format!("{} ({})", ethernet_conn(), ethernet_iface()));
                 });
-                kv(ui, "IP P51", ETHERNET_ADDRESS);
-                kv(ui, "DHCP", ETHERNET_DHCP_RANGE);
+                kv(ui, "IP P51", &ethernet_address());
+                kv(ui, "DHCP", &ethernet_dhcp_range());
                 match &s.ethernet_error {
                     Some(e) => {
                         ui.colored_label(RED_FG, format!("Perfil con problemas: {}", e));
@@ -961,6 +1142,18 @@ impl ProxyApp {
                         self.run_tool_internal(ctx, "Prueba TCP al proxy", "probe-tcp", &[&ip, &port]);
                     }
                 }
+                if ui.button("Probar UDP ASSOCIATE").clicked() {
+                    if self.prepare_edits() {
+                        let ip = self.cfg.proxy_ip.clone();
+                        let port = self.cfg.proxy_port.to_string();
+                        self.run_tool_internal(
+                            ctx,
+                            "Prueba UDP al proxy",
+                            "probe-udp",
+                            &[&ip, &port],
+                        );
+                    }
+                }
                 if self.edits_dirty() {
                     ui.colored_label(AMBER_FG, "Cambios sin guardar");
                 } else {
@@ -1004,7 +1197,17 @@ impl ProxyApp {
                 kv(ui, "Gateway upstream", if p.gw.is_empty() { "-" } else { &p.gw });
                 kv(ui, "Ruta /32 agregada", if p.route_added == "1" { "Si" } else { "No" });
                 kv(ui, "IPv6 previo", &p.ipv6);
+                kv(
+                    ui,
+                    "UDP ASSOCIATE",
+                    if p.udp_supported {
+                        "Soportado (DNS por UDP/53)"
+                    } else {
+                        "No soportado (DNS por DoT)"
+                    },
+                );
             }
+            kv(ui, "DoT activo", if s.dot_active { "Si" } else { "No" });
         });
 
         ui.add_space(8.0);
@@ -1068,9 +1271,9 @@ impl ProxyApp {
         card(ui, "Estado del hotspot", |ui| {
             ui.horizontal(|ui| {
                 big_state(ui, "ACTIVADO", s.hotspot_active);
-                ui.label(format!("SSID: {}", HOTSPOT_SSID));
+                ui.label(format!("SSID: {}", hotspot_ssid()));
             });
-            kv(ui, "Perfil NetworkManager", HOTSPOT_CONN);
+            kv(ui, "Perfil NetworkManager", &hotspot_conn());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Interfaz").color(Color32::from_gray(165)));
 
@@ -1135,8 +1338,8 @@ impl ProxyApp {
                         .color(Color32::from_gray(150)),
                 );
             });
-            kv(ui, "Subred", HOTSPOT_NETWORK);
-            kv(ui, "Salida", TUN);
+            kv(ui, "Subred", &hotspot_network());
+            kv(ui, "Salida", &tun());
             kv(ui, "ip_forward", &s.ip_forward);
             kv(ui, "Kill switch", if s.killswitch { "ACTIVADO" } else { "DESACTIVADO" });
             match &s.hotspot_error {
@@ -1190,9 +1393,12 @@ impl ProxyApp {
                 }
             }
             ui.label(
-                RichText::new("Configura: AP, ipv4.method shared (10.42.0.1/24), IPv6 disabled y autoconnect no.")
-                    .small()
-                    .color(Color32::from_gray(150)),
+                RichText::new(format!(
+                    "Configura: AP, ipv4.method shared ({}), IPv6 disabled y autoconnect no.",
+                    hotspot_gateway_cidr()
+                ))
+                .small()
+                .color(Color32::from_gray(150)),
             );
         });
         ui.add_space(8.0);
@@ -1236,7 +1442,7 @@ impl ProxyApp {
         card(ui, "Estado Ethernet", |ui| {
             ui.horizontal(|ui| {
                 big_state(ui, "ACTIVADO", s.ethernet_active);
-                ui.label(format!("Perfil: {}", ETHERNET_CONN));
+                ui.label(format!("Perfil: {}", ethernet_conn()));
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Interfaz").color(Color32::from_gray(165)));
@@ -1302,10 +1508,11 @@ impl ProxyApp {
                         .color(Color32::from_gray(150)),
                 );
             });
-            kv(ui, "IP del P51", ETHERNET_ADDRESS);
-            kv(ui, "Rango DHCP", ETHERNET_DHCP_RANGE);
-            kv(ui, "Red", ETHERNET_NETWORK);
-            kv(ui, "Gateway/DNS anunciado", "192.168.1.2");
+            let eth_addr = ethernet_address();
+            kv(ui, "IP del P51", &eth_addr);
+            kv(ui, "Rango DHCP", &ethernet_dhcp_range());
+            kv(ui, "Red", &ethernet_network());
+            kv(ui, "Gateway/DNS anunciado", &ipv4_sin_prefijo(&eth_addr));
             kv(ui, "ip_forward", &s.ip_forward);
             match &s.ethernet_error {
                 Some(e) => {
@@ -1341,7 +1548,13 @@ impl ProxyApp {
             );
             ui.label("  Indice 0: TEF_IPTV");
             ui.label("  Indice 1: DHCP general");
-            ui.label("Si alguno sigue activo, puede entregar gateway 192.168.1.1 y evitar el tunel.");
+            let eth_gw = gateway_cidr_de_red(&ethernet_network())
+                .map(|g| ipv4_sin_prefijo(&g))
+                .unwrap_or_else(|| "192.168.1.1".to_string());
+            ui.label(format!(
+                "Si alguno sigue activo, puede entregar gateway {} y evitar el tunel.",
+                eth_gw
+            ));
             ui.add_space(4.0);
             ui.checkbox(
                 &mut self.confirm_ethernet,
@@ -1400,7 +1613,7 @@ impl ProxyApp {
                     let mut lines = String::new();
                     lines.push_str(&format!("Proxy activo: {}\n", yesno(self.status.proxy_active)));
                     lines.push_str(&format!("Kill switch: {}\n", yesno(self.status.killswitch)));
-                    lines.push_str(&format!("Ruta tun0: {}\n", yesno(self.status.route_tun)));
+                    lines.push_str(&format!("Ruta {}: {}\n", tun(), yesno(self.status.route_tun)));
                     lines.push_str(&format!("DNS tunel: {}\n", yesno(self.status.dns_tun)));
                     lines.push_str(&format!("Hotspot: {}\n", yesno(self.status.hotspot_active)));
                     lines.push_str(&format!("Ethernet: {}\n", yesno(self.status.ethernet_active)));
@@ -1530,11 +1743,11 @@ impl ProxyApp {
                         ctx,
                         "Tabla kill switch",
                         "nft",
-                        vec!["list".into(), "table".into(), "inet".into(), KILLSWITCH_TABLE.into()],
+                        vec!["list".into(), "table".into(), "inet".into(), killswitch_table()],
                     );
                 }
                 if ui.button("resolvectl").clicked() {
-                    self.run_tool(ctx, "resolvectl", "resolvectl", vec!["status".into(), TUN.into()]);
+                    self.run_tool(ctx, "resolvectl", "resolvectl", vec!["status".into(), tun()]);
                 }
                 if ui.button("nmcli dispositivos").clicked() {
                     self.run_tool(ctx, "nmcli devices", "nmcli", vec!["device".into(), "status".into()]);
@@ -1758,9 +1971,11 @@ impl ProxyApp {
                         .unwrap_or_else(|| HOTSPOT_IFACE.to_string());
                     self.cfg.ethernet_iface.clear();
                     self.cfg.hotspot_iface.clear();
+                    self.reset_network_defaults();
                     self.cfg.apply_runtime();
                     match self.apply_edits(true) {
                         Ok(()) => {
+                            self.load_edits_from_cfg();
                             self.last_msg = "Valores por defecto restaurados y guardados.".to_string();
                             self.last_ok = Some(true);
                             self.refresh_status();
@@ -1774,6 +1989,104 @@ impl ProxyApp {
             });
             ui.label(
                 RichText::new("Los cambios se aplican a los comandos ejecutados desde la GUI (se guardan antes de cada accion).")
+                    .small()
+                    .color(Color32::from_gray(150)),
+            );
+        });
+        ui.add_space(8.0);
+        card(ui, "Configuracion de red avanzada", |ui| {
+            ui.label(RichText::new("Grupo Tunel").strong());
+            egui::Grid::new("net_tunnel_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Interfaz del tunel");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_tun).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Direccion del tunel (CIDR)");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_tun_address).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Metrica de ruta");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_metric).desired_width(90.0));
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Grupo Hotspot").strong());
+            egui::Grid::new("net_hotspot_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("SSID");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_hotspot_ssid).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Red (CIDR)");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_hotspot_network).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Perfil NetworkManager");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_hotspot_conn).desired_width(220.0));
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Grupo Ethernet").strong());
+            egui::Grid::new("net_ethernet_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Perfil NetworkManager");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ethernet_conn).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Direccion IP (CIDR)");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ethernet_address).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Red (CIDR)");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ethernet_network).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Rango DHCP");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_ethernet_dhcp_range).desired_width(220.0));
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Grupo Firewall").strong());
+            egui::Grid::new("net_firewall_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Tabla nftables");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_killswitch_table).desired_width(220.0));
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Guardar configuracion de red").clicked() {
+                    match self.apply_network_edits() {
+                        Ok(()) => {
+                            self.last_msg = format!("Configuracion de red guardada en {}.", CONFIG_FILE);
+                            self.last_ok = Some(true);
+                            self.refresh_status();
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+                if ui.button("Restaurar red por defecto").clicked() {
+                    self.reset_network_defaults();
+                    match self.apply_network_edits() {
+                        Ok(()) => {
+                            self.last_msg = "Configuracion de red por defecto restaurada y guardada.".to_string();
+                            self.last_ok = Some(true);
+                            self.refresh_status();
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+            });
+            ui.label(
+                RichText::new("Se validan todos los campos antes de aplicar y guardar; un valor invalido no modifica la configuracion.")
                     .small()
                     .color(Color32::from_gray(150)),
             );
@@ -1800,6 +2113,9 @@ impl ProxyApp {
         });
         ui.add_space(8.0);
         card(ui, "Rutas y archivos", |ui| {
+            let killswitch = killswitch_table();
+            let hotspot = hotspot_iface();
+            let ethernet = ethernet_iface();
             egui::Grid::new("paths_grid")
                 .num_columns(2)
                 .spacing([14.0, 4.0])
@@ -1813,25 +2129,32 @@ impl ProxyApp {
                         ("Estado hotspot", HOTSPOT_STATE),
                         ("Estado Ethernet", ETHERNET_STATE),
                         ("Bloqueo", LOCKFILE),
-                        ("Tabla nftables", KILLSWITCH_TABLE),
-                        ("tun2socks", &self.status.tun2socks_path),
+                        ("Tabla nftables", killswitch.as_str()),
+                        ("tun2socks", self.status.tun2socks_path.as_str()),
                     ] {
                         ui.label(RichText::new(k).color(Color32::from_gray(170)));
                         ui.monospace(v);
                         ui.end_row();
                     }
+                    ui.label(RichText::new("Interfaz del tunel").color(Color32::from_gray(170)));
+                    ui.monospace(tun());
+                    ui.end_row();
                     ui.label(RichText::new("Interfaz hotspot").color(Color32::from_gray(170)));
-                    ui.monospace(hotspot_iface());
+                    ui.monospace(&hotspot);
                     ui.end_row();
                     ui.label(RichText::new("Interfaz Ethernet").color(Color32::from_gray(170)));
-                    ui.monospace(ethernet_iface());
+                    ui.monospace(&ethernet);
                     ui.end_row();
                 });
             ui.label(
                 RichText::new(format!(
-                    "Configuracion de red: hotspot en {} (10.42.0.0/24), Ethernet en {} (192.168.1.0/24).",
-                    hotspot_iface(),
-                    ethernet_iface()
+                    "Configuracion de red: tunel en {} ({}), hotspot en {} ({}), Ethernet en {} ({}).",
+                    tun(),
+                    tun_address(),
+                    hotspot,
+                    hotspot_network(),
+                    ethernet,
+                    ethernet_network()
                 ))
                 .small()
                 .color(Color32::from_gray(150)),
@@ -1854,7 +2177,11 @@ impl ProxyApp {
         ui.add_space(6.0);
         card(ui, "Proxy Manager 2.x (Rust + egui)", |ui| {
             ui.label("Gestor unificado de SOCKS5 + tun2socks + hotspot Wi-Fi + Ethernet compartido.");
-            ui.label("Proteccion fail-closed: el host solo sale por tun0; clientes solo IPv4 hacia tun0.");
+            ui.label(format!(
+                "Proteccion fail-closed: el host solo sale por {}; clientes solo IPv4 hacia {}.",
+                tun(),
+                tun()
+            ));
             ui.label("IPv6 bloqueado fuera de loopback; DNS del tunel via systemd-resolved.");
         });
         ui.add_space(8.0);
@@ -1879,8 +2206,9 @@ impl ProxyApp {
 }
 
 impl eframe::App for ProxyApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_job(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_job(&ctx);
         let now = Instant::now();
         if self.auto_refresh && now.duration_since(self.last_refresh).as_secs() >= self.refresh_secs {
             self.refresh_status();
@@ -1897,30 +2225,30 @@ impl eframe::App for ProxyApp {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            self.ui_top(ui, ctx);
+        egui::Panel::top("top_panel").show(ui, |ui| {
+            self.ui_top(ui, &ctx);
         });
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+        egui::Panel::bottom("bottom_panel").show(ui, |ui| {
             self.ui_bottom(ui);
         });
-        egui::SidePanel::left("nav_panel")
+        egui::Panel::left("nav_panel")
             .resizable(false)
-            .exact_width(196.0)
-            .show(ctx, |ui| {
+            .exact_size(196.0)
+            .show(ui, |ui| {
                 self.ui_nav(ui);
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match self.tab {
-                    Tab::Dashboard => self.ui_dashboard(ui, ctx),
-                    Tab::Proxy => self.ui_proxy(ui, ctx),
-                    Tab::Hotspot => self.ui_hotspot(ui, ctx),
-                    Tab::Ethernet => self.ui_ethernet(ui, ctx),
-                    Tab::Tools => self.ui_tools(ui, ctx),
-                    Tab::Log => self.ui_log(ui, ctx),
-                    Tab::Settings => self.ui_settings(ui, ctx),
-                    Tab::About => self.ui_about(ui, ctx),
+                    Tab::Dashboard => self.ui_dashboard(ui, &ctx),
+                    Tab::Proxy => self.ui_proxy(ui, &ctx),
+                    Tab::Hotspot => self.ui_hotspot(ui, &ctx),
+                    Tab::Ethernet => self.ui_ethernet(ui, &ctx),
+                    Tab::Tools => self.ui_tools(ui, &ctx),
+                    Tab::Log => self.ui_log(ui, &ctx),
+                    Tab::Settings => self.ui_settings(ui, &ctx),
+                    Tab::About => self.ui_about(ui, &ctx),
                 });
         });
     }
@@ -1928,6 +2256,11 @@ impl eframe::App for ProxyApp {
 
 // ------------------------- Helpers visuales -------------------------
 fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
     let mut visuals = if dark {
         let mut v = egui::Visuals::dark();
         v.panel_fill = Color32::from_rgb(19, 22, 29);
@@ -1944,11 +2277,12 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.corner_radius = 6.into();
     visuals.widgets.hovered.corner_radius = 6.into();
     visuals.widgets.active.corner_radius = 6.into();
-    ctx.set_visuals(visuals);
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    ctx.set_style(style);
+    ctx.set_theme(theme);
+    ctx.set_visuals_of(theme, visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    });
 }
 
 fn yesno(b: bool) -> &'static str {

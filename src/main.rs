@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -22,20 +22,21 @@ mod gui;
 const DEFAULT_PROXY_IP: &str = "10.221.171.82";
 const PROXY_PORT: u16 = 1080;
 
-const TUN: &str = "tun0";
-const METRIC: u32 = 1;
-const TUN_ADDRESS: &str = "198.18.0.1/15";
+const DEFAULT_TUN: &str = "tun0";
+const DEFAULT_METRIC: u32 = 1;
+const DEFAULT_TUN_ADDRESS: &str = "198.18.0.1/15";
 
-const HOTSPOT_CONN: &str = "Proxy-Hotspot";
+const DEFAULT_HOTSPOT_CONN: &str = "Proxy-Hotspot";
 const HOTSPOT_IFACE: &str = "wlp4s0";
-const HOTSPOT_SSID: &str = "P51-Proxy";
-const HOTSPOT_NETWORK: &str = "10.42.0.0/24";
+const DEFAULT_HOTSPOT_SSID: &str = "P51-Proxy";
+const DEFAULT_HOTSPOT_NETWORK: &str = "10.42.0.0/24";
+const DEFAULT_HOTSPOT_GATEWAY_CIDR: &str = "10.42.0.1/24";
 
-const ETHERNET_CONN: &str = "Proxy-Ethernet";
+const DEFAULT_ETHERNET_CONN: &str = "Proxy-Ethernet";
 const ETHERNET_IFACE: &str = "enp0s25";
-const ETHERNET_ADDRESS: &str = "192.168.1.2/24";
-const ETHERNET_NETWORK: &str = "192.168.1.0/24";
-const ETHERNET_DHCP_RANGE: &str = "192.168.1.117,192.168.1.254";
+const DEFAULT_ETHERNET_ADDRESS: &str = "192.168.1.2/24";
+const DEFAULT_ETHERNET_NETWORK: &str = "192.168.1.0/24";
+const DEFAULT_ETHERNET_DHCP_RANGE: &str = "192.168.1.117,192.168.1.254";
 
 const STATE: &str = "/run/proxy-toggle.state";
 const PIDFILE: &str = "/run/proxy-toggle.pid";
@@ -43,7 +44,7 @@ const LOG: &str = "/tmp/proxy-toggle.log";
 const SAVED_IP: &str = "/etc/proxy-toggle-ip";
 const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
 const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
-const KILLSWITCH_TABLE: &str = "p51_proxy_guard";
+const DEFAULT_KILLSWITCH_TABLE: &str = "p51_proxy_guard";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
 
@@ -166,6 +167,167 @@ fn reset_hotspot_iface() {
     *HOT_IFACE_RT.write().unwrap() = String::new();
 }
 
+// ------------------------- Parametros de red -------------------------
+static TUN_RT: RwLock<String> = RwLock::new(String::new());
+static TUN_ADDRESS_RT: RwLock<String> = RwLock::new(String::new());
+static METRIC_RT: RwLock<u32> = RwLock::new(DEFAULT_METRIC);
+static HOTSPOT_SSID_RT: RwLock<String> = RwLock::new(String::new());
+static HOTSPOT_NETWORK_RT: RwLock<String> = RwLock::new(String::new());
+static HOTSPOT_CONN_RT: RwLock<String> = RwLock::new(String::new());
+static ETHERNET_CONN_RT: RwLock<String> = RwLock::new(String::new());
+static ETHERNET_ADDRESS_RT: RwLock<String> = RwLock::new(String::new());
+static ETHERNET_NETWORK_RT: RwLock<String> = RwLock::new(String::new());
+static ETHERNET_DHCP_RANGE_RT: RwLock<String> = RwLock::new(String::new());
+static KILLSWITCH_TABLE_RT: RwLock<String> = RwLock::new(String::new());
+
+fn tun() -> String {
+    let g = TUN_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_TUN.to_string() } else { g.clone() }
+}
+fn set_tun(name: &str) {
+    *TUN_RT.write().unwrap() = name.to_string();
+}
+fn reset_tun() {
+    *TUN_RT.write().unwrap() = DEFAULT_TUN.to_string();
+}
+
+fn tun_address() -> String {
+    let g = TUN_ADDRESS_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_TUN_ADDRESS.to_string() } else { g.clone() }
+}
+fn set_tun_address(value: &str) {
+    *TUN_ADDRESS_RT.write().unwrap() = value.to_string();
+}
+fn reset_tun_address() {
+    *TUN_ADDRESS_RT.write().unwrap() = DEFAULT_TUN_ADDRESS.to_string();
+}
+
+fn metric() -> u32 {
+    *METRIC_RT.read().unwrap()
+}
+fn set_metric(value: u32) {
+    *METRIC_RT.write().unwrap() = value;
+}
+fn reset_metric() {
+    *METRIC_RT.write().unwrap() = DEFAULT_METRIC;
+}
+
+fn hotspot_ssid() -> String {
+    let g = HOTSPOT_SSID_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_HOTSPOT_SSID.to_string() } else { g.clone() }
+}
+fn set_hotspot_ssid(value: &str) {
+    *HOTSPOT_SSID_RT.write().unwrap() = value.to_string();
+}
+fn reset_hotspot_ssid() {
+    *HOTSPOT_SSID_RT.write().unwrap() = DEFAULT_HOTSPOT_SSID.to_string();
+}
+
+fn hotspot_network() -> String {
+    let g = HOTSPOT_NETWORK_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_HOTSPOT_NETWORK.to_string() } else { g.clone() }
+}
+fn set_hotspot_network(value: &str) {
+    *HOTSPOT_NETWORK_RT.write().unwrap() = value.to_string();
+}
+fn reset_hotspot_network() {
+    *HOTSPOT_NETWORK_RT.write().unwrap() = DEFAULT_HOTSPOT_NETWORK.to_string();
+}
+
+fn hotspot_conn() -> String {
+    let g = HOTSPOT_CONN_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_HOTSPOT_CONN.to_string() } else { g.clone() }
+}
+fn set_hotspot_conn(value: &str) {
+    *HOTSPOT_CONN_RT.write().unwrap() = value.to_string();
+}
+fn reset_hotspot_conn() {
+    *HOTSPOT_CONN_RT.write().unwrap() = DEFAULT_HOTSPOT_CONN.to_string();
+}
+
+fn ethernet_conn() -> String {
+    let g = ETHERNET_CONN_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_ETHERNET_CONN.to_string() } else { g.clone() }
+}
+fn set_ethernet_conn(value: &str) {
+    *ETHERNET_CONN_RT.write().unwrap() = value.to_string();
+}
+fn reset_ethernet_conn() {
+    *ETHERNET_CONN_RT.write().unwrap() = DEFAULT_ETHERNET_CONN.to_string();
+}
+
+fn ethernet_address() -> String {
+    let g = ETHERNET_ADDRESS_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_ETHERNET_ADDRESS.to_string() } else { g.clone() }
+}
+fn set_ethernet_address(value: &str) {
+    *ETHERNET_ADDRESS_RT.write().unwrap() = value.to_string();
+}
+fn reset_ethernet_address() {
+    *ETHERNET_ADDRESS_RT.write().unwrap() = DEFAULT_ETHERNET_ADDRESS.to_string();
+}
+
+fn ethernet_network() -> String {
+    let g = ETHERNET_NETWORK_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_ETHERNET_NETWORK.to_string() } else { g.clone() }
+}
+fn set_ethernet_network(value: &str) {
+    *ETHERNET_NETWORK_RT.write().unwrap() = value.to_string();
+}
+fn reset_ethernet_network() {
+    *ETHERNET_NETWORK_RT.write().unwrap() = DEFAULT_ETHERNET_NETWORK.to_string();
+}
+
+fn ethernet_dhcp_range() -> String {
+    let g = ETHERNET_DHCP_RANGE_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_ETHERNET_DHCP_RANGE.to_string() } else { g.clone() }
+}
+fn set_ethernet_dhcp_range(value: &str) {
+    *ETHERNET_DHCP_RANGE_RT.write().unwrap() = value.to_string();
+}
+fn reset_ethernet_dhcp_range() {
+    *ETHERNET_DHCP_RANGE_RT.write().unwrap() = DEFAULT_ETHERNET_DHCP_RANGE.to_string();
+}
+
+fn killswitch_table() -> String {
+    let g = KILLSWITCH_TABLE_RT.read().unwrap();
+    if g.is_empty() { DEFAULT_KILLSWITCH_TABLE.to_string() } else { g.clone() }
+}
+fn set_killswitch_table(value: &str) {
+    *KILLSWITCH_TABLE_RT.write().unwrap() = value.to_string();
+}
+fn reset_killswitch_table() {
+    *KILLSWITCH_TABLE_RT.write().unwrap() = DEFAULT_KILLSWITCH_TABLE.to_string();
+}
+
+// Gateway IPv4 (con prefijo) derivado de una red CIDR.
+fn gateway_cidr_de_red(net: &str) -> Option<String> {
+    let (ip_s, prefix_s) = net.split_once('/')?;
+    let prefix: u32 = prefix_s.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let ip = Ipv4Addr::from_str(ip_s).ok()?;
+    if prefix == 32 {
+        return Some(format!("{}/32", ip));
+    }
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let network = u32::from(ip) & mask;
+    let gateway = Ipv4Addr::from(network + 1);
+    Some(format!("{}/{}", gateway, prefix))
+}
+
+// Direccion del gateway del hotspot derivada de su red CIDR.
+fn hotspot_gateway_cidr() -> String {
+    gateway_cidr_de_red(&hotspot_network())
+        .unwrap_or_else(|| DEFAULT_HOTSPOT_GATEWAY_CIDR.to_string())
+}
+
+// Direccion IPv4 sin prefijo, para mensajes de gateway/DNS.
+fn ipv4_sin_prefijo(cidr: &str) -> String {
+    cidr.split('/').next().unwrap_or(cidr).to_string()
+}
+
 #[derive(Clone)]
 struct Config {
     proxy_ip: String,
@@ -176,6 +338,17 @@ struct Config {
     socks: String,
     ethernet_iface: String,
     hotspot_iface: String,
+    tun: String,
+    tun_address: String,
+    metric: u32,
+    hotspot_ssid: String,
+    hotspot_network: String,
+    hotspot_conn: String,
+    ethernet_conn: String,
+    ethernet_address: String,
+    ethernet_network: String,
+    ethernet_dhcp_range: String,
+    killswitch_table: String,
 }
 
 impl Default for Config {
@@ -189,6 +362,17 @@ impl Default for Config {
             socks: String::new(),
             ethernet_iface: String::new(),
             hotspot_iface: String::new(),
+            tun: DEFAULT_TUN.to_string(),
+            tun_address: DEFAULT_TUN_ADDRESS.to_string(),
+            metric: DEFAULT_METRIC,
+            hotspot_ssid: DEFAULT_HOTSPOT_SSID.to_string(),
+            hotspot_network: DEFAULT_HOTSPOT_NETWORK.to_string(),
+            hotspot_conn: DEFAULT_HOTSPOT_CONN.to_string(),
+            ethernet_conn: DEFAULT_ETHERNET_CONN.to_string(),
+            ethernet_address: DEFAULT_ETHERNET_ADDRESS.to_string(),
+            ethernet_network: DEFAULT_ETHERNET_NETWORK.to_string(),
+            ethernet_dhcp_range: DEFAULT_ETHERNET_DHCP_RANGE.to_string(),
+            killswitch_table: DEFAULT_KILLSWITCH_TABLE.to_string(),
         }
     }
 }
@@ -206,6 +390,62 @@ impl Config {
         } else {
             set_hotspot_iface(&self.hotspot_iface);
         }
+
+        if valid_iface(&self.tun) {
+            set_tun(&self.tun);
+        } else {
+            reset_tun();
+        }
+        if validar_cidr(&self.tun_address) {
+            set_tun_address(&self.tun_address);
+        } else {
+            reset_tun_address();
+        }
+        if self.metric == DEFAULT_METRIC {
+            reset_metric();
+        } else {
+            set_metric(self.metric);
+        }
+        if validar_ssid(&self.hotspot_ssid) {
+            set_hotspot_ssid(&self.hotspot_ssid);
+        } else {
+            reset_hotspot_ssid();
+        }
+        if validar_cidr_v4(&self.hotspot_network) {
+            set_hotspot_network(&self.hotspot_network);
+        } else {
+            reset_hotspot_network();
+        }
+        if validar_perfil_nm(&self.hotspot_conn) {
+            set_hotspot_conn(&self.hotspot_conn);
+        } else {
+            reset_hotspot_conn();
+        }
+        if validar_perfil_nm(&self.ethernet_conn) {
+            set_ethernet_conn(&self.ethernet_conn);
+        } else {
+            reset_ethernet_conn();
+        }
+        if validar_cidr_v4(&self.ethernet_address) {
+            set_ethernet_address(&self.ethernet_address);
+        } else {
+            reset_ethernet_address();
+        }
+        if validar_cidr_v4(&self.ethernet_network) {
+            set_ethernet_network(&self.ethernet_network);
+        } else {
+            reset_ethernet_network();
+        }
+        if validar_dhcp_range(&self.ethernet_dhcp_range) {
+            set_ethernet_dhcp_range(&self.ethernet_dhcp_range);
+        } else {
+            reset_ethernet_dhcp_range();
+        }
+        if validar_nft_table(&self.killswitch_table) {
+            set_killswitch_table(&self.killswitch_table);
+        } else {
+            reset_killswitch_table();
+        }
     }
 }
 
@@ -215,6 +455,7 @@ struct ProxyState {
     upstream_gw: String,
     ipv6: String,
     route_added: String,
+    udp_supported: String,
 }
 
 struct TempDir(PathBuf);
@@ -296,6 +537,68 @@ fn valid_iface(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
+fn validar_cidr_v4(s: &str) -> bool {
+    let (ip, prefix) = match s.split_once('/') {
+        Some(p) => p,
+        None => return false,
+    };
+    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    match prefix.parse::<u8>() {
+        Ok(p) if p <= 32 => {}
+        _ => return false,
+    }
+    validar_ip(ip)
+}
+
+fn validar_cidr(s: &str) -> bool {
+    let (ip_s, prefix_s) = match s.split_once('/') {
+        Some(p) => p,
+        None => return false,
+    };
+    if prefix_s.is_empty() || !prefix_s.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let ip = match IpAddr::from_str(ip_s) {
+        Ok(ip) => ip,
+        Err(_) => return false,
+    };
+    let prefix: u8 = match prefix_s.parse() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    match ip {
+        IpAddr::V4(_) => prefix <= 32,
+        IpAddr::V6(_) => prefix <= 128,
+    }
+}
+
+fn validar_ssid(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 32 && !s.chars().any(|c| c.is_control())
+}
+
+fn validar_perfil_nm(s: &str) -> bool {
+    !s.trim().is_empty() && !s.chars().any(|c| c.is_control())
+}
+
+fn validar_dhcp_range(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(',').collect();
+    parts.len() == 2 && validar_ip(parts[0].trim()) && validar_ip(parts[1].trim())
+}
+
+fn validar_nft_table(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -366,6 +669,83 @@ fn load_config(cfg: &mut Config) {
                     cfg.hotspot_iface = v.to_string();
                 }
             }
+            "tun" => {
+                if valid_iface(v) {
+                    cfg.tun = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'tun' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "tun_address" => {
+                if validar_cidr(v) {
+                    cfg.tun_address = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'tun_address' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "metric" => {
+                if let Ok(m) = v.parse::<u32>() {
+                    cfg.metric = m;
+                } else {
+                    eprintln!("Aviso: valor invalido para 'metric' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "hotspot_ssid" => {
+                if validar_ssid(v) {
+                    cfg.hotspot_ssid = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'hotspot_ssid' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "hotspot_network" => {
+                if validar_cidr_v4(v) {
+                    cfg.hotspot_network = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'hotspot_network' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "hotspot_conn" => {
+                if validar_perfil_nm(v) {
+                    cfg.hotspot_conn = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'hotspot_conn' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "ethernet_conn" => {
+                if validar_perfil_nm(v) {
+                    cfg.ethernet_conn = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'ethernet_conn' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "ethernet_address" => {
+                if validar_cidr_v4(v) {
+                    cfg.ethernet_address = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'ethernet_address' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "ethernet_network" => {
+                if validar_cidr_v4(v) {
+                    cfg.ethernet_network = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'ethernet_network' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "ethernet_dhcp_range" => {
+                if validar_dhcp_range(v) {
+                    cfg.ethernet_dhcp_range = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'ethernet_dhcp_range' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
+            "killswitch_table" => {
+                if validar_nft_table(v) {
+                    cfg.killswitch_table = v.to_string();
+                } else {
+                    eprintln!("Aviso: valor invalido para 'killswitch_table' en {}; se conserva el valor por defecto.", CONFIG_FILE);
+                }
+            }
             _ => {}
         }
     }
@@ -373,13 +753,24 @@ fn load_config(cfg: &mut Config) {
 
 fn save_config(cfg: &Config) -> io::Result<()> {
     let content = format!(
-        "proxy_ip={}\nproxy_port={}\nproxy_user={}\nproxy_pass={}\nethernet_iface={}\nhotspot_iface={}\n",
+        "proxy_ip={}\nproxy_port={}\nproxy_user={}\nproxy_pass={}\nethernet_iface={}\nhotspot_iface={}\ntun={}\ntun_address={}\nmetric={}\nhotspot_ssid={}\nhotspot_network={}\nhotspot_conn={}\nethernet_conn={}\nethernet_address={}\nethernet_network={}\nethernet_dhcp_range={}\nkillswitch_table={}\n",
         cfg.proxy_ip,
         cfg.proxy_port,
         percent_encode(&cfg.proxy_user),
         percent_encode(&cfg.proxy_pass),
         cfg.ethernet_iface,
         cfg.hotspot_iface,
+        cfg.tun,
+        cfg.tun_address,
+        cfg.metric,
+        cfg.hotspot_ssid,
+        cfg.hotspot_network,
+        cfg.hotspot_conn,
+        cfg.ethernet_conn,
+        cfg.ethernet_address,
+        cfg.ethernet_network,
+        cfg.ethernet_dhcp_range,
+        cfg.killswitch_table,
     );
     write_private(CONFIG_FILE, &content)
 }
@@ -440,12 +831,15 @@ fn proxy_state_read() -> Option<ProxyState> {
     let gw = if gw_raw == "-" { String::new() } else { gw_raw.to_string() };
     let ipv6 = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
     let route_added = it.next().filter(|s| !s.is_empty()).unwrap_or("1").to_string();
+    // Estados antiguos: asumir que UDP no esta soportado.
+    let udp_supported = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
     Some(ProxyState {
         ip,
         upstream_iface: iface,
         upstream_gw: gw,
         ipv6,
         route_added,
+        udp_supported,
     })
 }
 
@@ -493,7 +887,7 @@ fn pidfile_matches_process(cfg: &Config) -> bool {
         Ok(b) => String::from_utf8_lossy(&b).replace('\0', " "),
         Err(_) => return false,
     };
-    if !cmdline.contains(&format!("--device {}", TUN)) || !cmdline.contains("--proxy") {
+    if !cmdline.contains(&format!("--device {}", tun())) || !cmdline.contains("--proxy") {
         return false;
     }
     if !saved_start.is_empty() {
@@ -523,7 +917,7 @@ fn proxy_activo(cfg: &Config) -> bool {
     if !Path::new(STATE).is_file() || !Path::new(PIDFILE).is_file() {
         return false;
     }
-    pidfile_matches_process(cfg) && iface_is_up(TUN)
+    pidfile_matches_process(cfg) && iface_is_up(&tun())
 }
 
 fn token_after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
@@ -545,28 +939,128 @@ fn ruta_por_tunel() -> bool {
         Err(_) => return false,
     };
     let line = s.lines().next().unwrap_or("");
-    token_after(line, "dev") == Some(TUN)
+    token_after(line, "dev") == Some(tun().as_str())
 }
 
 fn killswitch_table_existe() -> bool {
-    ok_cmd("nft", &["list", "table", "inet", KILLSWITCH_TABLE])
+    ok_cmd("nft", &["list", "table", "inet", &killswitch_table()])
+}
+
+fn nft_tokens_sin_contadores(line: &str) -> Vec<&str> {
+    let raw: Vec<&str> = line.split_whitespace().collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "counter" {
+            out.push("counter");
+            i += 1;
+            if i + 3 < raw.len() && raw[i] == "packets" && raw[i + 2] == "bytes" {
+                i += 4;
+            }
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn nft_regla_presente(rules: &str, esperada: &[&str]) -> bool {
+    if esperada.is_empty() {
+        return false;
+    }
+    rules.lines().any(|line| {
+        let tokens = nft_tokens_sin_contadores(line);
+        tokens.len() >= esperada.len()
+            && tokens
+                .windows(esperada.len())
+                .any(|ventana| ventana == esperada)
+    })
+}
+
+fn killswitch_input_guard_ok(rules: &str, dev: &str, net: &str) -> bool {
+    if !rules.contains("chain input_guard") {
+        return false;
+    }
+    let dev_q = format!("\"{}\"", dev);
+    let d = dev_q.as_str();
+    nft_regla_presente(
+        rules,
+        &["iifname", d, "meta", "nfproto", "ipv6", "counter", "drop"],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname", d, "udp", "sport", "68", "udp", "dport", "67", "counter", "accept",
+        ],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname", d, "ip", "saddr", "!=", net, "counter", "drop",
+        ],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname",
+            d,
+            "icmp",
+            "type",
+            "echo-request",
+            "counter",
+            "accept",
+        ],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname",
+            d,
+            "ct",
+            "state",
+            "established,related",
+            "counter",
+            "accept",
+        ],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname", d, "ip", "saddr", net, "udp", "dport", "53", "counter", "accept",
+        ],
+    ) && nft_regla_presente(
+        rules,
+        &[
+            "iifname", d, "ip", "saddr", net, "tcp", "dport", "53", "counter", "accept",
+        ],
+    ) && nft_regla_presente(rules, &["iifname", d, "counter", "drop"])
 }
 
 fn killswitch_activo() -> bool {
+    let table = killswitch_table();
     let o = Command::new("nft")
-        .args(["list", "table", "inet", KILLSWITCH_TABLE])
+        .args(["list", "table", "inet", &table])
         .output();
     let rules = match o {
         Ok(o) => out_text(o),
         Err(_) => return false,
     };
     let eth = ethernet_iface();
+    let hot = hotspot_iface();
+    let eth_net = ethernet_network();
+    let hot_net = hotspot_network();
     rules.contains("chain output_guard")
         && rules.contains("chain forward_guard")
         && rules.contains("meta nfproto ipv6")
-        && rules.contains(&format!("oifname \"{}\"", TUN))
+        && rules.contains(&format!("oifname \"{}\"", tun()))
         && rules.contains(&format!("iifname \"{}\"", eth))
-        && rules.contains(ETHERNET_NETWORK)
+        && rules.contains(&eth_net)
+        && killswitch_input_guard_ok(&rules, &hot, &hot_net)
+        && killswitch_input_guard_ok(&rules, &eth, &eth_net)
+}
+
+fn imprimir_aislamiento_clientes() {
+    println!("Aislamiento de clientes (input_guard):");
+    println!("  Los clientes de hotspot/Ethernet pueden seguir accediendo a Internet; no pueden iniciar conexiones nuevas hacia servicios protegidos del P51.");
+    println!("  Permitidos hacia el P51: DHCPv4, DNS local (UDP/TCP 53 desde la subred), ping IPv4 y trafico establecido/relacionado.");
+    println!("  Loopback y la interfaz de entrada a Internet no quedan filtrados por esta cadena.");
+    println!("  Nota: ct state established,related permite continuar conexiones ya establecidas antes de aplicar las reglas.");
 }
 
 fn nmcli_active_connections() -> Vec<(String, String)> {
@@ -603,19 +1097,19 @@ fn connection_en_interfaz(conn: &str, iface: &str) -> bool {
 }
 
 fn hotspot_activo() -> bool {
-    connection_activa(HOTSPOT_CONN)
+    connection_activa(&hotspot_conn())
 }
 
 fn hotspot_en_interfaz_correcta() -> bool {
-    connection_en_interfaz(HOTSPOT_CONN, &hotspot_iface())
+    connection_en_interfaz(&hotspot_conn(), &hotspot_iface())
 }
 
 fn ethernet_activo() -> bool {
-    connection_activa(ETHERNET_CONN)
+    connection_activa(&ethernet_conn())
 }
 
 fn ethernet_en_interfaz_correcta() -> bool {
-    connection_en_interfaz(ETHERNET_CONN, &ethernet_iface())
+    connection_en_interfaz(&ethernet_conn(), &ethernet_iface())
 }
 
 fn probar_proxy_tcp(cfg: &Config) -> bool {
@@ -625,6 +1119,166 @@ fn probar_proxy_tcp(cfg: &Config) -> bool {
     };
     let addr = SocketAddr::from((ip, cfg.proxy_port));
     TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_ok()
+}
+
+fn probar_proxy_udp(cfg: &Config) -> Result<bool, String> {
+    let ip = Ipv4Addr::from_str(&cfg.proxy_ip)
+        .map_err(|_| format!("IP del proxy no valida: {}", cfg.proxy_ip))?;
+    let addr = SocketAddr::from((ip, cfg.proxy_port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("TCP al proxy fallo: {}", e))?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // Method negotiation (SOCKS5, RFC 1928).
+    let methods: Vec<u8> = if !cfg.proxy_user.is_empty() {
+        vec![0x00, 0x02]
+    } else {
+        vec![0x00]
+    };
+
+    let mut req = Vec::with_capacity(2 + methods.len());
+    req.push(0x05);
+    req.push(methods.len() as u8);
+    req.extend_from_slice(&methods);
+
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("method negotiation write: {}", e))?;
+
+    let mut resp = [0u8; 2];
+    stream
+        .read_exact(&mut resp)
+        .map_err(|e| format!("method negotiation read: {}", e))?;
+
+    if resp[0] != 0x05 {
+        return Err(format!("SOCKS version invalida: 0x{:02x}", resp[0]));
+    }
+
+    if resp[1] == 0xFF {
+        return Err("El proxy rechazo todos los metodos de autenticacion".to_string());
+    }
+
+    let chosen_method = resp[1];
+    if !methods.contains(&chosen_method) {
+        return Err(format!(
+            "El proxy eligio un metodo no ofrecido: 0x{:02x}",
+            chosen_method
+        ));
+    }
+
+    // Autenticacion usuario/password si el proxy la solicita.
+    if chosen_method == 0x02 {
+        let user = cfg.proxy_user.as_bytes();
+        let pass = cfg.proxy_pass.as_bytes();
+
+        if user.len() > 255 || pass.len() > 255 {
+            return Err("Credenciales demasiado largas (>255 bytes)".to_string());
+        }
+
+        let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+        auth.push(0x01);
+        auth.push(user.len() as u8);
+        auth.extend_from_slice(user);
+        auth.push(pass.len() as u8);
+        auth.extend_from_slice(pass);
+
+        stream
+            .write_all(&auth)
+            .map_err(|e| format!("auth write: {}", e))?;
+
+        let mut auth_resp = [0u8; 2];
+        stream
+            .read_exact(&mut auth_resp)
+            .map_err(|e| format!("auth read: {}", e))?;
+
+        if auth_resp[0] != 0x01 {
+            return Err(format!(
+                "SOCKS auth version invalida: 0x{:02x}",
+                auth_resp[0]
+            ));
+        }
+
+        if auth_resp[1] != 0x00 {
+            return Err(format!("Auth rechazada: status=0x{:02x}", auth_resp[1]));
+        }
+    } else if chosen_method != 0x00 {
+        return Err(format!(
+            "Metodo de auth inesperado: 0x{:02x}",
+            chosen_method
+        ));
+    }
+
+    // UDP ASSOCIATE con DST.ADDR=0.0.0.0 y DST.PORT=0.
+    let udp_req: [u8; 10] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+
+    stream
+        .write_all(&udp_req)
+        .map_err(|e| format!("UDP ASSOCIATE write: {}", e))?;
+
+    // Leer VER y REP del reply.
+    let mut reply = [0u8; 2];
+    stream
+        .read_exact(&mut reply)
+        .map_err(|e| format!("UDP ASSOCIATE read: {}", e))?;
+
+    if reply[0] != 0x05 {
+        return Err(format!(
+            "SOCKS version invalida en reply: 0x{:02x}",
+            reply[0]
+        ));
+    }
+
+    match reply[1] {
+        0x00 => {
+            // Validar RSV, ATYP y el resto de BND.ADDR/BND.PORT antes de
+            // considerar que el proxy soporta UDP ASSOCIATE.
+            let mut hdr = [0u8; 2];
+            stream
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("UDP ASSOCIATE reply header read: {}", e))?;
+            if hdr[0] != 0x00 {
+                return Err(format!(
+                    "UDP ASSOCIATE reply con RSV invalido: 0x{:02x}",
+                    hdr[0]
+                ));
+            }
+            match hdr[1] {
+                0x01 => {
+                    let mut rest = [0u8; 6];
+                    stream
+                        .read_exact(&mut rest)
+                        .map_err(|e| format!("UDP ASSOCIATE reply IPv4 incompleto: {}", e))?;
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream
+                        .read_exact(&mut len)
+                        .map_err(|e| format!("UDP ASSOCIATE reply dominio incompleto: {}", e))?;
+                    let mut rest = vec![0u8; len[0] as usize + 2];
+                    stream
+                        .read_exact(&mut rest)
+                        .map_err(|e| format!("UDP ASSOCIATE reply dominio incompleto: {}", e))?;
+                }
+                0x04 => {
+                    let mut rest = [0u8; 18];
+                    stream
+                        .read_exact(&mut rest)
+                        .map_err(|e| format!("UDP ASSOCIATE reply IPv6 incompleto: {}", e))?;
+                }
+                atyp => {
+                    return Err(format!(
+                        "UDP ASSOCIATE reply con ATYP invalido: 0x{:02x}",
+                        atyp
+                    ));
+                }
+            }
+            Ok(true)
+        }
+        0x07 => Ok(false),
+        rep => Err(format!("UDP ASSOCIATE rechazado: REP=0x{:02x}", rep)),
+    }
 }
 
 // ------------------------- IP del proxy -------------------------
@@ -742,6 +1396,31 @@ const NFT_TEMPLATE: &str = r##" table inet @TABLE@ {
          iifname "@ETHERNET_DEV@" oifname "@TUN@" counter accept
          iifname "@ETHERNET_DEV@" counter drop
      }
+     chain input_guard {
+         type filter hook input priority filter - 5; policy accept;
+
+         # Hotspot Wi-Fi: aislar clientes de servicios del P51 sin romper DHCP/DNS.
+         iifname "@HOTSPOT_DEV@" meta nfproto ipv6 counter drop
+         iifname "@HOTSPOT_DEV@" udp sport 68 udp dport 67 counter accept
+         iifname "@HOTSPOT_DEV@" udp sport 67 udp dport 68 counter accept
+         iifname "@HOTSPOT_DEV@" ct state established,related counter accept
+         iifname "@HOTSPOT_DEV@" icmp type echo-request counter accept
+         iifname "@HOTSPOT_DEV@" ip saddr != @HOTSPOT_NETWORK@ counter drop
+         iifname "@HOTSPOT_DEV@" ip saddr @HOTSPOT_NETWORK@ udp dport 53 counter accept
+         iifname "@HOTSPOT_DEV@" ip saddr @HOTSPOT_NETWORK@ tcp dport 53 counter accept
+         iifname "@HOTSPOT_DEV@" counter drop
+
+         # Ethernet compartido: mismas excepciones para DHCP/DNS/ICMP/establecido.
+         iifname "@ETHERNET_DEV@" meta nfproto ipv6 counter drop
+         iifname "@ETHERNET_DEV@" udp sport 68 udp dport 67 counter accept
+         iifname "@ETHERNET_DEV@" udp sport 67 udp dport 68 counter accept
+         iifname "@ETHERNET_DEV@" ct state established,related counter accept
+         iifname "@ETHERNET_DEV@" icmp type echo-request counter accept
+         iifname "@ETHERNET_DEV@" ip saddr != @ETHERNET_NETWORK@ counter drop
+         iifname "@ETHERNET_DEV@" ip saddr @ETHERNET_NETWORK@ udp dport 53 counter accept
+         iifname "@ETHERNET_DEV@" ip saddr @ETHERNET_NETWORK@ tcp dport 53 counter accept
+         iifname "@ETHERNET_DEV@" counter drop
+     }
  }
 "##;
 
@@ -764,6 +1443,26 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
         println!("Interfaz Ethernet no valida.");
         return false;
     }
+    let tun_dev = tun();
+    if !valid_iface(&tun_dev) {
+        println!("Interfaz del tunel no valida.");
+        return false;
+    }
+    let hot_net = hotspot_network();
+    if !validar_cidr_v4(&hot_net) {
+        println!("Red del hotspot no valida para el kill switch.");
+        return false;
+    }
+    let eth_net = ethernet_network();
+    if !validar_cidr_v4(&eth_net) {
+        println!("Red Ethernet no valida para el kill switch.");
+        return false;
+    }
+    let table = killswitch_table();
+    if !validar_nft_table(&table) {
+        println!("Tabla nftables no valida para el kill switch.");
+        return false;
+    }
     if !validar_ip(proxy_ip) {
         println!("IP SOCKS5 no valida para el kill switch.");
         return false;
@@ -775,16 +1474,16 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
 
     let mut batch = String::new();
     if killswitch_table_existe() {
-        batch.push_str(&format!("delete table inet {}\n", KILLSWITCH_TABLE));
+        batch.push_str(&format!("delete table inet {}\n", table));
     }
     batch.push_str(
         &NFT_TEMPLATE
-            .replace("@TABLE@", KILLSWITCH_TABLE)
-            .replace("@TUN@", TUN)
+            .replace("@TABLE@", &table)
+            .replace("@TUN@", &tun_dev)
             .replace("@HOTSPOT_DEV@", &hot)
-            .replace("@HOTSPOT_NETWORK@", HOTSPOT_NETWORK)
+            .replace("@HOTSPOT_NETWORK@", &hot_net)
             .replace("@ETHERNET_DEV@", &eth)
-            .replace("@ETHERNET_NETWORK@", ETHERNET_NETWORK)
+            .replace("@ETHERNET_NETWORK@", &eth_net)
             .replace("@UPSTREAM@", upstream_iface)
             .replace("@PROXY_IP@", proxy_ip)
             .replace("@PROXY_PORT@", &proxy_port.to_string()),
@@ -824,40 +1523,64 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
 }
 
 fn quitar_killswitch() -> bool {
+    let table = killswitch_table();
     if killswitch_table_existe() {
         let ok = Command::new("nft")
-            .args(["delete", "table", "inet", KILLSWITCH_TABLE])
+            .args(["delete", "table", "inet", &table])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            println!("No se pudo eliminar la tabla {}.", KILLSWITCH_TABLE);
+            println!("No se pudo eliminar la tabla {}.", table);
             return false;
         }
     }
     true
 }
 
-fn configurar_dns_tunel() -> bool {
-    if !command_exists("resolvectl") || !ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+fn configurar_dns_tunel(udp_supported: bool) -> bool {
+    if !command_exists("resolvectl")
+        || !ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"])
+    {
         println!("systemd-resolved/resolvectl no esta activo; no se puede garantizar la configuracion DNS.");
         return false;
     }
-    if !ok_cmd("resolvectl", &["dns", TUN, "1.1.1.1", "8.8.8.8"]) {
+    let tun_dev = tun();
+    if !valid_iface(&tun_dev) {
+        println!("Interfaz del tunel no valida para DNS.");
         return false;
     }
-    if !ok_cmd("resolvectl", &["domain", TUN, "~."]) {
+    if !ok_cmd("resolvectl", &["dns", tun_dev.as_str(), "1.1.1.1", "8.8.8.8"]) {
         return false;
     }
-    let _ = ok_cmd("resolvectl", &["default-route", TUN, "yes"]);
-    let status = text_cmd("resolvectl", &["status", TUN]);
+    if !ok_cmd("resolvectl", &["domain", tun_dev.as_str(), "~."]) {
+        return false;
+    }
+    let _ = ok_cmd("resolvectl", &["default-route", tun_dev.as_str(), "yes"]);
+
+    if udp_supported {
+        let _ = ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "no"]);
+    } else {
+        if !ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "yes"]) {
+            println!("Aviso: no se pudo habilitar DoT. DNS usara TCP/53 como fallback (lento).");
+        } else {
+            let after = text_cmd("resolvectl", &["status", tun_dev.as_str()]);
+            if !after.contains("+DNSOverTLS") {
+                println!("Aviso: DoT fue solicitado pero systemd-resolved no lo muestra activo; DNS usara TCP/53 como fallback (lento).");
+            }
+        }
+    }
+
+    let status = text_cmd("resolvectl", &["status", tun_dev.as_str()]);
     status.contains("1.1.1.1")
 }
 
 fn restaurar_dns() {
     if command_exists("resolvectl") && ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+        let tun_dev = tun();
+        let _ = ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "no"]);
         let _ = Command::new("resolvectl")
-            .args(["revert", TUN])
+            .args(["revert", tun_dev.as_str()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -867,8 +1590,30 @@ fn restaurar_dns() {
 // ------------------------- Proxy tun2socks -------------------------
 fn activar_proxy(cfg: &mut Config) -> bool {
     actualizar_proxy(cfg);
+    let tun_dev = tun();
+    let tun_addr = tun_address();
+    let route_metric = metric().to_string();
+    if !valid_iface(&tun_dev) {
+        println!("Interfaz del tunel no valida.");
+        return false;
+    }
+    if !validar_cidr(&tun_addr) {
+        println!("Direccion del tunel no valida.");
+        return false;
+    }
     if proxy_activo(cfg) {
         println!("El proxy ya esta activo.");
+        let udp_ok = proxy_state_read()
+            .map(|s| s.udp_supported == "1")
+            .unwrap_or(false);
+        println!(
+            "UDP ASSOCIATE: {}",
+            if udp_ok {
+                "soportado (DNS UDP/53)"
+            } else {
+                "no soportado (DNS DoT/TCP853)"
+            }
+        );
         if !killswitch_activo() {
             let st = match proxy_state_read() {
                 Some(s) => s,
@@ -885,8 +1630,8 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         if !ruta_por_tunel() {
             println!("Reparando la ruta IPv4 predeterminada...");
             let ok = Command::new("ip")
-                .args(["-4", "route", "replace", "default", "dev", TUN, "metric"])
-                .arg(METRIC.to_string())
+                .args(["-4", "route", "replace", "default", "dev", tun_dev.as_str(), "metric"])
+                .arg(&route_metric)
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -894,7 +1639,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 return false;
             }
         }
-        if !configurar_dns_tunel() {
+        if !configurar_dns_tunel(udp_ok) {
             println!("No se pudo verificar DNS. Mantengo el kill switch activo.");
             return false;
         }
@@ -933,7 +1678,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     let first_line = ruta.lines().next().unwrap_or("");
     let iface = token_after(first_line, "dev").unwrap_or("").to_string();
     let gw = token_after(first_line, "via").unwrap_or("").to_string();
-    if iface.is_empty() || iface == TUN {
+    if iface.is_empty() || iface == tun_dev {
         println!("No se pudo detectar la interfaz fisica para llegar al SOCKS5.");
         println!("Ruta: {}", if first_line.is_empty() { "ninguna" } else { first_line });
         return false;
@@ -948,13 +1693,31 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         return false;
     }
 
+    let udp_ok = match probar_proxy_udp(cfg) {
+        Ok(true) => {
+            println!("Proxy SOCKS5 soporta UDP ASSOCIATE: DNS por UDP/53 nativo.");
+            true
+        }
+        Ok(false) => {
+            println!("Proxy SOCKS5 NO soporta UDP ASSOCIATE: se usara DoT (TCP/853) para DNS.");
+            false
+        }
+        Err(e) => {
+            println!(
+                "No se pudo determinar soporte UDP ({}): se asume no soportado y se usara DoT.",
+                e
+            );
+            false
+        }
+    };
+
     if Command::new("ip")
-        .args(["link", "show", TUN])
+        .args(["link", "show", tun_dev.as_str()])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        println!("La interfaz {} ya existe sin una sesion registrada. No se modificara.", TUN);
+        println!("La interfaz {} ya existe sin una sesion registrada. No se modificara.", tun_dev);
         return false;
     }
 
@@ -991,7 +1754,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     }
 
     let add_link = Command::new("ip")
-        .args(["tuntap", "add", "dev", TUN, "mode", "tun"])
+        .args(["tuntap", "add", "dev", tun_dev.as_str(), "mode", "tun"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1006,18 +1769,18 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     }
 
     let addr_ok = Command::new("ip")
-        .args(["addr", "add", TUN_ADDRESS, "dev", TUN])
+        .args(["addr", "add", tun_addr.as_str(), "dev", tun_dev.as_str()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     let link_up = addr_ok
         && Command::new("ip")
-            .args(["link", "set", TUN, "up"])
+            .args(["link", "set", tun_dev.as_str(), "up"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
     if !link_up {
-        let _ = Command::new("ip").args(["link", "del", TUN]).status();
+        let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
         if ruta_agregada == 1 {
             let _ = Command::new("ip")
                 .args(["-4", "route", "del"])
@@ -1038,15 +1801,16 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         0
     };
     let gw_state = if gw.is_empty() { "-" } else { gw.as_str() };
+    let udp_flag = if udp_ok { "1" } else { "0" };
     if let Err(e) = write_private(
         STATE,
         &format!(
-            "{} {} {} {} {}\n",
-            cfg.proxy_ip, iface, gw_state, ipv6, ruta_agregada
+            "{} {} {} {} {} {}\n",
+            cfg.proxy_ip, iface, gw_state, ipv6, ruta_agregada, udp_flag
         ),
     ) {
         println!("No se pudo escribir el estado: {}", e);
-        let _ = Command::new("ip").args(["link", "del", TUN]).status();
+        let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
         if ruta_agregada == 1 {
             let _ = Command::new("ip")
                 .args(["-4", "route", "del"])
@@ -1075,7 +1839,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     let mut cmd = Command::new(&cfg.tun2socks);
     cmd.args([
         "--device",
-        TUN,
+        tun_dev.as_str(),
         "--proxy",
         &cfg.socks,
         "--interface",
@@ -1138,25 +1902,25 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     }
 
     let default_ok = Command::new("ip")
-        .args(["-4", "route", "add", "default", "dev", TUN, "metric"])
-        .arg(METRIC.to_string())
+        .args(["-4", "route", "add", "default", "dev", tun_dev.as_str(), "metric"])
+        .arg(&route_metric)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !default_ok {
-        println!("No se pudo establecer la ruta IPv4 por {}.", TUN);
+        println!("No se pudo establecer la ruta IPv4 por {}.", tun_dev);
         desactivar_proxy(cfg);
         return false;
     }
 
-    if !configurar_dns_tunel() {
+    if !configurar_dns_tunel(udp_ok) {
         println!("No se pudo aplicar/verificar DNS. Se revierte la activacion.");
         desactivar_proxy(cfg);
         return false;
     }
 
     if !ruta_por_tunel() {
-        println!("La ruta IPv4 no utiliza {}. Se revierte la activacion.", TUN);
+        println!("La ruta IPv4 no utiliza {}. Se revierte la activacion.", tun_dev);
         desactivar_proxy(cfg);
         return false;
     }
@@ -1165,10 +1929,19 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     println!("PROXY SOCKS5 ACTIVADO CON PROTECCION GLOBAL.");
     println!("Servidor: {}:{}", cfg.proxy_ip, cfg.proxy_port);
     println!("Interfaz fisica: {}", iface);
-    println!("Tunel: {}", TUN);
+    println!("Tunel: {}", tun_dev);
     println!("Kill switch: Fedora + hotspot Wi-Fi + Ethernet");
     println!("IPv6: bloqueado fuera del loopback mientras el proxy este activo");
-    println!("DNS: 1.1.1.1 / 8.8.8.8 por {}", TUN);
+    println!("DNS: 1.1.1.1 / 8.8.8.8 por {}", tun_dev);
+    println!(
+        "UDP ASSOCIATE: {}",
+        if udp_ok {
+            "soportado (DNS UDP/53)"
+        } else {
+            "no soportado (DNS DoT/TCP853)"
+        }
+    );
+    imprimir_aislamiento_clientes();
     println!("Log: {}", LOG);
     true
 }
@@ -1209,8 +1982,10 @@ fn detener_proceso_tun2socks(cfg: &Config) -> bool {
 }
 
 fn desactivar_proxy(cfg: &mut Config) -> bool {
+    let tun_dev = tun();
+    let route_metric = metric().to_string();
     // Primero se detienen ambos modos de comparticion; el kill switch permanece
-    // instalado hasta retirar tun0 y sus rutas.
+    // instalado hasta retirar el tunel y sus rutas.
     if hotspot_activo() || Path::new(HOTSPOT_STATE).is_file() {
         if !desactivar_hotspot() {
             println!("No se continua: el hotspot no pudo apagarse/restaurarse con seguridad.");
@@ -1250,14 +2025,14 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         println!("El archivo de estado esta incompleto; se hara limpieza conservadora.");
     }
 
-    // Mantener el kill switch hasta que se hayan retirado tun0 y sus rutas.
+    // Mantener el kill switch hasta que se hayan retirado el tunel y sus rutas.
     let _ = Command::new("ip")
-        .args(["-4", "route", "del", "default", "dev", TUN, "metric"])
-        .arg(METRIC.to_string())
+        .args(["-4", "route", "del", "default", "dev", tun_dev.as_str(), "metric"])
+        .arg(&route_metric)
         .status();
     let _ = Command::new("ip")
-        .args(["-6", "route", "del", "default", "dev", TUN, "metric"])
-        .arg(METRIC.to_string())
+        .args(["-6", "route", "del", "default", "dev", tun_dev.as_str(), "metric"])
+        .arg(&route_metric)
         .status();
     restaurar_dns();
     let _ = detener_proceso_tun2socks(cfg);
@@ -1278,7 +2053,7 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         }
     }
 
-    let _ = Command::new("ip").args(["link", "del", TUN]).status();
+    let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
     let _ = fs::remove_file(PIDFILE);
     let _ = fs::remove_file(STATE);
 
@@ -1287,13 +2062,13 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         println!("ATENCION: se conserva el kill switch porque no se pudo retirar.");
         println!(
             "La conectividad normal podria seguir bloqueada; revisa nft list table inet {}.",
-            KILLSWITCH_TABLE
+            killswitch_table()
         );
         return false;
     }
 
     println!("Proxy DESACTIVADO.");
-    println!("DNS revertido; tunel y rutas retirados.");
+    println!("DNS revertido (DoT restaurado); tunel y rutas retirados.");
     println!("Conexion normal restaurada; kill switch desactivado por solicitud.");
     true
 }
@@ -1307,13 +2082,14 @@ fn nmcli_get(conn: &str, field: &str) -> String {
 }
 
 fn check_perfil_hotspot() -> Result<(), String> {
-    if !ok_cmd("nmcli", &["connection", "show", HOTSPOT_CONN]) {
-        return Err(format!("No existe el perfil NetworkManager '{}'.", HOTSPOT_CONN));
+    let conn = hotspot_conn();
+    if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
+        return Err(format!("No existe el perfil NetworkManager '{}'.", conn));
     }
-    let iface = nmcli_get(HOTSPOT_CONN, "connection.interface-name");
-    let mode = nmcli_get(HOTSPOT_CONN, "802-11-wireless.mode");
-    let ipv4 = nmcli_get(HOTSPOT_CONN, "ipv4.method");
-    let ipv6 = nmcli_get(HOTSPOT_CONN, "ipv6.method");
+    let iface = nmcli_get(&conn, "connection.interface-name");
+    let mode = nmcli_get(&conn, "802-11-wireless.mode");
+    let ipv4 = nmcli_get(&conn, "ipv4.method");
+    let ipv6 = nmcli_get(&conn, "ipv6.method");
     let hot = hotspot_iface();
     if !iface.is_empty() && iface != hot {
         return Err(format!(
@@ -1330,7 +2106,7 @@ fn check_perfil_hotspot() -> Result<(), String> {
     if ipv6 != "disabled" {
         return Err(format!(
             "El perfil debe tener ipv6.method disabled. Corrigelo con: sudo nmcli connection modify '{}' ipv6.method disabled",
-            HOTSPOT_CONN
+            conn
         ));
     }
     Ok(())
@@ -1354,40 +2130,43 @@ fn normalize_dhcp_range(s: &str) -> String {
 }
 
 fn check_perfil_ethernet() -> Result<(), String> {
-    if !ok_cmd("nmcli", &["connection", "show", ETHERNET_CONN]) {
+    let conn = ethernet_conn();
+    if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
         return Err(format!(
             "No existe el perfil NetworkManager '{}'.",
-            ETHERNET_CONN
+            conn
         ));
     }
-    let iface = nmcli_get(ETHERNET_CONN, "connection.interface-name");
-    let method = nmcli_get(ETHERNET_CONN, "ipv4.method");
-    let addresses = nmcli_get(ETHERNET_CONN, "ipv4.addresses");
-    let dhcp_range = nmcli_get(ETHERNET_CONN, "ipv4.shared-dhcp-range");
-    let ipv6 = nmcli_get(ETHERNET_CONN, "ipv6.method");
-    let never_default = nmcli_get(ETHERNET_CONN, "ipv4.never-default");
-    let autoconnect = nmcli_get(ETHERNET_CONN, "connection.autoconnect");
+    let iface = nmcli_get(&conn, "connection.interface-name");
+    let method = nmcli_get(&conn, "ipv4.method");
+    let addresses = nmcli_get(&conn, "ipv4.addresses");
+    let dhcp_range = nmcli_get(&conn, "ipv4.shared-dhcp-range");
+    let ipv6 = nmcli_get(&conn, "ipv6.method");
+    let never_default = nmcli_get(&conn, "ipv4.never-default");
+    let autoconnect = nmcli_get(&conn, "connection.autoconnect");
 
     let eth = ethernet_iface();
     if !iface.is_empty() && iface != eth {
         return Err(format!(
             "El perfil '{}' esta ligado a '{}', no a '{}'.",
-            ETHERNET_CONN, iface, eth
+            conn, iface, eth
         ));
     }
     if method != "shared" {
         return Err("El perfil Ethernet debe usar ipv4.method shared.".to_string());
     }
-    if addresses != ETHERNET_ADDRESS {
+    let eth_addr = ethernet_address();
+    if addresses != eth_addr {
         return Err(format!(
             "Direccion incorrecta en {}: '{}' (esperada: {}).",
-            ETHERNET_CONN, addresses, ETHERNET_ADDRESS
+            conn, addresses, eth_addr
         ));
     }
-    if normalize_dhcp_range(&dhcp_range) != normalize_dhcp_range(ETHERNET_DHCP_RANGE) {
+    let expected_range = ethernet_dhcp_range();
+    if normalize_dhcp_range(&dhcp_range) != normalize_dhcp_range(&expected_range) {
         return Err(format!(
             "Rango DHCP incorrecto: '{}' (esperado: {}).",
-            dhcp_range, ETHERNET_DHCP_RANGE
+            dhcp_range, expected_range
         ));
     }
     if ipv6 != "disabled" {
@@ -1455,6 +2234,10 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
         return false;
     }
     let hot = hotspot_iface();
+    let conn = hotspot_conn();
+    let ssid = hotspot_ssid();
+    let hot_net = hotspot_network();
+    let tun_dev = tun();
 
     if hotspot_activo() {
         if !hotspot_en_interfaz_correcta() {
@@ -1477,14 +2260,14 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
     }
 
     let up_ok = Command::new("nmcli")
-        .args(["connection", "up", HOTSPOT_CONN])
+        .args(["connection", "up", conn.as_str()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !up_ok {
         println!("No se pudo activar el hotspot sin interaccion. Intentando con solicitud de clave...");
         let ask_ok = Command::new("nmcli")
-            .args(["--ask", "connection", "up", HOTSPOT_CONN])
+            .args(["--ask", "connection", "up", conn.as_str()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1499,7 +2282,7 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
     if !hotspot_activo() || !hotspot_en_interfaz_correcta() {
         println!("NetworkManager no activo el perfil en la interfaz esperada.");
         let _ = Command::new("nmcli")
-            .args(["connection", "down", HOTSPOT_CONN])
+            .args(["connection", "down", conn.as_str()])
             .status();
         let _ = sysctl_set_ip_forward(&ip_forward_previo);
         let _ = fs::remove_file(HOTSPOT_STATE);
@@ -1508,20 +2291,22 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
 
     println!();
     println!("HOTSPOT ACTIVADO Y PROTEGIDO.");
-    println!("SSID: {}", HOTSPOT_SSID);
+    println!("SSID: {}", ssid);
     println!("Interfaz: {}", hot);
     print!("{}", text_cmd("ip", &["-br", "-4", "address", "show", hot.as_str()]));
-    println!("Red: {}", HOTSPOT_NETWORK);
-    println!("Salida: {}", TUN);
+    println!("Red: {}", hot_net);
+    println!("Salida: {}", tun_dev);
     println!("IPv6 de clientes: desactivado/bloqueado");
+    imprimir_aislamiento_clientes();
     true
 }
 
 fn desactivar_hotspot() -> bool {
     let estado_previo = read_first_line(HOTSPOT_STATE).unwrap_or_default();
+    let conn = hotspot_conn();
     if hotspot_activo() {
         let ok = Command::new("nmcli")
-            .args(["connection", "down", HOTSPOT_CONN])
+            .args(["connection", "down", conn.as_str()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1554,6 +2339,7 @@ fn desactivar_hotspot() -> bool {
 
 fn estado_hotspot() {
     let hot = hotspot_iface();
+    let conn = hotspot_conn();
     println!("========== HOTSPOT ==========");
     if hotspot_activo() {
         println!("Estado: ACTIVADO");
@@ -1565,9 +2351,9 @@ fn estado_hotspot() {
     } else {
         println!("Estado: DESACTIVADO");
     }
-    println!("Perfil: {}", HOTSPOT_CONN);
+    println!("Perfil: {}", conn);
     println!("Interfaz configurada: {}", hot);
-    println!("Red esperada: {}", HOTSPOT_NETWORK);
+    println!("Red esperada: {}", hotspot_network());
     if killswitch_activo() {
         println!("Kill switch global: ACTIVADO");
     } else {
@@ -1625,9 +2411,10 @@ fn nmcli_device_connection(iface: &str) -> String {
 }
 
 fn restaurar_perfil_previo_ethernet(previous_connection: &str) -> bool {
+    let eth_conn = ethernet_conn();
     if previous_connection.is_empty()
         || previous_connection == "--"
-        || previous_connection == ETHERNET_CONN
+        || previous_connection == eth_conn
     {
         return true;
     }
@@ -1651,7 +2438,7 @@ fn restaurar_perfil_previo_ethernet(previous_connection: &str) -> bool {
 
 fn rollback_ethernet(previous_connection: &str, ip_forward_previo: &str) {
     let _ = Command::new("nmcli")
-        .args(["connection", "down", ETHERNET_CONN])
+        .args(["connection", "down", &ethernet_conn()])
         .status();
     let _ = restaurar_perfil_previo_ethernet(previous_connection);
     let _ = sysctl_set_ip_forward(ip_forward_previo);
@@ -1712,7 +2499,13 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     println!("IMPORTANTE: antes de continuar, ambos pools DHCP del Askey deben estar en Disable:");
     println!("  Indice 0: TEF_IPTV");
     println!("  Indice 1: DHCP general");
-    println!("Si alguno sigue activo, puede entregar gateway 192.168.1.1 y evitar el tunel.");
+    let eth_gw = gateway_cidr_de_red(&ethernet_network())
+        .map(|g| ipv4_sin_prefijo(&g))
+        .unwrap_or_else(|| "192.168.1.1".to_string());
+    println!(
+        "Si alguno sigue activo, puede entregar gateway {} y evitar el tunel.",
+        eth_gw
+    );
     let confirmacion = match confirmacion_previa {
         Some(c) => c.to_string(),
         None => read_line("Escribe DESACTIVADOS para confirmar ambos pools apagados: ")
@@ -1724,6 +2517,11 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     }
 
     let eth = ethernet_iface();
+    let eth_conn = ethernet_conn();
+    let eth_addr = ethernet_address();
+    let eth_dhcp = ethernet_dhcp_range();
+    let eth_net = ethernet_network();
+    let tun_dev = tun();
     let ip_forward_previo = sysctl_get_ip_forward();
     let mut previous_connection = nmcli_device_connection(&eth);
     if previous_connection.is_empty() {
@@ -1743,7 +2541,7 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     }
 
     let up_ok = Command::new("nmcli")
-        .args(["connection", "up", ETHERNET_CONN, "ifname", eth.as_str()])
+        .args(["connection", "up", eth_conn.as_str(), "ifname", eth.as_str()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1751,7 +2549,7 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         let _ = restaurar_perfil_previo_ethernet(&previous_connection);
         let _ = sysctl_set_ip_forward(&ip_forward_previo);
         let _ = fs::remove_file(ETHERNET_STATE);
-        println!("No se pudo activar {}. El kill switch permanece activo.", ETHERNET_CONN);
+        println!("No se pudo activar {}. El kill switch permanece activo.", eth_conn);
         return false;
     }
 
@@ -1761,14 +2559,14 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         return false;
     }
 
-    if !interface_has_address(&eth, ETHERNET_ADDRESS) {
-        println!("La interfaz no recibio la direccion esperada {}.", ETHERNET_ADDRESS);
+    if !interface_has_address(&eth, &eth_addr) {
+        println!("La interfaz no recibio la direccion esperada {}.", eth_addr);
         rollback_ethernet(&previous_connection, &ip_forward_previo);
         return false;
     }
 
     if !ruta_por_tunel() {
-        println!("La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.", TUN);
+        println!("La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.", tun_dev);
         rollback_ethernet(&previous_connection, &ip_forward_previo);
         return false;
     }
@@ -1776,16 +2574,18 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     println!();
     println!("COMPARTICION ETHERNET ACTIVADA Y PROTEGIDA.");
     println!("Interfaz: {}", eth);
-    println!("IP del P51: {}", ETHERNET_ADDRESS);
-    println!("DHCP: {}", ETHERNET_DHCP_RANGE);
-    println!("Gateway y DNS anunciados: 192.168.1.2");
-    println!("Salida: {}", TUN);
+    println!("IP del P51: {}", eth_addr);
+    println!("DHCP: {}", eth_dhcp);
+    println!("Gateway y DNS anunciados: {}", ipv4_sin_prefijo(&eth_addr));
+    println!("Red: {}", eth_net);
+    println!("Salida: {}", tun_dev);
     println!("IPv6: desactivado/bloqueado");
     println!("Kill switch: activo; Ethernet no puede salir directamente por la interfaz fisica.");
     println!(
         "Comprueba las concesiones en /var/lib/NetworkManager/dnsmasq-{}.leases",
         eth
     );
+    imprimir_aislamiento_clientes();
     true
 }
 
@@ -1802,7 +2602,7 @@ fn desactivar_ethernet() -> bool {
 
     if ethernet_activo() {
         let ok = Command::new("nmcli")
-            .args(["connection", "down", ETHERNET_CONN])
+            .args(["connection", "down", &ethernet_conn()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1836,6 +2636,9 @@ fn desactivar_ethernet() -> bool {
 
 fn estado_ethernet() {
     let eth = ethernet_iface();
+    let conn = ethernet_conn();
+    let eth_addr = ethernet_address();
+    let eth_dhcp = ethernet_dhcp_range();
     println!("========== ETHERNET COMPARTIDO ==========");
     if ethernet_activo() {
         println!("Estado: ACTIVADO");
@@ -1847,10 +2650,10 @@ fn estado_ethernet() {
     } else {
         println!("Estado: DESACTIVADO");
     }
-    println!("Perfil: {}", ETHERNET_CONN);
+    println!("Perfil: {}", conn);
     println!("Interfaz configurada: {}", eth);
-    println!("IP esperada: {}", ETHERNET_ADDRESS);
-    println!("Rango DHCP: {}", ETHERNET_DHCP_RANGE);
+    println!("IP esperada: {}", eth_addr);
+    println!("Rango DHCP: {}", eth_dhcp);
     print!(
         "{}",
         text_cmd(
@@ -1902,13 +2705,39 @@ fn estado_proxy(cfg: &mut Config) {
     }
     println!();
     println!("========== PROTECCION ==========");
+    let tun_dev = tun();
     if killswitch_activo() {
         println!("Kill switch global: ACTIVADO");
-        println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", TUN);
-        println!("Hotspot y Ethernet: solo reenvio IPv4 por {}.", TUN);
+        println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", tun_dev);
+        println!("Hotspot y Ethernet: solo reenvio IPv4 por {}.", tun_dev);
     } else {
         println!("Kill switch global: DESACTIVADO");
     }
+    let udp_ok = proxy_state_read()
+        .map(|s| s.udp_supported == "1")
+        .unwrap_or(false);
+    let dot_on = text_cmd("resolvectl", &["status", tun_dev.as_str()])
+        .contains("+DNSOverTLS");
+    println!(
+        "DNS tunel: {} (UDP ASSOCIATE: {}, DoT: {})",
+        if dot_on {
+            "DoT/TCP853"
+        } else if udp_ok {
+            "UDP/53 nativo"
+        } else {
+            "TCP/53 fallback (lento)"
+        },
+        if udp_ok {
+            "soportado"
+        } else {
+            "no soportado"
+        },
+        if dot_on {
+            "activo"
+        } else {
+            "inactivo"
+        }
+    );
     println!();
     println!("========== RUTAS IPV4 ==========");
     print!("{}", text_cmd("ip", &["-4", "route", "show", "default"]));
@@ -1917,7 +2746,8 @@ fn estado_proxy(cfg: &mut Config) {
     print!("{}", text_cmd("ip", &["-6", "route", "show", "default"]));
     println!();
     if command_exists("resolvectl") {
-        print!("{}", text_cmd("resolvectl", &["status", TUN]));
+        let tun_dev = tun();
+        print!("{}", text_cmd("resolvectl", &["status", tun_dev.as_str()]));
     }
     println!();
     estado_hotspot();
@@ -2043,28 +2873,29 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
 
     // Verificar SHA-256 del archivo descargado.
     let mut hasher = Sha256::new();
-    match File::open(&zipfile) {
-        Ok(mut f) => {
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => hasher.update(&buf[..n]),
-                    Err(_) => {
-                        println!("SHA-256 incorrecto. No se instalara el archivo.");
-                        return false;
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            println!("SHA-256 incorrecto. No se instalara el archivo.");
+    let mut f = match File::open(&zipfile) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("No se pudo abrir el ZIP descargado para calcular SHA-256: {}", e);
             return false;
+        }
+    };
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => {
+                println!("Error leyendo el ZIP para calcular SHA-256: {}", e);
+                return false;
+            }
         }
     }
     let got = format!("{:x}", hasher.finalize());
     if !got.eq_ignore_ascii_case(TUN2SOCKS_SHA256) {
         println!("SHA-256 incorrecto. No se instalara el archivo.");
+        println!("SHA-256 esperado: {}", TUN2SOCKS_SHA256);
+        println!("SHA-256 obtenido: {}", got);
         return false;
     }
 
@@ -2269,13 +3100,16 @@ fn menu(cfg: &mut Config) {
 // ------------------------- Reparacion de perfiles -------------------------
 fn repair_hotspot_profile(password: Option<&str>) -> bool {
     let hot = hotspot_iface();
-    let exists = ok_cmd("nmcli", &["connection", "show", HOTSPOT_CONN]);
+    let conn = hotspot_conn();
+    let ssid = hotspot_ssid();
+    let hotspot_addr = hotspot_gateway_cidr();
+    let exists = ok_cmd("nmcli", &["connection", "show", conn.as_str()]);
     if exists {
         let ok = Command::new("nmcli")
             .args([
                 "connection",
                 "modify",
-                HOTSPOT_CONN,
+                conn.as_str(),
                 "connection.interface-name",
                 hot.as_str(),
                 "connection.autoconnect",
@@ -2283,11 +3117,11 @@ fn repair_hotspot_profile(password: Option<&str>) -> bool {
                 "802-11-wireless.mode",
                 "ap",
                 "802-11-wireless.ssid",
-                HOTSPOT_SSID,
+                ssid.as_str(),
                 "ipv4.method",
                 "shared",
                 "ipv4.addresses",
-                "10.42.0.1/24",
+                hotspot_addr.as_str(),
                 "ipv6.method",
                 "disabled",
             ])
@@ -2295,16 +3129,16 @@ fn repair_hotspot_profile(password: Option<&str>) -> bool {
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            println!("No se pudo modificar el perfil '{}'.", HOTSPOT_CONN);
+            println!("No se pudo modificar el perfil '{}'.", conn);
             return false;
         }
-        println!("Perfil '{}' reparado.", HOTSPOT_CONN);
+        println!("Perfil '{}' reparado.", conn);
     } else {
         let pwd = password.unwrap_or("").trim();
         if pwd.len() < 8 {
             println!(
                 "No existe el perfil '{}'. Indica una clave WPA de al menos 8 caracteres para crearlo.",
-                HOTSPOT_CONN
+                conn
             );
             return false;
         }
@@ -2317,17 +3151,17 @@ fn repair_hotspot_profile(password: Option<&str>) -> bool {
                 "ifname",
                 hot.as_str(),
                 "con-name",
-                HOTSPOT_CONN,
+                conn.as_str(),
                 "autoconnect",
                 "no",
                 "ssid",
-                HOTSPOT_SSID,
+                ssid.as_str(),
                 "802-11-wireless.mode",
                 "ap",
                 "ipv4.method",
                 "shared",
                 "ipv4.addresses",
-                "10.42.0.1/24",
+                hotspot_addr.as_str(),
                 "ipv6.method",
                 "disabled",
                 "wifi-sec.key-mgmt",
@@ -2339,10 +3173,10 @@ fn repair_hotspot_profile(password: Option<&str>) -> bool {
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            println!("No se pudo crear el perfil '{}'.", HOTSPOT_CONN);
+            println!("No se pudo crear el perfil '{}'.", conn);
             return false;
         }
-        println!("Perfil '{}' creado.", HOTSPOT_CONN);
+        println!("Perfil '{}' creado.", conn);
     }
     match check_perfil_hotspot() {
         Ok(()) => {
@@ -2358,13 +3192,16 @@ fn repair_hotspot_profile(password: Option<&str>) -> bool {
 
 fn repair_ethernet_profile() -> bool {
     let eth = ethernet_iface();
-    let exists = ok_cmd("nmcli", &["connection", "show", ETHERNET_CONN]);
+    let conn = ethernet_conn();
+    let eth_addr = ethernet_address();
+    let eth_dhcp = ethernet_dhcp_range();
+    let exists = ok_cmd("nmcli", &["connection", "show", conn.as_str()]);
     let ok = if exists {
         Command::new("nmcli")
             .args([
                 "connection",
                 "modify",
-                ETHERNET_CONN,
+                conn.as_str(),
                 "connection.interface-name",
                 eth.as_str(),
                 "connection.autoconnect",
@@ -2372,9 +3209,9 @@ fn repair_ethernet_profile() -> bool {
                 "ipv4.method",
                 "shared",
                 "ipv4.addresses",
-                ETHERNET_ADDRESS,
+                eth_addr.as_str(),
                 "ipv4.shared-dhcp-range",
-                ETHERNET_DHCP_RANGE,
+                eth_dhcp.as_str(),
                 "ipv4.never-default",
                 "yes",
                 "ipv6.method",
@@ -2393,15 +3230,15 @@ fn repair_ethernet_profile() -> bool {
                 "ifname",
                 eth.as_str(),
                 "con-name",
-                ETHERNET_CONN,
+                conn.as_str(),
                 "autoconnect",
                 "no",
                 "ipv4.method",
                 "shared",
                 "ipv4.addresses",
-                ETHERNET_ADDRESS,
+                eth_addr.as_str(),
                 "ipv4.shared-dhcp-range",
-                ETHERNET_DHCP_RANGE,
+                eth_dhcp.as_str(),
                 "ipv4.never-default",
                 "yes",
                 "ipv6.method",
@@ -2412,7 +3249,7 @@ fn repair_ethernet_profile() -> bool {
             .unwrap_or(false)
     };
     if !ok {
-        println!("No se pudo crear/reparar el perfil '{}'.", ETHERNET_CONN);
+        println!("No se pudo crear/reparar el perfil '{}'.", conn);
         return false;
     }
     match check_perfil_ethernet() {
@@ -2425,6 +3262,1179 @@ fn repair_ethernet_profile() -> bool {
             false
         }
     }
+}
+
+// ------------------------- CLI: version y doctor -------------------------
+fn output_con_timeout(cmd: &str, args: &[&str], espera: Duration) -> Result<Output, String> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar '{}': {}", cmd, e))?;
+    let inicio = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if inicio.elapsed() >= espera {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("tiempo de espera agotado ({} s)", espera.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("error esperando a '{}': {}", cmd, e));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("no se pudo leer la salida de '{}': {}", cmd, e))
+}
+
+fn salida_limpia(out: &Output) -> String {
+    let mut partes = Vec::new();
+    for texto in [&out.stdout, &out.stderr] {
+        for linea in String::from_utf8_lossy(texto).lines() {
+            let l = linea.trim();
+            if !l.is_empty() {
+                partes.push(l.to_string());
+            }
+        }
+    }
+    if partes.is_empty() {
+        "sin salida".to_string()
+    } else {
+        partes.join(" | ")
+    }
+}
+
+fn version_tun2socks(ruta: &str) -> Result<String, String> {
+    let out = output_con_timeout(ruta, &["--version"], Duration::from_secs(3))?;
+    let detalle = salida_limpia(&out);
+    if !out.status.success() {
+        let estado = out
+            .status
+            .code()
+            .map(|c| format!("codigo de salida {}", c))
+            .unwrap_or_else(|| "terminado por senal".to_string());
+        return Err(format!("{} ({})", detalle, estado));
+    }
+    Ok(detalle)
+}
+
+fn run_version() -> i32 {
+    println!("proxy-manager {}", env!("CARGO_PKG_VERSION"));
+    let mut cfg = Config::default();
+    load_config(&mut cfg);
+    if !buscar_tun2socks(&mut cfg) {
+        println!("tun2socks: no instalado");
+        return 0;
+    }
+    match version_tun2socks(&cfg.tun2socks) {
+        Ok(v) => println!("tun2socks: {}", v),
+        Err(e) => println!(
+            "tun2socks: no se pudo obtener la version ({}): {}",
+            cfg.tun2socks, e
+        ),
+    }
+    0
+}
+
+fn push_unico(v: &mut Vec<String>, s: String) {
+    if !v.iter().any(|x| x == &s) {
+        v.push(s);
+    }
+}
+
+fn doctor_os_nombre() -> String {
+    if let Ok(content) = fs::read_to_string("/etc/os-release") {
+        for line in content.lines() {
+            if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    std::env::consts::OS.to_string()
+}
+
+fn doctor_kernel() -> String {
+    if command_exists("uname") {
+        let k = text_cmd("uname", &["-r"]).trim().to_string();
+        if !k.is_empty() {
+            return k;
+        }
+    }
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "no disponible".to_string())
+}
+
+fn doctor_gestor_paquetes() -> Option<&'static str> {
+    for g in ["dnf", "pacman", "apt-get"] {
+        if command_exists(g) {
+            return Some(g);
+        }
+    }
+    None
+}
+
+fn doctor_paquete(gestor: &str, herramienta: &str) -> Option<&'static str> {
+    match gestor {
+        "dnf" => match herramienta {
+            "ip" => Some("iproute"),
+            "nmcli" => Some("NetworkManager"),
+            "nft" => Some("nftables"),
+            "sysctl" => Some("procps-ng"),
+            "resolvectl" | "systemctl" => Some("systemd"),
+            "curl" => Some("curl"),
+            "iw" => Some("iw"),
+            "konsole" => Some("konsole"),
+            _ => None,
+        },
+        "pacman" => match herramienta {
+            "ip" => Some("iproute2"),
+            "nmcli" => Some("networkmanager"),
+            "nft" => Some("nftables"),
+            "sysctl" => Some("procps-ng"),
+            "resolvectl" | "systemctl" => Some("systemd"),
+            "curl" => Some("curl"),
+            "iw" => Some("iw"),
+            "konsole" => Some("konsole"),
+            _ => None,
+        },
+        "apt-get" => match herramienta {
+            "ip" => Some("iproute2"),
+            "nmcli" => Some("networkmanager"),
+            "nft" => Some("nftables"),
+            "sysctl" => Some("procps"),
+            "resolvectl" | "systemctl" => Some("systemd"),
+            "curl" => Some("curl"),
+            "iw" => Some("iw"),
+            "konsole" => Some("konsole"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn leer_config_kernel() -> Option<String> {
+    let rel = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    fs::read_to_string(format!("/boot/config-{}", rel.trim())).ok()
+}
+
+fn modulo_cargado(nombre: &str) -> bool {
+    if Path::new(&format!("/sys/module/{}", nombre)).exists() {
+        return true;
+    }
+    if let Ok(s) = fs::read_to_string("/proc/modules") {
+        return s
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(nombre));
+    }
+    false
+}
+
+fn doctor_iface_estado(iface: &str) -> (bool, String, String) {
+    let base = Path::new("/sys/class/net").join(iface);
+    if !base.exists() {
+        return (false, "ausente".to_string(), String::new());
+    }
+    let oper = fs::read_to_string(base.join("operstate"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "desconocido".to_string());
+    let estado = match oper.as_str() {
+        "up" => "presente y up".to_string(),
+        "down" => "presente pero down".to_string(),
+        "unknown" => "presente (estado unknown)".to_string(),
+        "dormant" => "presente (dormant)".to_string(),
+        otro => format!("presente ({})", otro),
+    };
+    let addr = text_cmd("ip", &["-br", "-4", "addr", "show", "dev", iface])
+        .trim()
+        .to_string();
+    (true, estado, addr)
+}
+
+fn run_doctor() -> i32 {
+    let mut cfg = Config::default();
+    load_config(&mut cfg);
+    cfg.apply_runtime();
+    let tun2socks_instalado = buscar_tun2socks(&mut cfg);
+    let tun2socks_ruta = cfg.tun2socks.clone();
+
+    let mut correctos: Vec<String> = Vec::new();
+    let mut advertencias: Vec<String> = Vec::new();
+    let mut errores: Vec<String> = Vec::new();
+    let mut herramientas_faltantes: Vec<String> = Vec::new();
+    let mut recomendaciones: Vec<String> = Vec::new();
+
+    println!("========== PROXY MANAGER DOCTOR ==========");
+    println!();
+
+    // A. Aplicacion
+    let os_nombre = doctor_os_nombre();
+    let kernel = doctor_kernel();
+    println!("[A] Aplicacion");
+    println!("  proxy-manager: {}", env!("CARGO_PKG_VERSION"));
+    println!("  Sistema operativo: {}", os_nombre);
+    println!("  Arquitectura: {}", std::env::consts::ARCH);
+    println!("  Kernel: {}", kernel);
+    push_unico(
+        &mut correctos,
+        format!(
+            "Aplicacion proxy-manager {} ({} / {})",
+            env!("CARGO_PKG_VERSION"),
+            os_nombre,
+            std::env::consts::ARCH
+        ),
+    );
+    println!();
+
+    // B. Dependencias
+    println!("[B] Dependencias");
+    let deps: [(&str, &str, bool, bool); 8] = [
+        (
+            "ip",
+            "rutas, interfaces, direcciones y enlaces del tunel",
+            true,
+            false,
+        ),
+        (
+            "nmcli",
+            "perfiles y activacion de hotspot/Ethernet; tambien requerido al iniciar",
+            true,
+            false,
+        ),
+        (
+            "nft",
+            "kill switch, aislamiento input_guard y reglas de reenvio/NAT",
+            true,
+            false,
+        ),
+        (
+            "sysctl",
+            "lectura/activacion de net.ipv4.ip_forward y arranque de la app",
+            true,
+            false,
+        ),
+        (
+            "resolvectl",
+            "DNS del tunel y DoT sobre systemd-resolved",
+            true,
+            false,
+        ),
+        (
+            "curl",
+            "descarga de tun2socks solo cuando no esta instalado",
+            false,
+            false,
+        ),
+        (
+            "iw",
+            "listado de clientes Wi-Fi en el hotspot",
+            false,
+            true,
+        ),
+        (
+            "konsole",
+            "abrir el modo CLI desde un entorno grafico sin terminal",
+            false,
+            true,
+        ),
+    ];
+    for (nombre, impacto, critica_base, opcional) in deps {
+        let disponible = command_exists(nombre);
+        let critica = if nombre == "curl" {
+            !tun2socks_instalado
+        } else {
+            critica_base
+        };
+        if disponible {
+            let nota = if nombre == "curl" && tun2socks_instalado {
+                " (disponible; no necesario porque tun2socks ya esta instalado)"
+            } else {
+                ""
+            };
+            println!("  [OK] {}: {}{}", nombre, impacto, nota);
+            push_unico(&mut correctos, format!("Dependencia disponible: {}", nombre));
+        } else {
+            herramientas_faltantes.push(nombre.to_string());
+            if critica {
+                println!("  [FALTA] {} (critica): {}", nombre, impacto);
+                push_unico(
+                    &mut errores,
+                    format!("Dependencia critica faltante: {} ({})", nombre, impacto),
+                );
+            } else if opcional {
+                println!("  [FALTA] {} (opcional, no critica): {}", nombre, impacto);
+                push_unico(
+                    &mut advertencias,
+                    format!(
+                        "Herramienta opcional ausente: {} ({}), no impide el funcionamiento",
+                        nombre, impacto
+                    ),
+                );
+            } else {
+                println!(
+                    "  [FALTA] {} (no critica mientras tun2socks este instalado): {}",
+                    nombre, impacto
+                );
+                push_unico(
+                    &mut advertencias,
+                    format!("Herramienta ausente sin impacto inmediato: {}", nombre),
+                );
+            }
+        }
+    }
+    println!();
+
+    // C. Servicios del sistema
+    println!("[C] Servicios del sistema");
+    let mut resolved_activo = false;
+    let mut networkmanager_activo = false;
+    if command_exists("systemctl") {
+        resolved_activo = ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]);
+        networkmanager_activo = ok_cmd("systemctl", &["is-active", "--quiet", "NetworkManager"]);
+        if resolved_activo {
+            println!("  [OK] systemd-resolved: activo");
+            push_unico(&mut correctos, "Servicio systemd-resolved activo".to_string());
+        } else {
+            println!("  [ERROR] systemd-resolved: inactivo (necesario para DNS del tunel/DoT)");
+            push_unico(
+                &mut errores,
+                "systemd-resolved inactivo: impide configurar/verificar el DNS del tunel".to_string(),
+            );
+        }
+        if networkmanager_activo {
+            println!("  [OK] NetworkManager: activo");
+            push_unico(&mut correctos, "Servicio NetworkManager activo".to_string());
+        } else {
+            println!("  [ERROR] NetworkManager: inactivo (necesario para modo compartir Internet)");
+            push_unico(
+                &mut errores,
+                "NetworkManager inactivo: impide activar hotspot/Ethernet compartido".to_string(),
+            );
+        }
+    } else {
+        println!("  [ERROR] systemctl no disponible: no se pueden consultar servicios systemd");
+        herramientas_faltantes.push("systemctl".to_string());
+        push_unico(
+            &mut errores,
+            "systemctl no disponible: la aplicacion y la consulta de servicios lo requieren".to_string(),
+        );
+    }
+    println!();
+
+    // D. Capacidades del kernel
+    println!("[D] Capacidades del kernel");
+    let dev_tun = Path::new("/dev/net/tun");
+    let dev_tun_ok = fs::metadata(dev_tun)
+        .map(|m| m.file_type().is_char_device())
+        .unwrap_or(false);
+    let dev_tun_msg = match fs::metadata(dev_tun) {
+        Ok(m) => format!(
+            "/dev/net/tun presente, permisos {:04o}{}",
+            m.permissions().mode() & 0o777,
+            if m.file_type().is_char_device() {
+                ", dispositivo de caracteres"
+            } else {
+                ", no es dispositivo de caracteres"
+            }
+        ),
+        Err(e) => format!("/dev/net/tun no disponible: {}", e),
+    };
+    let tun_driver_ok =
+        Path::new("/sys/class/misc/tun").exists() || modulo_cargado("tun");
+    let tun_ok = dev_tun_ok && tun_driver_ok;
+    if dev_tun_ok {
+        println!("  [OK] {}", dev_tun_msg);
+    } else {
+        println!("  [ERROR] {}", dev_tun_msg);
+    }
+    if tun_driver_ok {
+        println!("  [OK] Controlador TUN: disponible (integrado o cargado)");
+    } else {
+        println!("  [ERROR] Controlador TUN no verificado (no aparece /sys/class/misc/tun ni modulo tun)");
+    }
+    if tun_ok {
+        push_unico(&mut correctos, "TUN disponible (/dev/net/tun y controlador)".to_string());
+    } else {
+        push_unico(
+            &mut errores,
+            "Capacidad TUN incompleta (/dev/net/tun o controlador no disponible)".to_string(),
+        );
+    }
+    if command_exists("nft") {
+        let ver = text_cmd("nft", &["--version"])
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        println!(
+            "  [OK] nftables: comando nft disponible{}",
+            if ver.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", ver)
+            }
+        );
+        push_unico(&mut correctos, "Comando nft disponible".to_string());
+        let nf_tables_obs =
+            modulo_cargado("nf_tables") || Path::new("/sys/module/nf_tables").exists();
+        if nf_tables_obs {
+            println!("  [OK] Soporte nf_tables en kernel: modulo/soporte observado");
+            push_unico(
+                &mut correctos,
+                "Soporte nf_tables observado en kernel".to_string(),
+            );
+        } else {
+            println!("  [AVISO] Soporte nf_tables en kernel no verificable sin privilegios (puede estar integrado o autocargarse)");
+            push_unico(
+                &mut advertencias,
+                "Soporte nf_tables en kernel no verificable sin privilegios".to_string(),
+            );
+        }
+    } else {
+        println!("  [ERROR] nftables: comando nft no disponible");
+    }
+    let reject_cargado = modulo_cargado("nft_reject")
+        || Path::new("/sys/module/nft_reject").exists()
+        || Path::new("/sys/module/nft_reject_ipv4").exists();
+    let reject_config = leer_config_kernel()
+        .map(|c| {
+            c.lines().any(|l| {
+                let l = l.trim();
+                l.starts_with("CONFIG_NFT_REJECT=")
+                    || l.starts_with("CONFIG_NFT_REJECT_IPV4=")
+                    || l.starts_with("CONFIG_NFT_REJECT_INET=")
+            })
+        })
+        .unwrap_or(false);
+    if reject_cargado {
+        println!("  [OK] nft_reject: disponible/cargado (no critico para el ruleset actual)");
+    } else if reject_config {
+        println!("  [OK] nft_reject: presente en configuracion del kernel (integrado o como modulo)");
+    } else {
+        println!("  [AVISO] nft_reject: disponibilidad no verificable sin privilegios (puede estar integrado o autocargarse; no critico)");
+        push_unico(
+            &mut advertencias,
+            "nft_reject no verificable sin privilegios (no critico)".to_string(),
+        );
+    }
+    println!();
+
+    // E. tun2socks
+    println!("[E] tun2socks");
+    let mut tun2socks_version_ok = false;
+    if tun2socks_instalado {
+        println!("  [OK] Instalado: {}", tun2socks_ruta);
+        push_unico(
+            &mut correctos,
+            format!("tun2socks instalado en {}", tun2socks_ruta),
+        );
+        match version_tun2socks(&tun2socks_ruta) {
+            Ok(v) => {
+                println!("  Version: {}", v);
+                tun2socks_version_ok = true;
+                push_unico(
+                    &mut correctos,
+                    "Version de tun2socks obtenida con --version".to_string(),
+                );
+            }
+            Err(e) => {
+                println!("  [AVISO] No se pudo obtener la version: {}", e);
+                push_unico(
+                    &mut advertencias,
+                    format!("tun2socks no respondio a --version: {}", e),
+                );
+            }
+        }
+    } else {
+        println!("  [ERROR] tun2socks no instalado (necesario para el tunel)");
+        println!("  Ruta por defecto: {}", TUN2SOCKS_DEFAULT);
+        push_unico(
+            &mut errores,
+            "tun2socks no instalado: impide activar el modo proxy SOCKS5 local".to_string(),
+        );
+    }
+    println!();
+
+    // F. Configuracion
+    println!("[F] Configuracion");
+    println!("  (no se muestra el contenido de la configuracion ni credenciales)");
+    match fs::metadata(CONFIG_FILE) {
+        Ok(meta) => {
+            let permisos = meta.permissions().mode() & 0o777;
+            let legible = File::open(CONFIG_FILE).is_ok();
+            println!("  [OK] {}: existe, permisos {:04o}", CONFIG_FILE, permisos);
+            if permisos != 0o600 {
+                println!("  [AVISO] {}: los permisos recomendados son 0600", CONFIG_FILE);
+                push_unico(
+                    &mut advertencias,
+                    format!(
+                        "{} tiene permisos {:04o} (recomendado 0600)",
+                        CONFIG_FILE, permisos
+                    ),
+                );
+                recomendaciones.push(format!("Ajustar permisos: sudo chmod 600 {}", CONFIG_FILE));
+            } else {
+                push_unico(
+                    &mut correctos,
+                    format!("{} existe con permisos 0600", CONFIG_FILE),
+                );
+            }
+            if !legible {
+                println!("  [AVISO] {} no es legible sin privilegios; los valores de red mostrados pueden ser los predeterminados", CONFIG_FILE);
+                push_unico(
+                    &mut advertencias,
+                    format!(
+                        "{} no legible sin privilegios; algunos valores pueden ser predeterminados",
+                        CONFIG_FILE
+                    ),
+                );
+            }
+        }
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                println!("  [AVISO] {}: no existe (se usan valores por defecto)", CONFIG_FILE);
+                push_unico(
+                    &mut advertencias,
+                    format!("{} no existe; se usan valores por defecto", CONFIG_FILE),
+                );
+            } else {
+                println!("  [AVISO] {}: no se pudo consultar ({})", CONFIG_FILE, e);
+                push_unico(
+                    &mut advertencias,
+                    format!("No se pudo consultar {}: {}", CONFIG_FILE, e),
+                );
+            }
+        }
+    }
+    if Path::new(SAVED_IP).exists() {
+        println!("  [OK] {}: existe", SAVED_IP);
+        push_unico(&mut correctos, format!("{} existe", SAVED_IP));
+    } else {
+        println!("  [INFO] {}: no existe", SAVED_IP);
+    }
+    match fs::metadata(STATE) {
+        Ok(_) => match fs::read_to_string(STATE) {
+            Ok(content) => {
+                let campos = content.split_whitespace().count();
+                let formato = match campos {
+                    6 => "formato actual de 6 campos (incluye udp_supported)",
+                    5 => "formato heredado de 5 campos (compatible, udp_supported se asume 0)",
+                    _ => "formato inesperado",
+                };
+                if campos == 5 || campos == 6 {
+                    println!("  [OK] {}: existe, {} campos, {}", STATE, campos, formato);
+                    push_unico(
+                        &mut correctos,
+                        format!("{} valido ({} campos)", STATE, campos),
+                    );
+                } else {
+                    println!("  [AVISO] {}: existe, {} campos, {}", STATE, campos, formato);
+                    push_unico(
+                        &mut advertencias,
+                        format!("{} tiene {} campos (se esperaban 5 o 6)", STATE, campos),
+                    );
+                }
+            }
+            Err(e) => {
+                println!(
+                    "  [AVISO] {}: existe, pero no se puede leer sin privilegios ({})",
+                    STATE, e
+                );
+                push_unico(
+                    &mut advertencias,
+                    format!(
+                        "{} no legible sin privilegios; no se pudo verificar el formato",
+                        STATE
+                    ),
+                );
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("  [INFO] {}: no existe", STATE);
+        }
+        Err(e) => {
+            println!("  [AVISO] {}: no se pudo consultar ({})", STATE, e);
+            push_unico(
+                &mut advertencias,
+                format!("No se pudo consultar {}: {}", STATE, e),
+            );
+        }
+    }
+    println!();
+
+    // G. Interfaces de red
+    println!("[G] Interfaces de red");
+    let tun_dev = tun();
+    let default_routes = text_cmd("ip", &["-4", "route", "show", "default"]);
+    let mut entrada: Option<String> = None;
+    for line in default_routes.lines() {
+        if let Some(dev) = token_after(line, "dev") {
+            if dev != tun_dev.as_str() && valid_iface(dev) {
+                entrada = Some(dev.to_string());
+                break;
+            }
+        }
+    }
+    let hot = hotspot_iface();
+    let eth = ethernet_iface();
+    match &entrada {
+        Some(iface_e) => {
+            let (existe, estado, addr) = doctor_iface_estado(iface_e);
+            println!("  Entrada detectada por ruta por defecto: {}", iface_e);
+            if existe {
+                println!("    Estado: {}", estado);
+                if !addr.is_empty() {
+                    println!("    IPv4: {}", addr);
+                }
+                if estado.contains("up") {
+                    push_unico(
+                        &mut correctos,
+                        format!("Interfaz de entrada {} presente y up", iface_e),
+                    );
+                } else {
+                    push_unico(
+                        &mut advertencias,
+                        format!("Interfaz de entrada {} no esta up (no critico)", iface_e),
+                    );
+                }
+            } else {
+                println!("    Estado: ausente en /sys/class/net");
+                push_unico(
+                    &mut advertencias,
+                    format!("Interfaz de entrada {} ausente (no critico por si sola)", iface_e),
+                );
+            }
+            if iface_e.as_str() == hot.as_str() {
+                println!("    Nota: coincide con la interfaz detectada para hotspot; no se asume capacidad simultanea de entrada y salida Wi-Fi.");
+            }
+        }
+        None => {
+            println!(
+                "  [AVISO] No se pudo determinar interfaz de entrada por ruta por defecto (puede estar desconectada o solo existir ruta por {})",
+                tun_dev
+            );
+            push_unico(
+                &mut advertencias,
+                "No se pudo determinar interfaz de entrada por ruta por defecto (no critico)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let (eth_existe, eth_estado, eth_addr_actual) = doctor_iface_estado(&eth);
+    println!("  Ethernet:");
+    println!("    Interfaz detectada/configurada: {} ({})", eth, eth_estado);
+    if !eth_addr_actual.is_empty() {
+        println!("    IPv4 actual: {}", eth_addr_actual);
+    }
+    println!(
+        "    Configuracion: perfil={} direccion={} red={} dhcp={}",
+        ethernet_conn(),
+        ethernet_address(),
+        ethernet_network(),
+        ethernet_dhcp_range()
+    );
+    if command_exists("nmcli") {
+        let conn_eth = ethernet_conn();
+        if ok_cmd("nmcli", &["connection", "show", conn_eth.as_str()]) {
+            match check_perfil_ethernet() {
+                Ok(()) => println!("    Perfil: existe y pasa validacion (shared, IPv6 desactivado, never-default)"),
+                Err(e) => println!("    Perfil: existe pero requiere revision: {}", e),
+            }
+        } else {
+            println!("    Perfil: no existe (se puede crear/reparar antes de activar Ethernet)");
+        }
+        if ethernet_activo() {
+            if ethernet_en_interfaz_correcta() {
+                println!("    Conexion activa: si (perfil Ethernet activo en {})", eth);
+            } else {
+                println!("    Conexion activa: perfil activo en otra interfaz");
+            }
+        } else {
+            println!("    Conexion activa: no");
+        }
+    }
+    if !eth_existe {
+        println!("    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router");
+        push_unico(
+            &mut advertencias,
+            format!("Interfaz Ethernet {} ausente (no critico)", eth),
+        );
+    } else if !eth_estado.contains("up") {
+        println!("    [INFO] Interfaz presente pero no up; no es error critico por si sola");
+        push_unico(
+            &mut advertencias,
+            format!("Interfaz Ethernet {} presente pero no up (no critico)", eth),
+        );
+    }
+
+    let (hot_existe, hot_estado, hot_addr_actual) = doctor_iface_estado(&hot);
+    println!("  Hotspot Wi-Fi:");
+    println!("    Interfaz detectada/configurada: {} ({})", hot, hot_estado);
+    if !hot_addr_actual.is_empty() {
+        println!("    IPv4 actual: {}", hot_addr_actual);
+    }
+    let hot_gw = hotspot_gateway_cidr();
+    println!(
+        "    Configuracion: perfil={} red={} gateway/DNS={}",
+        hotspot_conn(),
+        hotspot_network(),
+        ipv4_sin_prefijo(&hot_gw)
+    );
+    if command_exists("nmcli") {
+        let conn_hot = hotspot_conn();
+        if ok_cmd("nmcli", &["connection", "show", conn_hot.as_str()]) {
+            match check_perfil_hotspot() {
+                Ok(()) => println!("    Perfil: existe y pasa validacion (AP, shared, IPv6 desactivado)"),
+                Err(e) => println!("    Perfil: existe pero requiere revision: {}", e),
+            }
+        } else {
+            println!("    Perfil: no existe (se puede crear/reparar antes de activar hotspot)");
+        }
+        if hotspot_activo() {
+            if hotspot_en_interfaz_correcta() {
+                println!("    Conexion activa: si (perfil hotspot activo en {})", hot);
+            } else {
+                println!("    Conexion activa: perfil activo en otra interfaz");
+            }
+        } else {
+            println!("    Conexion activa: no");
+        }
+    }
+    if !hot_existe {
+        println!("    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router");
+        push_unico(
+            &mut advertencias,
+            format!("Interfaz hotspot {} ausente (no critico)", hot),
+        );
+    } else if !hot_estado.contains("up") {
+        println!("    [INFO] Interfaz presente pero no up; no es error critico por si sola");
+        push_unico(
+            &mut advertencias,
+            format!("Interfaz hotspot {} presente pero no up (no critico)", hot),
+        );
+    }
+    println!("  Nota: la existencia fisica de una interfaz no garantiza que pueda compartir Internet ni que pueda recibir y emitir Wi-Fi a la vez.");
+    println!();
+
+    // H. Firewall externo
+    println!("[H] Firewall externo");
+    let mut firewall_activo = false;
+    if command_exists("ufw") {
+        match output_con_timeout("ufw", &["status"], Duration::from_secs(3)) {
+            Ok(out) => {
+                let texto = salida_limpia(&out);
+                let lower = texto.to_lowercase();
+                if out.status.success() && lower.contains("status: active") {
+                    println!("  [AVISO] UFW: activo; pueden existir reglas externas que afecten al funcionamiento");
+                    push_unico(
+                        &mut advertencias,
+                        "UFW activo: revisar reglas externas que puedan afectar".to_string(),
+                    );
+                    firewall_activo = true;
+                } else if out.status.success() && lower.contains("status: inactive") {
+                    println!("  [OK] UFW: inactivo");
+                    push_unico(&mut correctos, "UFW inactivo".to_string());
+                } else if out.status.success() {
+                    println!("  [AVISO] UFW: estado no reconocido: {}", texto);
+                    push_unico(
+                        &mut advertencias,
+                        format!("UFW estado no reconocido: {}", texto),
+                    );
+                } else {
+                    println!(
+                        "  [AVISO] UFW: no se pudo consultar sin privilegios: {}",
+                        texto
+                    );
+                    push_unico(
+                        &mut advertencias,
+                        "UFW no verificable sin privilegios".to_string(),
+                    );
+                }
+            }
+            Err(e) => {
+                println!("  [AVISO] UFW: no se pudo consultar: {}", e);
+                push_unico(
+                    &mut advertencias,
+                    format!("UFW no verificable: {}", e),
+                );
+            }
+        }
+    } else {
+        println!("  [INFO] UFW: no instalado o no disponible");
+    }
+    if command_exists("firewall-cmd") {
+        match output_con_timeout("firewall-cmd", &["--state"], Duration::from_secs(3)) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+                let texto = salida_limpia(&out);
+                if out.status.success() && stdout == "running" {
+                    println!("  [AVISO] firewalld: activo; pueden existir reglas externas que afecten al funcionamiento");
+                    push_unico(
+                        &mut advertencias,
+                        "firewalld activo: revisar reglas externas que puedan afectar".to_string(),
+                    );
+                    firewall_activo = true;
+                } else if out.status.success() && stdout == "not running" {
+                    println!("  [OK] firewalld: inactivo");
+                    push_unico(&mut correctos, "firewalld inactivo".to_string());
+                } else {
+                    println!("  [AVISO] firewalld: no se pudo verificar: {}", texto);
+                    push_unico(
+                        &mut advertencias,
+                        format!("firewalld no verificable: {}", texto),
+                    );
+                }
+            }
+            Err(e) => {
+                println!("  [AVISO] firewalld: no se pudo consultar: {}", e);
+                push_unico(
+                    &mut advertencias,
+                    format!("firewalld no verificable: {}", e),
+                );
+            }
+        }
+    } else {
+        println!("  [INFO] firewalld: firewall-cmd no disponible (no detectado)");
+    }
+    println!("  Nota: no se modifica ningun firewall externo; si esta activo, revisar reglas que puedan afectar a DHCP, DNS, forwarding o NAT.");
+    println!();
+
+    // I. Diagnostico por modo
+    println!("[I] Diagnostico por modo");
+    let herramientas_base = ["ip", "nmcli", "nft", "sysctl", "systemctl"];
+    let faltan_base: Vec<&str> = herramientas_base
+        .iter()
+        .copied()
+        .filter(|h| !command_exists(h))
+        .collect();
+    let mut criticos_local: Vec<String> = Vec::new();
+
+    println!("  Modo proxy SOCKS5 local:");
+    if faltan_base.is_empty() {
+        println!("    [OK] Herramientas base disponibles: ip, nmcli, nft, sysctl, systemctl");
+    } else {
+        let msg = format!("faltan herramientas base: {}", faltan_base.join(", "));
+        println!("    [ERROR] {}", msg);
+        criticos_local.push(msg);
+    }
+    if resolved_activo {
+        println!("    [OK] systemd-resolved activo para DNS/DoT del tunel");
+    } else {
+        let msg =
+            "systemd-resolved inactivo (configurar_dns_tunel no puede completar el DNS del tunel)"
+                .to_string();
+        println!("    [ERROR] {}", msg);
+        criticos_local.push(msg);
+    }
+    if tun_ok {
+        println!("    [OK] TUN disponible (/dev/net/tun y controlador)");
+    } else {
+        let msg = "TUN no disponible (/dev/net/tun o controlador ausente)".to_string();
+        println!("    [ERROR] {}", msg);
+        criticos_local.push(msg);
+    }
+    if command_exists("nft") {
+        println!("    [OK] nftables disponible para kill switch y aislamiento");
+    } else {
+        let msg = "nftables no disponible".to_string();
+        println!("    [ERROR] {}", msg);
+        criticos_local.push(msg);
+    }
+    if tun2socks_instalado {
+        println!("    [OK] tun2socks instalado ({})", tun2socks_ruta);
+        if tun2socks_version_ok {
+            println!("    [OK] tun2socks responde a --version");
+        } else {
+            println!("    [AVISO] no se pudo obtener la version de tun2socks");
+        }
+    } else {
+        let msg = "tun2socks no instalado".to_string();
+        println!("    [ERROR] {}", msg);
+        criticos_local.push(msg);
+        if command_exists("curl") {
+            println!("    [AVISO] curl disponible para instalar tun2socks desde el instalador integrado");
+        } else {
+            let msg2 = "curl no disponible para instalar tun2socks".to_string();
+            println!("    [ERROR] {}", msg2);
+            criticos_local.push(msg2);
+        }
+    }
+    if tun2socks_instalado && !command_exists("curl") {
+        println!("    [INFO] curl ausente: no impide funcionar con tun2socks ya instalado");
+    }
+    if firewall_activo {
+        println!("    [AVISO] Firewall externo activo: revisar que no bloquee tun0, SOCKS5, DHCP o DNS");
+    }
+    if criticos_local.is_empty() {
+        println!("    [OK] Sin problemas criticos detectados para el modo proxy SOCKS5 local.");
+    } else {
+        println!(
+            "    [ERROR] Modo proxy SOCKS5 local con problemas criticos: {}",
+            criticos_local.join("; ")
+        );
+    }
+
+    let mut criticos_router = criticos_local.clone();
+    println!("  Modo compartir Internet:");
+    if criticos_local.is_empty() {
+        println!("    [OK] Base del proxy SOCKS5 local operativa (el modo router requiere el proxy activo)");
+    } else {
+        println!(
+            "    [ERROR] Requiere el proxy SOCKS5 local operativo; faltan: {}",
+            criticos_local.join("; ")
+        );
+    }
+    if networkmanager_activo && command_exists("nmcli") {
+        println!("    [OK] NetworkManager activo y nmcli disponible para perfiles hotspot/Ethernet");
+    } else {
+        let msg = "NetworkManager inactivo o nmcli ausente".to_string();
+        println!("    [ERROR] {}", msg);
+        if !criticos_router.contains(&msg) {
+            criticos_router.push(msg);
+        }
+    }
+    if command_exists("sysctl") {
+        let fwd = sysctl_get_ip_forward();
+        if fwd == "1" {
+            println!("    [OK] net.ipv4.ip_forward=1 (activo)");
+        } else {
+            println!(
+                "    [INFO] net.ipv4.ip_forward={}; activar_hotspot/ethernet lo habilita durante la activacion",
+                fwd
+            );
+        }
+    } else {
+        let msg = "sysctl no disponible para habilitar/restaurar ip_forward".to_string();
+        println!("    [ERROR] {}", msg);
+        if !criticos_router.contains(&msg) {
+            criticos_router.push(msg);
+        }
+    }
+    if command_exists("nmcli") {
+        let conn_eth = ethernet_conn();
+        if ok_cmd("nmcli", &["connection", "show", conn_eth.as_str()]) {
+            let method = nmcli_get(&conn_eth, "ipv4.method");
+            if method == "shared" {
+                println!(
+                    "    [OK] Perfil Ethernet '{}': ipv4.method=shared (NetworkManager presta DHCP y DNS con dnsmasq al activarlo)",
+                    conn_eth
+                );
+            } else {
+                println!(
+                    "    [AVISO] Perfil Ethernet '{}': ipv4.method='{}' (se esperaba shared); revisar con reparacion de perfil",
+                    conn_eth, method
+                );
+                push_unico(
+                    &mut advertencias,
+                    format!("Perfil Ethernet '{}' no usa ipv4.method=shared", conn_eth),
+                );
+            }
+        } else {
+            println!(
+                "    [AVISO] Perfil Ethernet '{}': no existe (crear/reparar antes de activar; no critico si no se usa)",
+                conn_eth
+            );
+            push_unico(
+                &mut advertencias,
+                format!("Perfil Ethernet '{}' no existe (no critico si no se usa)", conn_eth),
+            );
+        }
+        let conn_hot = hotspot_conn();
+        if ok_cmd("nmcli", &["connection", "show", conn_hot.as_str()]) {
+            let method = nmcli_get(&conn_hot, "ipv4.method");
+            if method == "shared" {
+                println!(
+                    "    [OK] Perfil hotspot '{}': ipv4.method=shared (NetworkManager presta DHCP y DNS con dnsmasq al activarlo)",
+                    conn_hot
+                );
+            } else {
+                println!(
+                    "    [AVISO] Perfil hotspot '{}': ipv4.method='{}' (se esperaba shared); revisar con reparacion de perfil",
+                    conn_hot, method
+                );
+                push_unico(
+                    &mut advertencias,
+                    format!("Perfil hotspot '{}' no usa ipv4.method=shared", conn_hot),
+                );
+            }
+        } else {
+            println!(
+                "    [AVISO] Perfil hotspot '{}': no existe (crear/reparar antes de activar; no critico si no se usa)",
+                conn_hot
+            );
+            push_unico(
+                &mut advertencias,
+                format!("Perfil hotspot '{}' no existe (no critico si no se usa)", conn_hot),
+            );
+        }
+    }
+    if ethernet_activo() {
+        let pid_eth = format!("/run/nm-dnsmasq-{}.pid", ethernet_iface());
+        if Path::new(&pid_eth).exists() {
+            println!("    [OK] Ethernet activo: dnsmasq de NetworkManager en ejecucion (DHCP/DNS locales)");
+            push_unico(
+                &mut correctos,
+                "dnsmasq de NetworkManager activo para Ethernet".to_string(),
+            );
+        } else {
+            println!(
+                "    [AVISO] Ethernet activo pero no se observa {}; verificar DHCP/DNS",
+                pid_eth
+            );
+            push_unico(
+                &mut advertencias,
+                "Ethernet activo sin pid de dnsmasq observable".to_string(),
+            );
+        }
+    }
+    if hotspot_activo() {
+        let pid_hot = format!("/run/nm-dnsmasq-{}.pid", hotspot_iface());
+        if Path::new(&pid_hot).exists() {
+            println!("    [OK] Hotspot activo: dnsmasq de NetworkManager en ejecucion (DHCP/DNS locales)");
+            push_unico(
+                &mut correctos,
+                "dnsmasq de NetworkManager activo para hotspot".to_string(),
+            );
+        } else {
+            println!(
+                "    [AVISO] Hotspot activo pero no se observa {}; verificar DHCP/DNS",
+                pid_hot
+            );
+            push_unico(
+                &mut advertencias,
+                "Hotspot activo sin pid de dnsmasq observable".to_string(),
+            );
+        }
+    }
+    if !ethernet_activo() && !hotspot_activo() {
+        println!("    [INFO] Sin hotspot/Ethernet activos ahora; DHCP/DNS locales se activan con el perfil compartido y no se pueden verificar en ejecucion.");
+    }
+    if criticos_router.is_empty() {
+        println!("    [OK] Sin problemas criticos detectados para el modo compartir Internet (segun lo comprobable sin privilegios).");
+    } else {
+        println!(
+            "    [ERROR] Modo compartir Internet con problemas criticos: {}",
+            criticos_router.join("; ")
+        );
+    }
+    println!("    [INFO] La conectividad real, DHCP/DNS de clientes y reglas nftables requieren pruebas manuales con privilegios.");
+    println!();
+
+    let resultado_critico = !criticos_local.is_empty() || !criticos_router.is_empty();
+
+    // J. Resumen
+    println!("[J] Resumen");
+    println!("  Elementos correctos ({}):", correctos.len());
+    for item in &correctos {
+        println!("    - {}", item);
+    }
+    if correctos.is_empty() {
+        println!("    - Ninguno");
+    }
+    println!("  Advertencias ({}):", advertencias.len());
+    for item in &advertencias {
+        println!("    - {}", item);
+    }
+    if advertencias.is_empty() {
+        println!("    - Ninguna");
+    }
+    println!("  Errores criticos ({}):", errores.len());
+    for item in &errores {
+        println!("    - {}", item);
+    }
+    if errores.is_empty() {
+        println!("    - Ninguno");
+    }
+    println!();
+
+    // K. Recomendaciones concretas e instalacion por distribucion
+    println!("[K] Recomendaciones concretas");
+    let mut hay_reco = false;
+    if !herramientas_faltantes.is_empty() {
+        match doctor_gestor_paquetes() {
+            Some(gestor) => {
+                let mut paquetes: Vec<&'static str> = Vec::new();
+                for h in &herramientas_faltantes {
+                    if let Some(p) = doctor_paquete(gestor, h) {
+                        if !paquetes.contains(&p) {
+                            paquetes.push(p);
+                        }
+                    }
+                }
+                if !paquetes.is_empty() {
+                    let cmd = match gestor {
+                        "dnf" => format!("sudo dnf install {}", paquetes.join(" ")),
+                        "pacman" => format!("sudo pacman -S {}", paquetes.join(" ")),
+                        "apt-get" => format!("sudo apt-get install {}", paquetes.join(" ")),
+                        _ => String::new(),
+                    };
+                    if !cmd.is_empty() {
+                        println!("    - Instalar herramientas faltantes: {}", cmd);
+                        hay_reco = true;
+                    }
+                }
+            }
+            None => {
+                println!("    - No se pudo detectar dnf, pacman ni apt-get; instala las herramientas faltantes con el gestor de paquetes de tu distribucion (sin asumir nombres de paquetes).");
+                hay_reco = true;
+            }
+        }
+    }
+    if !tun2socks_instalado {
+        println!(
+            "    - Instalar tun2socks con el instalador integrado (requiere curl) o colocar el ejecutable en {}",
+            TUN2SOCKS_DEFAULT
+        );
+        hay_reco = true;
+    }
+    if !resolved_activo && command_exists("systemctl") {
+        println!("    - Iniciar systemd-resolved (systemctl enable --now systemd-resolved) y verificar resolvectl status.");
+        hay_reco = true;
+    }
+    if !networkmanager_activo && command_exists("systemctl") {
+        println!("    - Iniciar NetworkManager (systemctl enable --now NetworkManager).");
+        hay_reco = true;
+    }
+    if !tun_ok {
+        println!("    - Cargar o instalar soporte TUN en el kernel y comprobar /dev/net/tun.");
+        hay_reco = true;
+    }
+    if firewall_activo {
+        println!("    - Revisar las reglas del firewall externo (UFW/firewalld) para permitir DHCP, DNS, NAT y forwarding; no se desactivan automaticamente.");
+        hay_reco = true;
+    }
+    for r in &recomendaciones {
+        println!("    - {}", r);
+        hay_reco = true;
+    }
+    if !hay_reco {
+        println!("    - No se requieren acciones de instalacion; revisar las advertencias si las hay.");
+    }
+    println!();
+    println!(
+        "Resultado: {}",
+        if resultado_critico {
+            "CON PROBLEMAS CRITICOS"
+        } else {
+            "SIN PROBLEMAS CRITICOS DETECTADOS"
+        }
+    );
+    if resultado_critico { 1 } else { 0 }
 }
 
 // ------------------------- Acciones internas (GUI/CLI) -------------------------
@@ -2481,6 +4491,54 @@ fn run_internal_action(args: &[String]) -> i32 {
                 }
                 Err(e) => {
                     println!("No se pudo conectar a {}:{} ({}): {}", host, port, addr, e);
+                    1
+                }
+            }
+        }
+        "probe-udp" => {
+            let mut cfg = Config::default();
+            load_config(&mut cfg);
+
+            if let Some(h) = args.get(1) {
+                let h = h.trim();
+                if !h.is_empty() {
+                    cfg.proxy_ip = h.to_string();
+                }
+            }
+
+            if let Some(p) = args.get(2) {
+                if let Ok(port) = p.trim().parse::<u16>() {
+                    if port >= 1 {
+                        cfg.proxy_port = port;
+                    }
+                }
+            }
+
+            if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
+                println!("IP o puerto del proxy no valido.");
+                return 1;
+            }
+
+            match probar_proxy_udp(&cfg) {
+                Ok(true) => {
+                    println!(
+                        "UDP ASSOCIATE soportado por {}:{}",
+                        cfg.proxy_ip, cfg.proxy_port
+                    );
+                    0
+                }
+                Ok(false) => {
+                    println!(
+                        "UDP ASSOCIATE NO soportado por {}:{}",
+                        cfg.proxy_ip, cfg.proxy_port
+                    );
+                    1
+                }
+                Err(e) => {
+                    println!(
+                        "Error probando UDP en {}:{}: {}",
+                        cfg.proxy_ip, cfg.proxy_port, e
+                    );
                     1
                 }
             }
@@ -2545,9 +4603,11 @@ fn run_internal_action(args: &[String]) -> i32 {
         "repair-ethernet" => {
             if repair_ethernet_profile() { 0 } else { 1 }
         }
+        "doctor" => run_doctor(),
         _ => {
             let mut cfg = Config::default();
             load_config(&mut cfg);
+            cfg.apply_runtime();
             actualizar_proxy(&mut cfg);
             let ok = match action {
                 "activate-proxy" => activar_proxy(&mut cfg),
@@ -2788,6 +4848,16 @@ fn main() {
         libc::umask(0o077);
     }
     let args: Vec<String> = env::args().collect();
+
+    // Subcomandos de diagnostico (solo lectura, sin root)
+    if let Some(arg1) = args.get(1) {
+        if arg1 == "--version" {
+            std::process::exit(run_version());
+        }
+        if arg1 == "--doctor" {
+            std::process::exit(run_doctor());
+        }
+    }
 
     // Modo interno no interactivo usado por la GUI (se ejecuta ya como root).
     if let Some(pos) = args.iter().position(|a| a == "--internal-action") {
