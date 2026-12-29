@@ -7,6 +7,8 @@
 
 # Binario copiado a la raíz por build.sh
 /proxy-manager
+/proxy-manager-linux-x86_64
+/proxy-manager-linux-x86_64.tar.gz
 
 # Backups y archivos de depurac4ión que genera rustfmt / debuggers
 **/*.rs.bk
@@ -40,3 +42,26 @@ solo_src.txt
 solo_main.rs
 solo_gui.rs
 main_part_*.rs
+
+# Graphify: ignorar cachés, costos y rutas locales (conservar graph.json y GRAPH_REPORT.md)
+graphify-out/.*
+graphify-out/cache/
+graphify-out/cost.json
+graphify-out/manifest.json
+graphify-out/graph.html
+graphify-out/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+graphify-out/.graphify_detect.json
+graphify-out/.graphify_python
+graphify-out/.graphify_root
+graphify-out/.graphify_chunk_*.json
+graphify-out/.graphify_ast.json
+graphify-out/.graphify_extract.json
+graphify-out/.graphify_semantic.json
+graphify-out/.graphify_cached.json
+graphify-out/.graphify_uncached.txt
+
+
+# OpenCode: conservar agentes/comandos, ignorar caché y dependencias locales
+.opencode/node_modules/
+.opencode/package.json
+.opencode/bun.lock

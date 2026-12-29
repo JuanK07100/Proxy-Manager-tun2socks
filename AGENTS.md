@@ -1,0 +1,1088 @@
+# AGENTS.md — Proxy Manager
+
+## 1. Propósito y alcance
+
+Este documento establece las instrucciones obligatorias para analizar, modificar y mantener **Proxy Manager**, un gestor de proxy SOCKS5 mediante `tun2socks`, túnel TUN, firewall `nftables` y compartición de Internet mediante hotspot Wi-Fi y Ethernet.
+
+Repositorio:
+
+https://github.com/JuanK07100/Proxy-Manager-tun2socks
+
+Plataformas objetivo actuales:
+- Arch Linux y CachyOS.
+- Fedora.
+
+Arquitectura de aplicación:
+- Rust 2021.
+- GUI basada en `eframe/egui`.
+- CLI con menú numerado.
+- NetworkManager para interfaces y perfiles.
+- nftables para el kill switch.
+- systemd-resolved para DNS.
+- tun2socks v2.7.0 como implementación SOCKS5/TUN actual.
+
+El proyecto es personal y de código abierto. Se permiten correcciones de bugs, nuevas funcionalidades y mejoras arquitectónicas. También se permite un rediseño profundo cuando exista evidencia de que la implementación actual es insegura o técnicamente inadecuada.
+
+No realizar reescrituras completas por preferencia estilística.
+
+## 2. Estado actual del proyecto
+
+La última revisión del repositorio realizada el 29 de diciembre de 2026 identificó:
+
+- HEAD: `fdea19f245d5c50fe468b9cdcfbc9081a909766d`.
+- `src/main.rs`: 4.943 líneas, SHA `e235cd31337ad727670161e4f65a16b96f1a54c3`.
+- `src/gui.rs`: 2.441 líneas, SHA `7b9cc42474abcab59f5f258882996ef290563d2e`.
+- `Cargo.toml`: versión `2.0.0`, edición Rust 2021.
+- Dependencias directas: `libc`, `sha2`, `zip` y `eframe`.
+
+Este estado es una referencia histórica, no una garantía de que el repositorio siga en ese commit.
+
+**Antes de cada tarea:**
+1. Comprueba la rama y el commit actual.
+2. Examina los archivos afectados en su versión actual.
+3. Comprueba cambios locales del usuario antes de modificarlos.
+4. No sobrescribas trabajo ajeno a la tarea.
+5. No uses números de línea o conclusiones de auditorías antiguas como evidencia sin verificarlos.
+
+### Estructura actual
+
+```text
+proxy-manager/
+├── Cargo.toml
+├── Cargo.lock
+├── README.md
+├── LICENSE
+├── build.sh
+├── dump_context.sh
+└── src/
+    ├── main.rs
+    └── gui.rs
+```
+
+Actualmente, `main.rs` concentra la configuración, detección de interfaces, validaciones, ejecución de comandos, SOCKS5, túnel, firewall, DNS, proxy, hotspot, Ethernet, instalación de tun2socks, CLI, diagnóstico y acciones internas.
+
+`gui.rs` contiene la interfaz eframe/egui, el estado visual, la ejecución de tareas y las acciones invocadas mediante `--internal-action`.
+
+Todavía no existe la modularización objetivo ni la separación de privilegios descrita en este documento.
+
+## 3. Forma de trabajo
+
+El flujo de trabajo habitual es:
+
+1. Una IA de análisis externo realiza auditorías, investiga problemas y prepara planes técnicos.
+2. OpenCode, utilizando DeepSeek, implementa los cambios.
+3. El resultado se revisa mediante compilación, pruebas y auditoría independiente.
+
+Por ello, el agente de implementación debe trabajar con un alcance controlado.
+
+### Reglas de implementación
+
+- Analiza únicamente los archivos y dependencias relevantes para la tarea.
+- Revisa suficiente contexto para evitar errores de integración.
+- Sigue los planes técnicos suministrados, pero no obedezcas ciegamente instrucciones que contradigan la evidencia del código o las garantías de seguridad.
+- Si detectas una contradicción importante en el plan, señálala antes de implementar la parte afectada.
+- Implementa cambios pequeños y coherentes.
+- Evita refactorizaciones no relacionadas con la tarea.
+- No elimines funcionalidades existentes por simplificación.
+- No inventes APIs, métodos, comportamientos de kernel o capacidades de dependencias.
+- Comprueba la documentación o el código fuente de las dependencias cuando una decisión dependa de ellas.
+- No añadas crates sin una justificación técnica concreta.
+- No actualices dependencias por iniciativa propia.
+- Mantén el código y los comentarios existentes en español, salvo que el contexto del proyecto requiera otra cosa.
+
+### Informe de cada tarea
+
+Al terminar, informa solamente:
+
+1. Archivos modificados.
+2. Cambios realizados.
+3. Pruebas ejecutadas y sus resultados reales.
+4. Problemas que no se pudieron resolver.
+5. Riesgos o decisiones pendientes.
+
+No afirmes que una prueba pasó si no se ejecutó. No ocultes advertencias, fallos parciales ni limitaciones.
+
+## 4. Invariantes de seguridad de red
+
+Estas reglas son obligatorias y prevalecen sobre la comodidad de implementación.
+
+### 4.1. Fail-closed
+
+Mientras el proxy está activo, ningún tráfico que deba atravesarlo puede salir directamente por la interfaz física.
+
+- El kill switch debe instalarse y verificarse antes de cambiar la ruta por defecto.
+- Si tun2socks falla, no se debe permitir una salida directa.
+- Si la activación falla parcialmente, debe ejecutarse una recuperación segura.
+- Si no se puede comprobar el estado real de la protección, no se debe declarar activa.
+- No se debe retirar una protección mientras todavía exista una ruta o modo de compartición que pueda filtrar tráfico.
+
+Una red sin conectividad es preferible a una red expuesta accidentalmente.
+
+### 4.2. Orden de activación
+
+Preservar el principio actual:
+
+1. Detectar upstream y gateway.
+2. Comprobar conectividad SOCKS5.
+3. Preparar la ruta directa al servidor SOCKS5.
+4. Crear y configurar TUN.
+5. Guardar el estado necesario para recuperación.
+6. Iniciar y verificar tun2socks.
+7. Instalar y validar nftables.
+8. Cambiar la ruta por defecto hacia TUN.
+9. Configurar y verificar DNS.
+10. Comprobar el estado completo.
+
+Los pasos pueden cambiar durante una refactorización únicamente si se demuestra que se preservan las garantías de seguridad.
+
+### 4.3. Orden de desactivación
+
+- Detener primero los modos de compartición.
+- Retirar las rutas del túnel.
+- Restaurar DNS y configuración anterior.
+- Detener tun2socks verificando la identidad del proceso.
+- Retirar recursos TUN y rutas propias.
+- Eliminar archivos de estado correspondientes.
+- Retirar el kill switch al final, únicamente cuando la restauración sea segura.
+
+Si no se puede restaurar la red, conservar la protección y ofrecer recuperación explícita.
+
+### 4.4. Rollback
+
+Toda operación que modifique el sistema debe:
+
+- Registrar el estado anterior antes de modificarlo.
+- Conocer qué recursos creó o modificó.
+- Disponer de una compensación concreta.
+- Verificar que la compensación funcionó.
+- Ser idempotente cuando sea posible.
+- Evitar revertir cambios realizados posteriormente por otro proceso o por el usuario.
+- Continuar intentando recuperar otros componentes si una compensación falla.
+- Informar de cualquier restauración incompleta.
+
+No utilizar rollback ciego ni asumir que una secuencia de comandos exitosa implica restauración completa.
+
+### 4.5. Aislamiento de clientes
+
+Los clientes de hotspot y Ethernet deben poder acceder a Internet exclusivamente mediante el túnel.
+
+El aislamiento de entrada al host debe aplicarse solo a interfaces que realmente reciban clientes.
+
+No aplicar reglas de aislamiento de clientes a la interfaz upstream cuando también cumpla ese rol.
+
+La validación del kill switch debe comprobar:
+- Reglas necesarias.
+- Interfaces asociadas a cada regla.
+- Orden relativo de las reglas.
+- Redes de origen esperadas.
+- Excepciones de DHCP, DNS, ICMP y conexiones establecidas.
+- Ausencia de reglas de clientes aplicadas al upstream.
+
+No basta con encontrar fragmentos de texto en la salida de `nft list table`.
+
+## 5. Protección de credenciales y secretos
+
+Esta sección es de prioridad máxima.
+
+Ningún secreto debe aparecer innecesariamente en argumentos de procesos, logs, diagnóstico, mensajes de error o archivos temporales accesibles a otros usuarios.
+
+### 5.1. Credenciales SOCKS5
+
+El código actual construye una URI con usuario y contraseña y la pasa a tun2socks mediante `--proxy`.
+
+Esto expone el secreto en los argumentos del proceso.
+
+Requisito:
+- Utilizar el archivo YAML admitido por tun2socks v2.7.0 mediante `--config`.
+- Generar la configuración a partir de una estructura tipada.
+- Evitar concatenaciones inseguras.
+- Codificar correctamente credenciales y caracteres especiales.
+- No exponer la contraseña en argv.
+- No registrar la URI completa.
+- No mostrar secretos en diagnóstico ni mensajes de error.
+
+El uso de percent-encoding no es cifrado ni protección de almacenamiento.
+
+### 5.2. Credenciales en logs de tun2socks
+
+tun2socks v2.7.0 contiene esta llamada:
+
+```go
+log.Infof("[STACK] %s <-> %s", k.Device, k.Proxy)
+```
+
+La URI del proxy puede contener usuario y contraseña.
+
+Por tanto:
+- El nivel `info` actual puede registrar secretos.
+- Utilizar `warn` o `error` es una mitigación inicial.
+- Revisar también los demás caminos de logging.
+- No asumir que cambiar el nivel elimina todas las filtraciones.
+- No registrar el contenido del YAML ni la URI completa.
+
+Cada corrección de este problema debe probarse con credenciales ficticias identificables.
+
+### 5.3. Credenciales de curl
+
+El instalador actual pasa credenciales mediante `--proxy-user`.
+
+Esto también debe corregirse.
+
+Evaluar preferentemente:
+- `curl -q --config -`.
+- Configuración generada internamente y enviada mediante stdin.
+- Escape correcto de la sintaxis de configuración.
+- No interpolar secretos sin validar caracteres especiales.
+- No permitir que se cargue inesperadamente un `.curlrc`.
+
+Un archivo de configuración temporal privado es una alternativa válida, pero no debe elegirse sin comparar sus riesgos con stdin.
+
+### 5.4. Contraseña WPA del hotspot
+
+La contraseña WPA también es un secreto.
+
+Actualmente puede pasar:
+- Desde la GUI a `--internal-action`.
+- Desde la aplicación a los argumentos de `nmcli`.
+
+Debe eliminarse esta exposición.
+
+La futura interfaz de comunicación debe transportar secretos por un canal apropiado, como stdin o un mecanismo IPC privado y validado.
+
+Para `nmcli`, investigar un mecanismo compatible que no requiera entregar la contraseña en argv. No inventar opciones ni asumir que una alternativa funciona sin verificarla.
+
+La contraseña no debe aparecer en:
+- Logs.
+- Historial de acciones.
+- Diagnósticos.
+- Manifiestos.
+- Mensajes de error.
+- Volcados de contexto.
+
+### 5.5. Configuración persistente
+
+La configuración actual se guarda en `/etc/proxy-manager.conf`, con permisos previstos `0600`.
+
+Esto reduce el acceso de otros usuarios, pero no cifra los secretos.
+
+La futura implementación debe:
+- Mantener permisos restrictivos.
+- Validar propietario y permisos antes de leer.
+- Evitar que archivos preexistentes inseguros sean aceptados silenciosamente.
+- No copiar credenciales al manifiesto.
+- No duplicar secretos en archivos de estado.
+- Considerar la eliminación segura de temporales, sin prometer borrado físico garantizado en almacenamiento flash.
+
+## 6. Archivos, logs y operaciones privilegiadas
+
+### 6.1. Log actual
+
+El log actual utiliza:
+
+```text
+/tmp/proxy-toggle.log
+```
+
+La aplicación ejecuta `umask(077)` al inicio de `main()`.
+
+La umask restringe la creación de archivos nuevos, pero no cambia los permisos de un archivo preexistente.
+
+La apertura actual mediante `create(true).append(true)` no valida adecuadamente un archivo preexistente ni rechaza explícitamente enlaces simbólicos.
+
+Solución objetivo:
+- Utilizar un directorio privado propiedad de root, por ejemplo `/run/proxy-manager/`.
+- Permisos del directorio: `0700`.
+- Permisos del archivo: `0600`.
+- Rechazar enlaces simbólicos.
+- Utilizar `O_NOFOLLOW` cuando corresponda.
+- Validar con `fstat` tipo de archivo, propietario y permisos.
+- Preferir operaciones relativas a un descriptor de directorio cuando sea apropiado.
+- No confiar únicamente en `umask`.
+- Considerar rotación y tamaño máximo del log.
+
+No abrir un archivo privilegiado dentro de un directorio temporal compartido sin una estrategia segura.
+
+### 6.2. Archivos temporales
+
+Los archivos temporales deben:
+- Crearse de forma exclusiva.
+- Tener permisos restrictivos desde su creación.
+- Usar directorios privados.
+- Rechazar rutas suministradas arbitrariamente por la GUI.
+- Validar propietario, tipo y permisos.
+- Evitar condiciones de carrera y sustitución.
+- Limpiarse cuando ya no sean necesarios.
+
+Para configuraciones temporales de tun2socks, evaluar `/run` y `/run/user/<uid>` según el usuario que ejecute el proceso. No escribir archivos root-owned `0600` que después deba leer un proceso sin privilegios.
+
+`memfd_create` con sellado puede evaluarse como alternativa, pero no asumir que tun2socks puede leer directamente ese descriptor como archivo de configuración sin una prueba real.
+
+## 7. tun2socks: configuración y ejecución
+
+### 7.1. Versión actual
+
+La versión de referencia es `v2.7.0`.
+
+El proyecto verifica el SHA-256 del ZIP oficial antes de instalarlo.
+
+No cambiar la versión, URL o hash sin comprobar la publicación oficial y su integridad.
+
+No eliminar la validación SHA-256.
+
+### 7.2. YAML: lista blanca obligatoria
+
+tun2socks v2.7.0 admite campos como:
+- `device`
+- `proxy`
+- `interface`
+- `udp-timeout`
+- `loglevel`
+
+También existen:
+- `tun-pre-up`
+- `tun-post-up`
+
+Estos últimos permiten ejecutar comandos externos.
+
+Por tanto:
+- No aceptar YAML arbitrario de la GUI.
+- No aceptar archivos de configuración arbitrarios como entrada privilegiada.
+- Generar YAML desde estructuras tipadas.
+- Admitir únicamente campos explícitamente permitidos.
+- Excluir `tun-pre-up` y `tun-post-up`.
+- No habilitar automáticamente campos nuevos en futuras versiones.
+- Validar todos los valores antes de serializar.
+
+### 7.3. Proceso no privilegiado
+
+El objetivo arquitectónico es ejecutar tun2socks como usuario normal siempre que sea viable, manteniendo el helper para preparar recursos que necesiten privilegios.
+
+Se debe investigar y probar:
+- Creación privilegiada de TUN.
+- Paso del descriptor abierto al proceso hijo.
+- Uso de `fd://N` de tun2socks.
+- Persistencia del descriptor durante `exec`.
+- Uso de `dup2` y `fcntl` para gestionar `FD_CLOEXEC`.
+- Cambio de UID/GID del proceso hijo.
+- Acceso a la configuración temporal.
+- Terminación segura.
+- Persistencia cuando se cierra la GUI.
+
+Los descriptores de la biblioteca estándar Rust suelen utilizar `CLOEXEC`. No asumir que se heredan automáticamente.
+
+### 7.4. SO_BINDTODEVICE
+
+No conceder `CAP_NET_RAW` por defecto.
+
+Desde Linux 5.7, la primera vinculación de un socket a una interfaz mediante `SO_BINDTODEVICE` puede realizarse sin esa capacidad.
+
+tun2socks v2.7.0 utiliza `net.Dialer.Control` y `BindToDevice`.
+
+Esto hace plausible que funcione sin `CAP_NET_RAW` en el uso habitual, pero debe comprobarse con el binario real y el kernel objetivo.
+
+No:
+- Añadir `setcap` preventivamente.
+- Conceder capacidades adicionales sin evidencia.
+- Eliminar `--interface` sin demostrar que el routing alternativo es correcto.
+- Asumir que la ruta `/32` evita todos los bucles.
+
+La prueba debe verificar que el tráfico del servidor SOCKS5 sale por la interfaz física correcta, sin loops por TUN ni fugas.
+
+## 8. nftables y propiedad de recursos
+
+### 8.1. Problema actual
+
+La implementación actual puede ejecutar:
+
+```nft
+delete table inet <nombre>
+```
+
+si encuentra una tabla con el nombre configurado.
+
+No comprueba que la tabla pertenezca a Proxy Manager.
+
+Esto puede borrar reglas del usuario u otros programas.
+
+Está prohibido conservar ese comportamiento en la arquitectura objetivo.
+
+### 8.2. Mecanismo objetivo
+
+Utilizar:
+- Manifiesto propiedad de root.
+- Validación estructural de las tablas.
+- Identificación de recursos creados por la aplicación.
+- Migración explícita de instalaciones legacy.
+- Rechazo de tablas desconocidas.
+
+Ubicación propuesta:
+
+```text
+/etc/proxy-manager/manifest.json
+```
+
+El manifiesto no debe contener secretos.
+
+Debe registrar al menos:
+- Versión del esquema.
+- Identificador de instalación.
+- Recursos propios.
+- Nombre de tabla nftables.
+- UUID de perfiles NetworkManager.
+- Estado de migración.
+- Información necesaria para recuperación.
+
+Actualizarlo de forma atómica.
+
+Si una tabla existe pero no está identificada:
+1. No borrarla.
+2. Inspeccionar su estructura.
+3. Informar del conflicto.
+4. Ofrecer migración explícita cuando corresponda.
+
+### 8.3. owner y persist
+
+No utilizar `flags owner,persist` como mecanismo central de identidad o propiedad de Proxy Manager.
+
+`owner` está ligado a la conexión Netlink creadora. `persist` permite que una tabla sobreviva al cierre de dicha conexión y pueda ser adoptada posteriormente.
+
+No identifica por sí mismo a la aplicación ni impide que otro proceso root adopte la tabla.
+
+La arquitectura inicial no mantiene una conexión Netlink permanente ni un daemon de propiedad.
+
+No introducir estos flags sin una justificación y pruebas específicas.
+
+## 9. input_guard y roles de interfaces
+
+El código actual genera reglas para hotspot y Ethernet sin excluir correctamente una interfaz que también actúe como upstream.
+
+Además, la función de comprobación busca reglas presentes, pero no garantiza su orden relativo.
+
+La generación futura debe separar claramente:
+- Interfaces compartidas activas.
+- Interfaz upstream.
+- Interfaz del túnel.
+- Interfaces inactivas.
+
+La lista de interfaces de clientes debe derivarse de sus roles efectivos:
+
+```text
+interfaces_clientes =
+    interfaces_compartidas_activas - interfaz_upstream
+```
+
+Debe deduplicarse antes de generar reglas.
+
+No aplicar aislamiento de entrada de clientes a la interfaz upstream.
+
+La generación debe contemplar:
+- Solo proxy.
+- Solo hotspot.
+- Solo Ethernet.
+- Hotspot y Ethernet activos (si el modelo de exclusión lo permite).
+- Upstream coincidente con hotspot.
+- Upstream coincidente con Ethernet.
+- Interfaces repetidas.
+- Configuración incompleta.
+- Interfaces inexistentes.
+
+La validación debe comprobar reglas y orden, no solo presencia textual.
+
+No declarar activo el kill switch si se han aplicado reglas de clientes sobre el upstream o si falta alguna regla crítica.
+
+## 10. NetworkManager y propiedad de perfiles
+
+Los perfiles actuales usan nombres como:
+- `Proxy-Hotspot`
+- `Proxy-Ethernet`
+
+El código de reparación puede modificar perfiles existentes con esos nombres mediante `nmcli connection modify`.
+
+El nombre no demuestra propiedad.
+
+La arquitectura objetivo debe:
+- Registrar UUID de los perfiles creados por Proxy Manager.
+- No modificar perfiles desconocidos silenciosamente.
+- No borrar perfiles ajenos.
+- Guardar la configuración anterior cuando se necesite restauración.
+- Detectar cambios posteriores realizados por el usuario.
+- Comparar la configuración actual con la esperada.
+- Solicitar confirmación ante conflictos.
+- Distinguir identidad, propiedad y estado de configuración.
+
+El manifiesto debe registrar UUID, pero un UUID por sí solo no basta para asumir que el perfil sigue intacto.
+
+Para perfiles legacy sin manifiesto, la migración debe ser explícita y reversible cuando sea posible.
+
+## 11. Arquitectura objetivo: separación de privilegios
+
+### 11.1. Objetivo
+
+La GUI y la CLI deben ejecutarse como usuario normal.
+
+Las operaciones administrativas deben realizarse mediante un helper pequeño, instalado en una ruta protegida y propiedad de root.
+
+Ubicación propuesta:
+
+```text
+/usr/libexec/proxy-manager/helper
+```
+
+El helper debe:
+- Ser propiedad de root.
+- No estar dentro de directorios modificables por usuarios normales.
+- No depender del directorio actual.
+- Utilizar rutas absolutas para herramientas externas.
+- Validar cada argumento.
+- Tener acciones cerradas.
+- No ejecutar comandos arbitrarios.
+- No aceptar rutas de configuración arbitrarias.
+- No aceptar YAML arbitrario.
+- No confiar en variables de entorno del llamador.
+
+### 11.2. Comunicación
+
+La primera implementación utilizará `pkexec` y PolicyKit.
+
+No introducir D-Bus ni un daemon permanente en la primera etapa.
+
+Definir una abstracción `ProxyBackend` para que la GUI no dependa directamente de la implementación del transporte. D-Bus podrá evaluarse posteriormente sin rediseñar la interfaz.
+
+Las operaciones deben agruparse por acción lógica. Una activación completa debe requerir una autorización, no una autorización por cada comando interno.
+
+### 11.3. Acciones cerradas
+
+Ejemplos de acciones previstas:
+
+```text
+verify
+activate-proxy
+deactivate-proxy
+activate-hotspot
+deactivate-hotspot
+activate-ethernet
+deactivate-ethernet
+repair-hotspot
+repair-ethernet
+install-tun2socks
+uninstall
+```
+
+Esta lista es una propuesta inicial. La implementación puede subdividirla cuando exista una necesidad de autorización distinta.
+
+No debe existir una acción genérica equivalente a ejecutar un comando del sistema.
+
+### 11.4. PolicyKit
+
+Utilizar políticas separadas por operación lógica.
+
+- `verify`: solo lectura, potencialmente `allow_active=yes`.
+- Operaciones que modifican el sistema: `auth_admin`.
+- No utilizar `allow_any=yes`.
+- No utilizar autorizaciones administrativas persistentes (`_keep`) si se requiere autenticación por operación.
+
+Con `pkexec`, mapear correctamente el ejecutable y su subcomando mediante:
+
+- `org.freedesktop.policykit.exec.path`
+- `org.freedesktop.policykit.exec.argv1`
+
+El helper debe validar independientemente:
+- Número exacto de argumentos.
+- Acción permitida.
+- Tipos y rangos.
+- Ausencia de argumentos extra.
+- Ausencia de rutas o comandos arbitrarios.
+
+`argv1` no valida los argumentos posteriores.
+
+No usar `command_line` como mecanismo de autorización.
+
+La acción `verify` no puede realizar modificaciones ni proporcionar acceso genérico a archivos o secretos.
+
+Documentar el agente de autenticación requerido en Hyprland, por ejemplo `hyprpolkitagent`, y probar su funcionamiento real.
+
+### 11.5. PATH y programas externos
+
+El helper no debe confiar en `PATH` heredado.
+
+Usar rutas absolutas para herramientas como:
+- `ip`
+- `nft`
+- `nmcli`
+- `sysctl`
+- `resolvectl`
+- `systemctl`
+- `curl`
+- `tun2socks`
+
+Verificar que las rutas y binarios utilizados no sean sustituibles por usuarios sin privilegios.
+
+No exagerar el riesgo actual de `find_in_path`: su impacto depende del entorno de elevación. Sí es obligatorio eliminar esa dependencia del helper futuro.
+
+### 11.6. Comandos externos
+
+Mantener:
+
+```rust
+Command::new("program").args([...])
+```
+
+No introducir `sh -c` ni interpolación de shell.
+
+Toda entrada externa debe validarse antes de utilizarse como argumento.
+
+No confiar en que usar `Command::new` basta para validar argumentos o evitar opciones peligrosas del programa invocado.
+
+## 12. GUI, CLI y estado
+
+### 12.1. GUI
+
+La GUI se ejecuta como usuario normal.
+
+No debe elevarse completa a root.
+
+Debe invocar operaciones administrativas mediante el backend y el helper.
+
+La interfaz debe seguir ofreciendo:
+- Panel de estado.
+- Proxy.
+- Hotspot.
+- Ethernet.
+- Herramientas.
+- Registro.
+- Ajustes.
+- Ayuda.
+
+Preservar funcionalidades actuales, incluidos los controles de reparación de perfiles.
+
+### 12.2. CLI
+
+La CLI debe ejecutarse como usuario normal y delegar operaciones privilegiadas al helper.
+
+Conservar la compatibilidad con:
+- Menú numerado.
+- Opciones actuales.
+- `--doctor`.
+- `--version`.
+- Acciones internas durante la migración.
+
+No cambiar números de opciones ni formatos sin una migración explícita.
+
+### 12.3. --doctor y --version
+
+Deben continuar funcionando sin root.
+
+`--doctor` puede ofrecer un diagnóstico parcial sin privilegios.
+
+Una futura verificación completa puede usar el helper de solo lectura, con una política estrictamente limitada.
+
+`--version` no debe requerir helper ni autorización.
+
+### 12.4. --internal-action
+
+Actualmente la GUI utiliza `--internal-action` para invocar operaciones mediante subprocesos.
+
+No asumir que invocarlo sin root concede privilegios: la ejecución hereda los permisos efectivos del proceso llamador.
+
+Durante la migración:
+- Mantener compatibilidad donde sea necesario.
+- Trasladar operaciones administrativas al helper.
+- Mantener acciones de usuario/solo lectura donde corresponda.
+- No conservar un camino privilegiado sin PolicyKit.
+- Deprecar gradualmente la interfaz cuando el helper esté probado.
+
+### 12.5. status.json
+
+Guardar la última instantánea de estado en:
+
+```text
+~/.local/state/proxy-manager/status.json
+```
+
+Debe:
+- Pertenecer al usuario.
+- Tener permisos privados.
+- No contener credenciales.
+- Actualizarse atómicamente.
+- Incluir fecha/hora de la última verificación.
+- Distinguir estado verificado de estado histórico/caché.
+
+El helper devuelve datos estructurados y la GUI escribe la caché.
+
+No hacer que el helper root escriba directamente en el directorio personal del usuario.
+
+Al abrir la aplicación:
+- Mostrar el último estado conocido como no verificado.
+- Ofrecer verificación manual.
+- Actualizar la instantánea si el estado real difiere.
+- No ejecutar reparaciones automáticas durante la verificación.
+
+**La caché nunca es fuente autoritativa para realizar operaciones.** Antes de modificar el sistema, el helper debe comprobar el estado real.
+
+## 13. Sin daemon permanente inicialmente
+
+La primera arquitectura no tendrá un supervisor o daemon permanente.
+
+Comportamiento esperado:
+- El helper ejecuta una operación privilegiada.
+- Inicia los procesos necesarios.
+- Registra el estado.
+- Termina cuando la operación está completada.
+- tun2socks continúa funcionando después.
+- Cerrar la GUI no debe detener el proxy.
+
+No habrá supervisión automática cuando tun2socks falle mientras la GUI está cerrada.
+
+En caso de fallo:
+- El kill switch debe seguir protegiendo la salida.
+- La siguiente verificación manual debe detectar la inconsistencia.
+- No reparar automáticamente durante una consulta de estado.
+
+Un daemon o supervisor podrá evaluarse en una etapa futura, si existe una necesidad demostrada.
+
+## 14. Modularización progresiva
+
+Introducir `src/lib.rs` para compartir lógica entre GUI, CLI y helper.
+
+Estructura orientativa:
+
+```text
+src/
+├── main.rs
+├── lib.rs
+├── gui.rs
+├── cli.rs
+├── bin/
+│   └── proxy-manager-helper.rs
+└── core/
+    ├── config.rs
+    ├── state.rs
+    ├── command.rs
+    ├── interfaces.rs
+    ├── socks5.rs
+    ├── tun.rs
+    ├── tun2socks.rs
+    ├── firewall.rs
+    ├── dns.rs
+    ├── proxy.rs
+    ├── hotspot.rs
+    ├── ethernet.rs
+    ├── manifest.rs
+    └── transaction.rs
+```
+
+No es obligatorio usar exactamente esta estructura.
+
+Crear módulos cuando existan límites funcionales claros.
+
+Orden recomendado:
+1. Extraer lógica pura y utilidades.
+2. Separar configuración y estado.
+3. Separar detección y validación de interfaces.
+4. Separar SOCKS5 y tun2socks.
+5. Separar firewall y DNS.
+6. Separar proxy y compartición.
+7. Separar GUI y CLI.
+8. Incorporar helper como binario independiente.
+
+No mezclar una extracción mecánica con cambios de comportamiento importantes.
+
+Cada extracción debe compilar y preservar las funciones existentes.
+
+## 15. Manifiesto, journal y recuperación
+
+El manifiesto registra los recursos propios de Proxy Manager.
+
+Debe distinguir:
+- Recursos creados.
+- Recursos modificados con copia de seguridad.
+- Recursos legacy adoptados explícitamente.
+- Recursos externos que no pertenecen a la aplicación.
+
+Considerar un journal de operaciones para evitar inconsistencias entre la modificación del sistema y la escritura del manifiesto.
+
+Casos que deben contemplarse:
+- Se crea la tabla y falla la escritura del manifiesto.
+- Se crea un perfil NM y falla el registro del UUID.
+- El proceso termina entre dos pasos.
+- El manifiesto está corrupto.
+- El usuario modifica un recurso creado por Proxy Manager.
+- Se encuentra un recurso legacy sin identificación.
+
+No interpretar una inconsistencia como autorización para borrar recursos desconocidos.
+
+La recuperación debe ser explícita, idempotente y verificable.
+
+## 16. Instalación y desinstalación
+
+### Instalación objetivo
+
+Instalar una vez el helper en una ubicación protegida, junto con sus archivos de PolicyKit.
+
+La GUI puede distribuirse en espacio de usuario.
+
+El helper no debe ubicarse en directorios temporales o modificables por usuarios normales.
+
+Comenzar con un empaquetado sencillo para las distribuciones objetivo. Valorar AppImage únicamente para la GUI, nunca para alojar el helper privilegiado.
+
+### Desinstalación objetivo
+
+La desinstalación completa debe eliminar únicamente los recursos de los que la aplicación pueda demostrar propiedad.
+
+Orden:
+1. Detectar modos activos.
+2. Desactivar proxy y compartición de forma segura.
+3. Restaurar DNS, rutas, interfaces, `ip_forward` y perfiles.
+4. Verificar el estado local de la red.
+5. Comprobar que los recursos propios se han retirado.
+6. Eliminar manifiesto, configuración, archivos, políticas y helper cuando la recuperación sea segura.
+
+No utilizar `curl google.com` como criterio obligatorio: la disponibilidad de Internet no demuestra que la configuración local esté restaurada.
+
+Si no se puede demostrar un estado seguro:
+- Detener la eliminación final.
+- Conservar el helper de recuperación.
+- Informar qué recurso impide completar la operación.
+- No borrar protecciones por fuerza.
+
+No eliminar paquetes del sistema ni un tun2socks preexistente si no se puede demostrar que fueron instalados por Proxy Manager.
+
+Para recursos de versiones anteriores sin manifiesto, exigir migración o adopción explícita.
+
+## 17. dump_context.sh
+
+El script de volcado de contexto es útil para auditorías, pero actualmente puede incluir archivos locales con secretos.
+
+Debe mejorarse para:
+- Excluir `.env` por defecto.
+- Excluir archivos de credenciales.
+- Excluir configuraciones locales sensibles cuando corresponda.
+- Permitir patrones de exclusión configurables.
+- Advertir antes de generar un volcado que incluya configuraciones.
+- Facilitar la revisión previa del archivo generado.
+- No incorporar secretos solo porque sean archivos de texto.
+
+No eliminar el script.
+
+## 18. Compatibilidad que debe preservarse
+
+Salvo migración explícita, preservar:
+
+- Opciones numeradas de la CLI.
+- `--doctor`.
+- `--version`.
+- Compatibilidad temporal con `--internal-action`.
+- Formato actual de `/etc/proxy-manager.conf`.
+- Archivos de estado y compatibilidad con formatos legacy cuando sea viable.
+- Nombre de tabla configurado por el usuario, incluida la tabla antigua `p51_proxy_guard`.
+- Nombres de perfiles NetworkManager existentes.
+- Parámetros de red configurables.
+- Comportamiento de DNS UDP/DoT.
+- Instalador y verificación SHA-256 de tun2socks.
+- Funciones de diagnóstico y reparación de la GUI.
+
+No renombrar automáticamente tablas o perfiles de usuario.
+
+Si una decisión de seguridad requiere cambiar un formato, implementar migración y documentar compatibilidad.
+
+## 19. Pruebas y calidad
+
+### Baseline obligatorio
+
+Antes de una fase significativa, registrar:
+
+```bash
+cargo fmt --check
+cargo check
+cargo test
+./proxy-manager --doctor
+```
+
+Si el binario no existe, compilarlo primero según el procedimiento del proyecto.
+
+Registrar los resultados reales, incluidos fallos preexistentes.
+
+### Pruebas unitarias
+
+Priorizar lógica pura:
+- Parseo de configuración.
+- Validación de IP, CIDR, interfaces y nombres.
+- Serialización.
+- Generación de reglas nftables.
+- Validación estructural y orden de reglas.
+- Máquina de estados.
+- Manifiesto y journal.
+- Migración de formatos.
+- Sanitización y manejo de secretos.
+
+No depender de una red real para probar lógica pura.
+
+### Pruebas de integración
+
+Utilizar mocks, network namespaces, contenedores o máquinas virtuales cuando corresponda.
+
+Probar:
+- Éxito y fallo de comandos externos.
+- Fallos parciales.
+- Rollback.
+- Terminación inesperada.
+- Proceso tun2socks que muere.
+- Descriptor TUN heredado.
+- Cambio de UID/GID.
+- Permisos de archivos.
+- Argumentos adicionales maliciosos al helper.
+- Políticas de autorización.
+- Tablas nftables desconocidas.
+- Perfiles NetworkManager ajenos o modificados.
+- Interfaz upstream coincidente con una interfaz de clientes.
+- Credenciales especiales y ausencia de secretos en logs/argv.
+
+No modificar la red real del usuario en pruebas automatizadas.
+
+### Calidad
+
+- No introducir nuevas advertencias.
+- No ignorar errores de comandos críticos.
+- No asumir que una operación tuvo éxito porque el proceso terminó sin bloquear.
+- Verificar estado real después de operaciones relevantes.
+- No eliminar verificaciones de seguridad para hacer que una prueba pase.
+- No afirmar que se ejecutaron pruebas de red si solo se hicieron pruebas unitarias.
+
+Cuando sea viable, usar:
+
+```bash
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+Diferenciar advertencias nuevas de las preexistentes.
+
+## 20. Dependencias y compatibilidad del sistema
+
+No añadir crates sin demostrar:
+- Qué problema resuelven.
+- Por qué las APIs existentes no bastan.
+- Coste de mantenimiento.
+- Compatibilidad con Rust estable.
+- Impacto en Arch/CachyOS y Fedora.
+
+No cambiar versiones de dependencias por iniciativa propia.
+
+Verificar las versiones del kernel y las herramientas del sistema cuando una característica dependa de ellas.
+
+No asumir que una distribución ofrece exactamente la misma versión de nftables, NetworkManager, systemd o PolicyKit que otra.
+
+## 21. Orden de implementación acordado
+
+El siguiente orden es la referencia de trabajo. Puede cambiarse si una dependencia técnica lo justifica y se documenta.
+
+### Fase 0 — Baseline y prototipos
+
+- Confirmar commit y estado local.
+- Ejecutar pruebas existentes.
+- Identificar todos los secretos que pasan por argumentos o logs.
+- Probar `fd://` con tun2socks v2.7.0.
+- Probar `SO_BINDTODEVICE` sin privilegios.
+- Verificar que el routing no produce bucles ni fugas.
+- Determinar cómo se transmiten credenciales sin argv.
+
+No es necesario invertir tiempo en `owner,persist` si ya se ha decidido que no serán el mecanismo de propiedad.
+
+### Fase 1 — Correcciones inmediatas de seguridad
+
+Prioridad:
+1. Eliminar secretos de argv de tun2socks.
+2. Eliminar secretos de argv de curl.
+3. Eliminar la contraseña WPA de argv y de la comunicación interna.
+4. Evitar que tun2socks registre la URI SOCKS5.
+5. Proteger el log contra archivos preexistentes y enlaces simbólicos.
+6. Impedir borrar tablas nftables desconocidas.
+7. Corregir `input_guard`.
+8. Validar orden y contenido de las reglas.
+
+No mezclar estas correcciones con una gran refactorización.
+
+### Fase 2 — Modularización
+
+- Introducir `src/lib.rs`.
+- Extraer módulos progresivamente.
+- Añadir pruebas unitarias.
+- Preservar comportamiento.
+
+### Fase 3 — Helper privilegiado
+
+- Helper mínimo en ruta protegida.
+- Acciones cerradas.
+- Políticas PolicyKit.
+- Lectura y escritura separadas.
+- Validación independiente de argumentos.
+- Pruebas negativas de autorización.
+
+### Fase 4 — GUI y CLI sin root
+
+- Introducir `ProxyBackend`.
+- Migrar operaciones administrativas al helper.
+- Mantener compatibilidad temporal.
+- Incorporar `status.json`.
+- Añadir verificación manual del estado real.
+
+### Fase 5 — tun2socks sin privilegios
+
+Solo después de superar las pruebas técnicas:
+- Transferencia de FD.
+- Configuración tipada.
+- Proceso no privilegiado.
+- Gestión segura de credenciales.
+- Persistencia al cerrar GUI.
+- Rollback y fail-closed.
+
+### Fase 6 — Manifiesto, migración y desinstalador
+
+- Registro de recursos.
+- UUID de perfiles.
+- Propiedad de tablas.
+- Journal.
+- Migración legacy.
+- Recuperación.
+- Desinstalación segura.
+
+### Fase 7 — Distribución
+
+- Paquete Arch/CachyOS.
+- Paquete Fedora.
+- Instalación protegida del helper.
+- Distribución independiente de GUI.
+
+## 22. Criterios de aceptación globales
+
+La migración no se considera terminada hasta cumplir:
+
+1. GUI y CLI no requieren ejecutarse como root.
+2. Las operaciones administrativas se autorizan mediante el helper.
+3. El helper no acepta comandos ni rutas arbitrarias.
+4. No hay credenciales en argv ni logs.
+5. El YAML de tun2socks no puede ejecutar comandos externos suministrados por la GUI.
+6. El kill switch conserva el comportamiento fail-closed.
+7. `input_guard` no bloquea incorrectamente el upstream.
+8. No se borran tablas nftables o perfiles NetworkManager ajenos.
+9. El manifiesto permite identificar recursos de la aplicación y recuperarse de fallos parciales.
+10. El proxy sigue funcionando al cerrar la GUI.
+11. La verificación distingue estado real de caché.
+12. La desinstalación restaura el sistema o conserva el helper de recuperación.
+13. Las funciones CLI, GUI y diagnósticos existentes continúan disponibles o tienen una migración documentada.
+14. Las pruebas de seguridad y recuperación se ejecutan sin modificar la red real del usuario.
+
+## 23. Regla final de comportamiento del agente
+
+La prioridad al implementar es:
+
+**Seguridad de red y de credenciales > recuperación del sistema > compatibilidad > arquitectura limpia > comodidad de implementación.**
+
+No sacrificar una garantía de seguridad para simplificar el código.
+
+No asumir que una propuesta arquitectónica ya está implementada.
+
+No convertir hallazgos históricos en hechos actuales sin revisar el repositorio.
+
+No ampliar el alcance de una tarea sin necesidad.
+
+Cuando una tarea esté terminada, entregar un informe breve, preciso y verificable.
