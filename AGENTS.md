@@ -405,21 +405,26 @@ La prueba debe verificar que el tráfico del servidor SOCKS5 sale por la interfa
 
 ## 8. nftables y propiedad de recursos
 
-### 8.1. Implementación mínima de propiedad (U1A-5)
+### 8.1. Implementación de propiedad verificable (U1A-5)
 
-La retirada de tablas ya no se basa solo en el nombre. U1A-5 introduce un registro mínimo persistente de propiedad:
+La retirada de tablas no se basa solo en el nombre. U1A-5 mantiene un registro persistente de propiedad:
 
 ```text
 /etc/proxy-manager/nft-ownership
 ```
 
-- Directorio y archivo propiedad de root, con permisos `0700` y `0600`, validados mediante descriptor (`O_NOFOLLOW`, `fstat`), sin sobrescribir archivos preexistentes inseguros o inválidos.
-- Se actualiza de forma atómica mediante archivo temporal exclusivo + `fsync` + `renameat`.
-- Contiene `schema=1`, `installation_id`, `table` y `owner_chain`.
-- La tabla generada incluye una cadena vacía de marca `pm_owner_<token>` cuyo token aleatorio coincide con el registro.
-- Una tabla solo se considera propia si existen registro válido, coincidencia de nombre de tabla y cadena de marca en `nft list table`.
-- Instalación, activación, desactivación, recuperación y rollback usan esta verificación. Una tabla ajena, un registro ausente/corrupto o una marca ausente no se eliminan ni se reemplazan.
-- Al eliminar una tabla propia se elimina su registro; si falla la creación de la tabla se revierte el registro creado en esa operación.
+- Directorio y archivo propiedad de root, con permisos `0700` y `0600`, validados mediante descriptor (`O_NOFOLLOW`, `fstat`), sin sobrescribir archivos preexistentes inseguros, inválidos o de otra instalación.
+- Actualización atómica mediante temporal exclusivo + `fsync` del archivo + `renameat` + `fsync` del directorio comprobado. Un fallo de `fsync` del directorio reporta estado ambiguo y no elimina el registro.
+- Esquema actual `schema=2`. Guarda `state` (`preparing` u `owned`), `installation_id`, `family=inet`, `table`, `owner_chain`, `tun`, `upstream`, `proxy_ip`, `proxy_port`, `hotspot_iface`, `hotspot_network`, `ethernet_iface` y `ethernet_network`. No almacena credenciales SOCKS5. Con estos campos se reconstruye `KillswitchSpec` para validar las reglas.
+- Los registros `schema=1`, desconocidos, duplicados o corruptos se rechazan explícitamente y se conservan sin migración automática.
+- Creación inicial y transición `preparing` → `owned` son operaciones distintas; las actualizaciones y eliminaciones comparan antes el registro esperado.
+- La tabla generada incluye una cadena vacía de marca `pm_owner_<token>`.
+- Una tabla solo se considera propia si registro, familia/nombre, `installation_id`, marca única y vacía, conjunto exacto de cuatro cadenas (tres funcionales + marca), especificación almacenada, reglas, orden y exclusión del upstream coinciden. Cualquier cadena o regla adicional invalida la propiedad.
+- Las consultas usan `nft list tables` y `nft list table` con resultado explícito `Existe`/`Ausente`/`Indeterminada`; un error de ejecución, permisos o salida inesperada nunca se interpreta como ausencia.
+- `preparing` solo permite recuperación si la tabla contiene la marca y supera la validación completa de la especificación persistida.
+- La instalación sigue un ciclo transaccional: ausencia confirmada, registro `preparing`, batch, validación real, actualización a `owned` y confirmación final. Si el batch falla y la tabla está ausente se revierte únicamente el registro `preparing` exacto; si hay ambigüedad se conserva para recuperación.
+- La retirada exige `owned`/`preparing` verificado, conserva la copia exacta del registro autorizante, ejecuta `nft delete table`, vuelve a confirmar ausencia con `nft list tables`, comprueba que el registro no cambió y solo entonces lo elimina.
+- `desactivar_proxy()` y la abortación de activación ejecutan un preflight de propiedad antes de detener procesos, modos de compartición, YAML, PIDFILE, STATE, rutas, DNS o TUN. Si el preflight falla no se modifica ningún recurso.
 
 Quedan pendientes para fases posteriores el manifiesto completo `/etc/proxy-manager/manifest.json`, los UUID de perfiles NetworkManager, el journal de operaciones y la migración/adopción explícita de tablas legacy.
 
