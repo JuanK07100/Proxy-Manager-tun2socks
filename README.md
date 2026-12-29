@@ -278,7 +278,7 @@ IP del proxy guardada manualmente (opción 5 del CLI, botón "Guardar IP actual"
 ### Otros archivos de estado
 
 - `/run/proxy-toggle.pid` — PID y start_ticks de `tun2socks` (para detectar reutilización de PID).
-- `/tmp/proxy-toggle.log` — log de `tun2socks`.
+- `/run/proxy-manager/proxy-toggle.log` — log de `tun2socks`. El directorio `/run/proxy-manager/` es propiedad de root con permisos `0700`; el archivo se crea con `0600` y se valida antes de leer, truncar o escribir. El archivo legacy `/tmp/proxy-toggle.log` ya no se utiliza ni se elimina automáticamente.
 - `/run/proxy-hotspot-toggle.state` — `ip_forward` previo del hotspot.
 - `/run/proxy-ethernet-toggle.state` — `ip_forward` previo + perfil NM anterior de Ethernet.
 - `/run/lock/proxy-manager.lock` — lock para instancia única.
@@ -484,7 +484,7 @@ resolvectl status tun0 | grep -E 'DNSOverTLS|Protocols'
 sudo ./proxy-manager --internal-action probe-udp <ip> <port>
 
 # Verificar log de tun2socks
-sudo tail -50 /tmp/proxy-toggle.log | grep -E ':853|:53|:1080'
+sudo tail -50 /run/proxy-manager/proxy-toggle.log | grep -E ':853|:53|:1080'
 ```
 
 Si el proxy **no** soporta UDP y `-DNSOverTLS` aparece en `resolvectl status tun0`, algo falló en la detección — revisa el 6º campo de `/run/proxy-toggle.state`.
@@ -525,7 +525,7 @@ sudo ufw route allow in on <tun> out on <ethernet_iface>
 #### `tun2socks` no arranca o muere al segundo
 
 ```bash
-sudo cat /tmp/proxy-toggle.log | tail -30
+sudo cat /run/proxy-manager/proxy-toggle.log | tail -30
 ```
 
 Causas comunes:
@@ -674,8 +674,9 @@ strip = true
 ### Otros
 
 - `desactivar_proxy()` puede fallar si `nmcli connection down` no coopera; en ese caso el kill switch permanece activo hasta que el usuario resuelva manualmente el bloqueo del hotspot/Ethernet.
-- `/tmp/proxy-toggle.log` no rota. En sesiones largas puede crecer mucho.
-- La apertura del log, `write_private` y perfiles NetworkManager gestionados por nombre tienen endurecimiento pendiente de Fase 1 (ver [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md)).
+- `/run/proxy-manager/proxy-toggle.log` se trunca al iniciar una sesión nueva y puede vaciarse explícitamente desde la GUI; no rota automáticamente. En sesiones largas puede crecer hasta que se vacía o termina la sesión.
+- `/tmp/proxy-toggle.log` es un archivo legacy de versiones anteriores: la aplicación actual ya no lo lee, escribe, sigue ni elimina automáticamente.
+- `write_private` y los perfiles NetworkManager gestionados por nombre siguen teniendo endurecimiento pendiente de Fase 1 (ver [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md)).
 - La sonda `UDP ASSOCIATE` actual no valida que `BND.ADDR`/`BND.PORT` coincidan con el relay esperado; el soporte UDP debe revisarse antes de confiar en él.
 
 ---

@@ -289,28 +289,19 @@ La futura implementación debe:
 
 ### 6.1. Log actual
 
-El log actual utiliza:
+El log de `tun2socks` utiliza:
 
 ```text
-/tmp/proxy-toggle.log
+/run/proxy-manager/proxy-toggle.log
 ```
 
-La aplicación ejecuta `umask(077)` al inicio de `main()`.
+El directorio `/run/proxy-manager/` debe ser propiedad de root con permisos `0700`; se abre con `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` y se valida con `fstat`. El archivo se crea con permisos `0600`, se abre relativamente al descriptor del directorio con `O_NOFOLLOW | O_CLOEXEC` y se valida con `fstat` (regular, propietario root, permisos `0600`, `nlink == 1`) antes de leer, escribir o truncar.
 
-La umask restringe la creación de archivos nuevos, pero no cambia los permisos de un archivo preexistente.
+La aplicación ejecuta `umask(077)` al inicio de `main()`, pero no confía únicamente en ella.
 
-La apertura actual mediante `create(true).append(true)` no valida adecuadamente un archivo preexistente ni rechaza explícitamente enlaces simbólicos.
+La apertura segura está implementada mediante primitivas internas acotadas al directorio runtime privado. El log se trunca al iniciar una sesión nueva y puede vaciarse explícitamente desde la GUI mediante el mismo descriptor validado; no hay rotación automática ni límite de tamaño durante la sesión.
 
-Solución objetivo:
-- Utilizar un directorio privado propiedad de root, por ejemplo `/run/proxy-manager/`.
-- Permisos del directorio: `0700`.
-- Permisos del archivo: `0600`.
-- Rechazar enlaces simbólicos.
-- Utilizar `O_NOFOLLOW` cuando corresponda.
-- Validar con `fstat` tipo de archivo, propietario y permisos.
-- Preferir operaciones relativas a un descriptor de directorio cuando sea apropiado.
-- No confiar únicamente en `umask`.
-- Considerar rotación y tamaño máximo del log.
+El archivo legacy `/tmp/proxy-toggle.log` ya no se utiliza: la aplicación no lo lee, escribe, sigue ni elimina automáticamente.
 
 No abrir un archivo privilegiado dentro de un directorio temporal compartido sin una estrategia segura.
 

@@ -4,11 +4,13 @@
 
 use sha2::{Digest, Sha256};
 use std::env;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
@@ -40,7 +42,10 @@ const DEFAULT_ETHERNET_DHCP_RANGE: &str = "192.168.1.117,192.168.1.254";
 
 const STATE: &str = "/run/proxy-toggle.state";
 const PIDFILE: &str = "/run/proxy-toggle.pid";
-const LOG: &str = "/tmp/proxy-toggle.log";
+const RUNTIME_DIR: &str = "/run/proxy-manager";
+const LOG_NAME: &str = "proxy-toggle.log";
+const LOG: &str = "/run/proxy-manager/proxy-toggle.log";
+const UID_ROOT: u32 = 0;
 const SAVED_IP: &str = "/etc/proxy-toggle-ip";
 const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
 const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
@@ -817,6 +822,247 @@ fn read_first_line(path: &str) -> Option<String> {
         .lines()
         .next()
         .map(|s| s.trim().to_string())
+}
+
+// ------------------------- Archivos privados de /run/proxy-manager -------------------------
+fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn validar_directorio_privado_fd(fd: RawFd, uid_esperado: u32) -> io::Result<()> {
+    let st = fstat_fd(fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "El directorio runtime no es un directorio real.",
+        ));
+    }
+    if st.st_uid != uid_esperado {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "El directorio runtime tiene un propietario incorrecto.",
+        ));
+    }
+    if (st.st_mode & 0o7777) != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "El directorio runtime debe tener permisos 0700.",
+        ));
+    }
+    Ok(())
+}
+
+fn validar_archivo_privado_fd(fd: RawFd, uid_esperado: u32, modo_esperado: u32) -> io::Result<()> {
+    let st = fstat_fd(fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "El archivo privado no es un archivo regular.",
+        ));
+    }
+    if st.st_uid != uid_esperado {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "El archivo privado tiene un propietario incorrecto.",
+        ));
+    }
+    if (st.st_mode & 0o7777) != modo_esperado {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "El archivo privado tiene permisos incorrectos.",
+        ));
+    }
+    if st.st_nlink != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "El archivo privado tiene un numero de enlaces no permitido.",
+        ));
+    }
+    Ok(())
+}
+
+fn abrir_directorio_privado(ruta: &Path, crear: bool, uid_esperado: u32) -> io::Result<File> {
+    let cpath = CString::new(ruta.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Ruta runtime invalida.")
+    })?;
+    if crear {
+        let rc = unsafe { libc::mkdir(cpath.as_ptr(), 0o700) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EEXIST) {
+                return Err(e);
+            }
+        }
+    }
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = unsafe { File::from_raw_fd(fd) };
+    validar_directorio_privado_fd(dir.as_raw_fd(), uid_esperado)?;
+    Ok(dir)
+}
+
+fn asegurar_directorio_runtime() -> io::Result<File> {
+    abrir_directorio_privado(Path::new(RUNTIME_DIR), true, UID_ROOT)
+}
+
+fn abrir_directorio_runtime_existente() -> io::Result<File> {
+    abrir_directorio_privado(Path::new(RUNTIME_DIR), false, UID_ROOT)
+}
+
+fn validar_nombre_runtime(nombre: &str) -> io::Result<CString> {
+    if nombre.is_empty()
+        || nombre == "."
+        || nombre == ".."
+        || nombre.contains('/')
+        || nombre.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Nombre de archivo runtime invalido.",
+        ));
+    }
+    CString::new(nombre).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Nombre de archivo runtime invalido.")
+    })
+}
+
+fn abrir_archivo_en_directorio(
+    dir: &File,
+    nombre: &str,
+    flags: libc::c_int,
+    modo: libc::mode_t,
+) -> io::Result<File> {
+    let cname = validar_nombre_runtime(nombre)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            modo,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn abrir_log_nueva_sesion_en(dir: &File, uid_esperado: u32) -> io::Result<File> {
+    let archivo = abrir_archivo_en_directorio(
+        dir,
+        LOG_NAME,
+        libc::O_RDWR | libc::O_CREAT | libc::O_APPEND,
+        0o600,
+    )?;
+    validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+    if unsafe { libc::ftruncate(archivo.as_raw_fd(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(archivo)
+}
+
+fn abrir_log_lectura_en(dir: &File, uid_esperado: u32) -> io::Result<File> {
+    let archivo = abrir_archivo_en_directorio(
+        dir,
+        LOG_NAME,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )?;
+    validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+    Ok(archivo)
+}
+
+fn truncar_log_en(dir: &File, uid_esperado: u32) -> io::Result<()> {
+    let _archivo = abrir_log_nueva_sesion_en(dir, uid_esperado)?;
+    Ok(())
+}
+
+fn abrir_log_sesion_nueva() -> io::Result<File> {
+    let dir = asegurar_directorio_runtime()?;
+    abrir_log_nueva_sesion_en(&dir, UID_ROOT)
+}
+
+fn abrir_log_lectura() -> io::Result<File> {
+    let dir = abrir_directorio_runtime_existente()?;
+    abrir_log_lectura_en(&dir, UID_ROOT)
+}
+
+fn truncar_log_runtime() -> io::Result<()> {
+    let dir = asegurar_directorio_runtime()?;
+    truncar_log_en(&dir, UID_ROOT)
+}
+
+fn leer_log_runtime(limite_bytes: Option<u64>) -> io::Result<String> {
+    let mut archivo = abrir_log_lectura()?;
+    if let Some(max) = limite_bytes {
+        let len = archivo.metadata()?.len();
+        let inicio = len.saturating_sub(max);
+        if inicio > 0 {
+            archivo.seek(SeekFrom::Start(inicio))?;
+        }
+    }
+    let mut buf = Vec::new();
+    archivo.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn log_runtime_existe() -> bool {
+    abrir_log_lectura().is_ok()
+}
+
+#[allow(dead_code)]
+fn crear_archivo_privado_exclusivo_en(
+    dir: &File,
+    nombre: &str,
+    contenido: &[u8],
+    uid_esperado: u32,
+) -> io::Result<File> {
+    let cname = validar_nombre_runtime(nombre)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut archivo = unsafe { File::from_raw_fd(fd) };
+    let resultado = (|| -> io::Result<()> {
+        validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+        archivo.write_all(contenido)?;
+        if unsafe { libc::fsync(archivo.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if let Err(e) = resultado {
+        drop(archivo);
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0);
+        }
+        return Err(e);
+    }
+    Ok(archivo)
+}
+
+#[allow(dead_code)]
+fn crear_archivo_privado_exclusivo(nombre: &str, contenido: &[u8]) -> io::Result<File> {
+    let dir = asegurar_directorio_runtime()?;
+    crear_archivo_privado_exclusivo_en(&dir, nombre, contenido, UID_ROOT)
 }
 
 fn proxy_state_read() -> Option<ProxyState> {
@@ -1820,10 +2066,10 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         return false;
     }
 
-    let log = match OpenOptions::new().create(true).append(true).open(LOG) {
+    let log = match abrir_log_sesion_nueva() {
         Ok(f) => f,
         Err(e) => {
-            println!("No se pudo abrir {}: {}", LOG, e);
+            println!("No se pudo abrir {} de forma segura: {}", LOG, e);
             desactivar_proxy(cfg);
             return false;
         }
@@ -1831,7 +2077,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     let log_err = match log.try_clone() {
         Ok(f) => f,
         Err(e) => {
-            println!("No se pudo abrir {}: {}", LOG, e);
+            println!("No se pudo duplicar el descriptor de {}: {}", LOG, e);
             desactivar_proxy(cfg);
             return false;
         }
@@ -4802,13 +5048,18 @@ fn run_internal_action(args: &[String]) -> i32 {
                     "inactivo"
                 }
             );
-            for p in [TUN2SOCKS_DEFAULT, CONFIG_FILE, SAVED_IP, LOG] {
+            for p in [TUN2SOCKS_DEFAULT, CONFIG_FILE, SAVED_IP] {
                 println!(
                     "{}: {}",
                     p,
                     if Path::new(p).exists() { "existe" } else { "no existe" }
                 );
             }
+            println!(
+                "{}: {}",
+                LOG,
+                if log_runtime_existe() { "existe" } else { "no existe" }
+            );
             0
         }
         "curl-public-ip-proxy" => match leer_solicitud_curl_proxy_stdin() {
@@ -5717,5 +5968,262 @@ mod tests {
         assert_eq!(fs::read(&proxy_file).unwrap(), contenido);
         assert_eq!(sha256_archivo(&proxy_file).unwrap(), esperado);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn uid_prueba() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn dir_temporal_u1a2(nombre: &str) -> PathBuf {
+        static CONTADOR: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let n = CONTADOR.fetch_add(1, Ordering::SeqCst);
+            let base = env::temp_dir().join(format!(
+                "proxy-manager-u1a2-{}-{}-{}",
+                std::process::id(),
+                n,
+                nombre
+            ));
+            match fs::create_dir(&base) {
+                Ok(()) => return base,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("No se pudo crear directorio temporal de prueba: {}", e),
+            }
+        }
+    }
+
+    #[test]
+    fn directorio_privado_se_crea_y_valida() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("dir-privado");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let meta = fs::symlink_metadata(&runtime).unwrap();
+        assert!(meta.is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        validar_directorio_privado_fd(dir.as_raw_fd(), uid).unwrap();
+        assert!(abrir_directorio_privado(&runtime, false, uid).is_ok());
+        assert!(abrir_directorio_privado(&runtime, false, uid.wrapping_add(1)).is_err());
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(abrir_directorio_privado(&runtime, false, uid).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directorio_privado_rechaza_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("dir-symlink");
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = base.join("runtime");
+        std::os::unix::fs::symlink(&real, &runtime).unwrap();
+        let uid = uid_prueba();
+        assert!(abrir_directorio_privado(&runtime, true, uid).is_err());
+        assert!(abrir_directorio_privado(&runtime, false, uid).is_err());
+        let meta = fs::symlink_metadata(&real).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directorio_privado_rechaza_archivo_regular() {
+        let base = dir_temporal_u1a2("dir-archivo");
+        let runtime = base.join("runtime");
+        fs::write(&runtime, b"no-es-directorio").unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o600)).unwrap();
+        let uid = uid_prueba();
+        assert!(abrir_directorio_privado(&runtime, true, uid).is_err());
+        assert!(abrir_directorio_privado(&runtime, false, uid).is_err());
+        assert_eq!(fs::read(&runtime).unwrap(), b"no-es-directorio");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_se_crea_con_permisos_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("log-permisos");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let archivo = abrir_log_nueva_sesion_en(&dir, uid).unwrap();
+        drop(archivo);
+        let meta = fs::symlink_metadata(runtime.join(LOG_NAME)).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_se_lee_mediante_descriptor_validado() {
+        let base = dir_temporal_u1a2("log-lectura");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let mut log = abrir_log_nueva_sesion_en(&dir, uid).unwrap();
+        log.write_all(b"linea de prueba\n").unwrap();
+        log.sync_all().unwrap();
+        drop(log);
+        let mut lectura = abrir_log_lectura_en(&dir, uid).unwrap();
+        let mut contenido = String::new();
+        lectura.read_to_string(&mut contenido).unwrap();
+        assert_eq!(contenido, "linea de prueba\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_se_trunca_mediante_descriptor_validado() {
+        let base = dir_temporal_u1a2("log-truncado");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let mut log = abrir_log_nueva_sesion_en(&dir, uid).unwrap();
+        log.write_all(b"contenido previo").unwrap();
+        drop(log);
+        truncar_log_en(&dir, uid).unwrap();
+        assert_eq!(fs::metadata(runtime.join(LOG_NAME)).unwrap().len(), 0);
+        let mut lectura = abrir_log_lectura_en(&dir, uid).unwrap();
+        let mut contenido = String::new();
+        lectura.read_to_string(&mut contenido).unwrap();
+        assert!(contenido.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_rechaza_symlink_y_no_modifica_destino() {
+        let base = dir_temporal_u1a2("log-symlink");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let destino = base.join("destino.log");
+        fs::write(&destino, b"no tocar").unwrap();
+        fs::set_permissions(&destino, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&destino, runtime.join(LOG_NAME)).unwrap();
+        assert!(abrir_log_lectura_en(&dir, uid).is_err());
+        assert!(abrir_log_nueva_sesion_en(&dir, uid).is_err());
+        assert!(truncar_log_en(&dir, uid).is_err());
+        assert_eq!(fs::read(&destino).unwrap(), b"no tocar");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_rechaza_archivo_con_multiples_enlaces() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("log-hardlink");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let mut log = abrir_log_nueva_sesion_en(&dir, uid).unwrap();
+        log.write_all(b"no truncar").unwrap();
+        drop(log);
+        let ruta = runtime.join(LOG_NAME);
+        fs::hard_link(&ruta, base.join("enlace.log")).unwrap();
+        assert_eq!(fs::metadata(&ruta).unwrap().nlink(), 2);
+        assert!(abrir_log_lectura_en(&dir, uid).is_err());
+        assert!(abrir_log_nueva_sesion_en(&dir, uid).is_err());
+        assert!(truncar_log_en(&dir, uid).is_err());
+        assert_eq!(fs::read(&ruta).unwrap(), b"no truncar");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_rechaza_archivos_no_regulares() {
+        let base = dir_temporal_u1a2("log-no-regular");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let ruta = runtime.join(LOG_NAME);
+
+        fs::create_dir(&ruta).unwrap();
+        fs::set_permissions(&ruta, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(abrir_log_lectura_en(&dir, uid).is_err());
+        assert!(abrir_log_nueva_sesion_en(&dir, uid).is_err());
+        fs::remove_dir(&ruta).unwrap();
+
+        let cpath = CString::new(ruta.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        let fifo = unsafe { File::from_raw_fd(fd) };
+        let st = fstat_fd(fifo.as_raw_fd()).unwrap();
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFIFO);
+        assert!(validar_archivo_privado_fd(fifo.as_raw_fd(), uid, 0o600).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_lectura_rechaza_fifo_sin_bloquear() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("log-fifo-lectura");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let ruta = runtime.join(LOG_NAME);
+        let cpath = CString::new(ruta.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let antes = fs::symlink_metadata(&ruta).unwrap();
+        assert!(antes.file_type().is_fifo());
+
+        let inicio = std::time::Instant::now();
+        assert!(abrir_log_lectura_en(&dir, uid).is_err());
+        assert!(inicio.elapsed() < Duration::from_secs(1));
+
+        let despues = fs::symlink_metadata(&ruta).unwrap();
+        assert!(despues.file_type().is_fifo());
+        assert_eq!(despues.ino(), antes.ino());
+        assert_eq!(despues.mode() & 0o7777, 0o600);
+        assert_eq!(despues.nlink(), 1);
+        assert_eq!(despues.uid(), uid);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archivo_privado_exclusivo_no_sobrescribe() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("exclusivo");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = "config-privada.yaml";
+        let archivo = crear_archivo_privado_exclusivo_en(&dir, nombre, b"primero", uid).unwrap();
+        drop(archivo);
+        let ruta = runtime.join(nombre);
+        let meta = fs::symlink_metadata(&ruta).unwrap();
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read(&ruta).unwrap(), b"primero");
+        assert!(crear_archivo_privado_exclusivo_en(&dir, nombre, b"segundo", uid).is_err());
+        assert_eq!(fs::read(&ruta).unwrap(), b"primero");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fallo_de_validacion_no_modifica_el_log() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("sin-modificar");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let mut log = abrir_log_nueva_sesion_en(&dir, uid).unwrap();
+        log.write_all(b"contenido intocable").unwrap();
+        drop(log);
+        let ruta = runtime.join(LOG_NAME);
+        fs::set_permissions(&ruta, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(abrir_log_nueva_sesion_en(&dir, uid).is_err());
+        assert!(truncar_log_en(&dir, uid).is_err());
+        assert!(abrir_log_lectura_en(&dir, uid).is_err());
+        assert_eq!(fs::read(&ruta).unwrap(), b"contenido intocable");
+        assert_eq!(fs::symlink_metadata(&ruta).unwrap().mode() & 0o7777, 0o644);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -702,18 +702,9 @@ impl ProxyApp {
 
     fn reload_log(&mut self) {
         const MAX_BYTES: u64 = 256 * 1024;
-        if let Ok(meta) = fs::metadata(LOG) {
-            let len = meta.len();
-            let start = len.saturating_sub(MAX_BYTES);
-            if let Ok(mut f) = File::open(LOG) {
-                use std::io::{Seek, SeekFrom};
-                let _ = f.seek(SeekFrom::Start(start));
-                let mut buf = Vec::new();
-                let _ = f.read_to_end(&mut buf);
-                self.log_text = String::from_utf8_lossy(&buf).into_owned();
-            }
-        } else {
-            self.log_text = String::new();
+        match leer_log_runtime(Some(MAX_BYTES)) {
+            Ok(texto) => self.log_text = texto,
+            Err(_) => self.log_text = String::new(),
         }
         self.last_log_refresh = Instant::now();
     }
@@ -1908,7 +1899,7 @@ impl ProxyApp {
                         self.copy(ctx, &t, "Log");
                     }
                     if ui.button("Vaciar log").clicked() {
-                        match fs::write(LOG, "") {
+                        match truncar_log_runtime() {
                             Ok(()) => {
                                 self.log_text.clear();
                                 self.last_msg = "Log vaciado.".to_string();

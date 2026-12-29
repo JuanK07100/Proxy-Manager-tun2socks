@@ -94,6 +94,11 @@ credenciales reales.
 - Conclusión: el endurecimiento de log, configuración y temporales pertenece a
   Fase 1.
 
+> Nota posterior (Fase 1A): U1A-2 trasladó el log de `tun2socks` a
+> `/run/proxy-manager/proxy-toggle.log` y añadió apertura, lectura y truncado
+> validados. Las referencias a `/tmp/proxy-toggle.log` de este informe
+> describen el estado auditado en Fase 0.
+
 ## 4. Hallazgos de nftables e `input_guard` (análisis estático)
 
 - `instalar_killswitch()` comprueba si existe la tabla configurada y, si existe,
