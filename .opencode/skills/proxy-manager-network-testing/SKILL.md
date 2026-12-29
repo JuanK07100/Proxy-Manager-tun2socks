@@ -1,4 +1,3 @@
-
 ---
 name: Proxy Manager Network Testing
 description: Diseña y ejecuta pruebas aisladas para Proxy Manager: TUN, tun2socks, SOCKS5, UDP ASSOCIATE, nftables, rutas, NetworkManager, rollback y seguridad de procesos. Utilizar para baseline y validación de cambios de red.

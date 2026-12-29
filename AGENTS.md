@@ -51,9 +51,18 @@ proxy-manager/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── README.md
+├── AGENTS.md
 ├── LICENSE
 ├── build.sh
 ├── dump_context.sh
+├── .gitignore
+├── .graphifyignore
+├── .opencode/skills/
+├── docs/
+│   ├── BASELINE.md
+│   ├── FASE_0_INFORME.md
+│   └── prototypes/
+├── graphify-out/
 └── src/
     ├── main.rs
     └── gui.rs
@@ -237,6 +246,8 @@ Evaluar preferentemente:
 
 Un archivo de configuración temporal privado es una alternativa válida, pero no debe elegirse sin comparar sus riesgos con stdin.
 
+Fase 0 comprobó en una prueba local aislada que `curl -q --config -` acepta configuración por stdin e ignora `.curlrc`. Queda pendiente validar el escape completo de credenciales especiales y construir la configuración desde Rust sin interpolar secretos de forma insegura.
+
 ### 5.4. Contraseña WPA del hotspot
 
 La contraseña WPA también es un secreto.
@@ -269,6 +280,7 @@ La futura implementación debe:
 - Mantener permisos restrictivos.
 - Validar propietario y permisos antes de leer.
 - Evitar que archivos preexistentes inseguros sean aceptados silenciosamente.
+- Separar preferencias no sensibles de la GUI/CLI (por ejemplo `~/.config/proxy-manager/`, propiedad del usuario) de la configuración protegida con credenciales y del manifiesto (propiedad de root, permisos restrictivos), sin duplicar secretos entre ambos.
 - No copiar credenciales al manifiesto.
 - No duplicar secretos en archivos de estado.
 - Considerar la eliminación segura de temporales, sin prometer borrado físico garantizado en almacenamiento flash.
@@ -357,12 +369,18 @@ Por tanto:
 
 El objetivo arquitectónico es ejecutar tun2socks como usuario normal siempre que sea viable, manteniendo el helper para preparar recursos que necesiten privilegios.
 
+Fase 0 demostró viabilidad técnica en namespaces aislados de dos alternativas:
+- **A:** el helper crea el TUN y pasa el descriptor a `tun2socks` con `--device fd://N`; el dispositivo desaparece cuando se cierra el último descriptor.
+- **B:** TUN persistente con propietario no privilegiado y `--device <nombre>`; el dispositivo persiste tras la salida de `tun2socks` y exige borrado explícito y recuperación.
+
+No asumir `fd://N` como única vía ni decidir la alternativa definitiva sin pruebas en VM/host aislado que cubran cierre de GUI, fallo de `tun2socks`, permisos y recuperación.
+
 Se debe investigar y probar:
-- Creación privilegiada de TUN.
-- Paso del descriptor abierto al proceso hijo.
+- Creación privilegiada de TUN y paso del descriptor abierto al proceso hijo (alternativa A).
 - Uso de `fd://N` de tun2socks.
 - Persistencia del descriptor durante `exec`.
 - Uso de `dup2` y `fcntl` para gestionar `FD_CLOEXEC`.
+- Propietario, colisiones y borrado explícito de un TUN persistente (alternativa B).
 - Cambio de UID/GID del proceso hijo.
 - Acceso a la configuración temporal.
 - Terminación segura.
@@ -421,7 +439,9 @@ Ubicación propuesta:
 /etc/proxy-manager/manifest.json
 ```
 
-El manifiesto no debe contener secretos.
+El manifiesto no debe contener secretos, debe ser propiedad de root con permisos restrictivos y actualizarse atómicamente.
+
+Desde Fase 1 debe existir un registro mínimo de propiedad de la tabla nftables que permita distinguir recursos propios antes del manifiesto completo; no debe contener credenciales.
 
 Debe registrar al menos:
 - Versión del esquema.
@@ -504,6 +524,7 @@ La arquitectura objetivo debe:
 - Registrar UUID de los perfiles creados por Proxy Manager.
 - No modificar perfiles desconocidos silenciosamente.
 - No borrar perfiles ajenos.
+- Validar `connection.autoconnect=no` en todos los perfiles gestionados (hotspot y Ethernet) antes de declararlos válidos o activarlos.
 - Guardar la configuración anterior cuando se necesite restauración.
 - Detectar cambios posteriores realizados por el usuario.
 - Comparar la configuración actual con la esperada.
@@ -525,7 +546,7 @@ Las operaciones administrativas deben realizarse mediante un helper pequeño, in
 Ubicación propuesta:
 
 ```text
-/usr/libexec/proxy-manager/helper
+/usr/libexec/proxy-manager/proxy-manager-helper
 ```
 
 El helper debe:
@@ -851,16 +872,19 @@ Para recursos de versiones anteriores sin manifiesto, exigir migración o adopci
 
 ## 17. dump_context.sh
 
-El script de volcado de contexto es útil para auditorías, pero actualmente puede incluir archivos locales con secretos.
+El script de volcado de contexto sigue siendo útil para auditorías, pero el volcado siempre debe revisarse antes de compartirse porque puede incluir configuraciones locales con secretos escritas en archivos no cubiertos por los patrones.
 
-Debe mejorarse para:
-- Excluir `.env` por defecto.
-- Excluir archivos de credenciales.
-- Excluir configuraciones locales sensibles cuando corresponda.
-- Permitir patrones de exclusión configurables.
-- Advertir antes de generar un volcado que incluya configuraciones.
-- Facilitar la revisión previa del archivo generado.
-- No incorporar secretos solo porque sean archivos de texto.
+Protecciones ya implementadas en Fase 0:
+- Excluir por defecto `.env`, claves, credenciales, `.curlrc` y `proxy-manager.conf`.
+- Excluir cachés y artefactos de Graphify.
+- Permitir patrones de exclusión adicionales mediante `DUMP_EXTRA_EXCLUDES`.
+- Permitir la inclusión explícita de archivos sensibles solo con `DUMP_INCLUDE_SENSITIVE=1`, mostrando una advertencia.
+- Aplicar `umask 077`, ajustar el archivo de salida a permisos `0600` cuando sea posible y rechazar un archivo de salida que sea enlace simbólico.
+- Excluir el propio archivo de salida del volcado y advertir antes de generarlo, recomendando revisarlo antes de compartirlo.
+
+Mejoras todavía pendientes:
+- El árbol de directorios puede mostrar nombres de archivos sensibles aunque su contenido y resumen estén excluidos.
+- No existe una garantía de que archivos con secretos no incluidos en los patrones por defecto sean detectados; la revisión humana previa sigue siendo obligatoria.
 
 No eliminar el script.
 
@@ -900,7 +924,7 @@ cargo test
 
 Si el binario no existe, compilarlo primero según el procedimiento del proyecto.
 
-Registrar los resultados reales, incluidos fallos preexistentes.
+Registrar los resultados reales, incluidos fallos preexistentes. Si `cargo fmt --check` o `cargo clippy` no están disponibles porque faltan componentes del toolchain, documentarlo como limitación del entorno sin instalarlos sin autorización.
 
 ### Pruebas unitarias
 
@@ -980,10 +1004,12 @@ El siguiente orden es la referencia de trabajo. Puede cambiarse si una dependenc
 - Confirmar commit y estado local.
 - Ejecutar pruebas existentes.
 - Identificar todos los secretos que pasan por argumentos o logs.
-- Probar `fd://` con tun2socks v2.7.0.
+- Probar alternativas TUN aisladas: A (`fd://N` con descriptor heredado) y B (TUN persistente con propietario no privilegiado). No asumir `fd://` como única vía.
 - Probar `SO_BINDTODEVICE` sin privilegios.
-- Verificar que el routing no produce bucles ni fugas.
-- Determinar cómo se transmiten credenciales sin argv.
+- Verificar routing en namespaces/VM aislados; no modificar la red real del host en baseline ni prototipos.
+- Evaluar la transmisión de credenciales sin argv (configuración YAML privada de tun2socks, `curl -q --config -`, alternativa WPA sin argv para `nmcli`).
+- Evaluar limitaciones de UDP ASSOCIATE (validación del endpoint de relay y estrategia de UID).
+- Dejar documentados resultados, limitaciones y prototipos reproducibles saneados.
 
 No es necesario invertir tiempo en `owner,persist` si ya se ha decidido que no serán el mecanismo de propiedad.
 

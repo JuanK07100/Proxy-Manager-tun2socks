@@ -1,4 +1,3 @@
-
 ---
 name: Proxy Manager Security Audit
 description: Audita la seguridad de Proxy Manager: credenciales, procesos, TUN, nftables, NetworkManager, privilegios, PolicyKit, propiedad de recursos y recuperación. Utilizar antes de implementar cambios sensibles o revisar una fase de seguridad.

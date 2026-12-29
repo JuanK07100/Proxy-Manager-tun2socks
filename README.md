@@ -30,6 +30,7 @@ Incluye GUI (eframe/egui) y CLI. Detecta automáticamente el soporte `UDP ASSOCI
 - [Seguridad](#seguridad)
 - [Compilar desde fuente](#compilar-desde-fuente)
 - [Limitaciones conocidas](#limitaciones-conocidas)
+- [Fase 0 y documentación de desarrollo](#fase-0-y-documentación-de-desarrollo)
 - [Estructura del proyecto](#estructura-del-proyecto)
 - [Licencia](#licencia)
 
@@ -57,7 +58,7 @@ El diseño es **fail-closed**: si algo falla durante la activación, el sistema 
 - **Kill switch nftables fail-closed** con tres cadenas:
   - `output_guard`: filtra la salida del host.
   - `forward_guard`: filtra el tráfico de los clientes LAN hacia internet.
-  - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas).
+  - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas). En la implementación actual, las reglas se aplican a las interfaces configuradas como hotspot/Ethernet aunque alguna coincida con la interfaz upstream (limitación conocida, pendiente de Fase 1).
 - **GUI con eframe/egui 0.37**: 8 pestañas (Panel, Proxy, Hotspot, Ethernet, Herramientas, Registro, Ajustes, Ayuda).
 - **CLI clásico** con menú numerado.
 - **`--doctor` y `--version`**: diagnóstico de solo lectura y versión, útiles para onboarding y soporte.
@@ -363,7 +364,7 @@ Tabla `p51_proxy_guard` (nombre configurable) en `inet`. Tres cadenas con `polic
   6. `ip saddr != @NETWORK@` drop (solo conexiones nuevas no autorizadas)
   7. DNS UDP/TCP 53 desde la subred accept (siempre que el host preste DNS)
   8. `counter drop` final
-- `policy accept` — el tráfico de `lo`, upstream y otras interfaces no se filtra.
+- La cadena tiene `policy accept`, pero las reglas anteriores se aplican a las interfaces configuradas como hotspot/Ethernet, incluso si una de ellas coincide con la interfaz upstream. El resto de interfaces no incluidas explícitamente en esas reglas no se filtra. La exclusión del upstream es una limitación conocida pendiente de Fase 1.
 
 ### Estrategia DNS
 
@@ -406,7 +407,7 @@ sudo ./proxy-manager --cli
 Resultado:
 - `tun0` creado, `tun2socks` corriendo, ruta default por `tun0`.
 - `output_guard` bloquea cualquier salida no tunelizada.
-- `input_guard` protege los servicios del host (SSH, dnsmasq, etc.) desde la LAN.
+- `input_guard` aplica el aislamiento a las interfaces configuradas como hotspot/Ethernet para proteger los servicios del host (SSH, dnsmasq, etc.) desde la LAN; en la implementación actual, también las aplica si la interfaz coincide con upstream (limitación conocida, pendiente de Fase 1).
 - `forward_guard` activo pero sin tráfico (no hay clientes que compartan).
 
 ### Modo 2: Compartir Internet (hotspot / Ethernet)
@@ -560,7 +561,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 ### Aislamiento de clientes LAN
 
-`input_guard` impide que los clientes del hotspot o Ethernet inicien conexiones nuevas contra servicios del host (SSH, `dnsmasq`, `systemd-resolved`, etc.). Solo se permiten:
+`input_guard` impide que los clientes del hotspot o Ethernet inicien conexiones nuevas contra servicios del host (SSH, `dnsmasq`, `systemd-resolved`, etc.). En la implementación actual, las reglas de `input_guard` se aplican a las interfaces configuradas como hotspot/Ethernet aunque alguna coincida con la interfaz upstream; excluir el upstream está pendiente de Fase 1. Solo se permiten:
 
 - DHCP request/response (necesario para que obtengan IP).
 - ICMP echo-request (ping al host para diagnóstico).
@@ -571,7 +572,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 - `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
 - `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
-- Contraseñas SOCKS5 percent-encoded en la URL; nunca se imprimen en logs ni diagnóstico.
+- Las credenciales SOCKS5 se codifican con percent-encoding al construir la URI; esto no es cifrado ni protección. El diagnóstico no muestra la contraseña, pero el flujo actual pasa credenciales por argv a `tun2socks`/`curl`, puede exponerlas en el log `info` de `tun2socks` y pasa la contraseña WPA por argv a `nmcli`. Son hallazgos pendientes de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
 - Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
 - `flock` para instancia única.
 - Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
@@ -581,7 +582,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 ### Lo que **no** hace
 
-- No filtra tráfico entrante desde `lo`, upstream u otras interfaces no compartidas.
+- No pretende filtrar tráfico entrante desde `lo` ni desde interfaces no compartidas; sin embargo, la implementación actual aplica reglas de `input_guard` a las interfaces configuradas como hotspot/Ethernet, incluida una interfaz que coincida con upstream (limitación conocida, pendiente de Fase 1). No existe actualmente una opción de configuración para desactivar `input_guard`.
 - No permite iniciar conexiones nuevas desde clientes LAN al host (excepto los casos documentados arriba).
 - No termina sesiones ya establecidas al activar el aislamiento (`ct state established,related` las mantiene).
 - No soporta IPv6 tunelizado (bloqueado globalmente fuera de loopback).
@@ -662,7 +663,7 @@ strip = true
 
 ### Interfaz de red
 
-- **`input_guard` aplica reglas de hotspot a `wlan0` incluso cuando `wlan0` es upstream** (no hotspot activo). El tráfico `established`, DHCP, ICMP y DNS funcionan, pero conexiones nuevas desde el router (`10.221.171.x`) al host están bloqueadas. Si necesitas SSH desde el router al host, añade una regla explícita o desactiva `input_guard` en la configuración.
+- **`input_guard` aplica reglas de hotspot a `wlan0` incluso cuando `wlan0` es upstream** (no hotspot activo). El tráfico `established`, DHCP, ICMP y DNS funcionan, pero conexiones nuevas desde el router (`10.221.171.x`) al host están bloqueadas. No existe actualmente una opción de configuración para desactivar `input_guard`; la exclusión de interfaces upstream está pendiente de Fase 1.
 - **Se asume que el hardware no puede recibir y emitir Wi-Fi simultáneamente** (no doble banda). Si tu equipo lo soporta, no está aprovechado por el código.
 
 ### GUI
@@ -674,6 +675,39 @@ strip = true
 
 - `desactivar_proxy()` puede fallar si `nmcli connection down` no coopera; en ese caso el kill switch permanece activo hasta que el usuario resuelva manualmente el bloqueo del hotspot/Ethernet.
 - `/tmp/proxy-toggle.log` no rota. En sesiones largas puede crecer mucho.
+- La apertura del log, `write_private` y perfiles NetworkManager gestionados por nombre tienen endurecimiento pendiente de Fase 1 (ver [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md)).
+- La sonda `UDP ASSOCIATE` actual no valida que `BND.ADDR`/`BND.PORT` coincidan con el relay esperado; el soporte UDP debe revisarse antes de confiar en él.
+
+---
+
+## Fase 0 y documentación de desarrollo
+
+La Fase 0 dejó documentados el baseline reproducible, la auditoría estructural
+con Graphify, el inventario de riesgos de credenciales y red, y prototipos
+aislados de TUN/SOCKS5 sin modificar la red del host:
+
+- [docs/BASELINE.md](docs/BASELINE.md): comandos ejecutados, códigos de salida,
+  entorno real y limitaciones (incluida la ausencia de `rustfmt`/`clippy` en el
+  toolchain usado).
+- [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md): hallazgos, comparación de
+  alternativas TUN, sonda UDP, evaluación de skills y pendientes para Fase 1.
+- [docs/prototypes/](docs/prototypes/README.md): scripts reproducibles para
+  namespaces desechables (`unshare -Urn`), con credenciales ficticias y sin
+  rutas personales.
+
+Herramientas de desarrollo incluidas en el repositorio:
+
+- `AGENTS.md`: reglas y arquitectura objetivo del proyecto.
+- `.opencode/skills/`: skills locales de auditoría de seguridad y pruebas de
+  red aisladas.
+- `dump_context.sh`: genera un volcado de contexto para revisión; por defecto
+  excluye `.env`, claves, credenciales y cachés de Graphify, y pide revisar el
+  resultado antes de compartirlo.
+- `.gitignore`: ignora artefactos de compilación, salidas de `dump_context.sh`
+  y cachés locales de Graphify (se conservan `graphify-out/graph.json` y
+  `graphify-out/GRAPH_REPORT.md`).
+- `.graphifyignore` y `graphify-out/`: grafo de análisis estructural local; no
+  es necesario regenerarlo si `src/` no cambia.
 
 ---
 
@@ -684,11 +718,22 @@ proxy-manager-rust/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── build.sh               # script de compilación
+├── dump_context.sh        # volcado de contexto para revisiones
 ├── README.md
-├── src/
-│   ├── main.rs            # lógica principal + CLI + acciones internas
-│   └── gui.rs             # GUI (eframe/egui)
-└── LICENSE
+├── AGENTS.md              # reglas de implementación y arquitectura objetivo
+├── LICENSE
+├── .gitignore
+├── .graphifyignore
+├── .opencode/
+│   └── skills/            # skills locales de auditoría/pruebas
+├── docs/
+│   ├── BASELINE.md
+│   ├── FASE_0_INFORME.md
+│   └── prototypes/        # prototipos aislados saneados de Fase 0
+├── graphify-out/          # grafo y reporte de Graphify (cachés ignoradas)
+└── src/
+    ├── main.rs            # lógica principal + CLI + acciones internas
+    └── gui.rs             # GUI (eframe/egui)
 ```
 
 `main.rs` y `gui.rs` están en proceso de modularización (pendiente).
