@@ -1250,51 +1250,262 @@ fn cmdline_usa_config(args: &[String], ruta: &str) -> bool {
         || args.iter().any(|a| a == &format!("--config={}", ruta))
 }
 
-fn proceso_usa_config_en(nombre: &str, runtime_dir: &Path) -> bool {
-    if !validar_basename_yaml(nombre) {
-        return true;
-    }
-    let ruta = runtime_dir.join(nombre).to_string_lossy().into_owned();
-    let entries = match fs::read_dir("/proc") {
-        Ok(e) => e,
-        Err(_) => return true,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let raw = match fs::read(entry.path().join("cmdline")) {
-            Ok(b) => b,
-            Err(_) => continue,
+fn cmdline_usa_legacy(args: &[String], tun_actual: &str) -> bool {
+    args.iter().any(|a| a == "--proxy")
+        && args
+            .windows(2)
+            .any(|w| w[0] == "--device" && w[1] == tun_actual)
+}
+
+fn args_config_en_runtime(args: &[String], runtime_dir: &Path) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let ruta = if args[i] == "--config" {
+            i += 1;
+            match args.get(i) {
+                Some(v) => Some(v.as_str()),
+                None => return false,
+            }
+        } else {
+            args[i].strip_prefix("--config=")
         };
-        let args: Vec<String> = raw
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        if cmdline_usa_config(&args, &ruta) {
-            return true;
+        if let Some(ruta) = ruta {
+            let path = Path::new(ruta);
+            if path.parent() == Some(runtime_dir) {
+                if let Some(nombre) = path.file_name().and_then(|n| n.to_str()) {
+                    if validar_basename_yaml(nombre) {
+                        return true;
+                    }
+                }
+            }
         }
+        i += 1;
     }
     false
 }
 
-fn proceso_usa_config_runtime(nombre: &str) -> bool {
-    proceso_usa_config_en(nombre, Path::new(RUNTIME_DIR))
+fn cmdline_usa_instalacion(args: &[String], runtime_dir: &Path, tun_actual: &str) -> bool {
+    cmdline_usa_legacy(args, tun_actual) || args_config_en_runtime(args, runtime_dir)
 }
 
-fn limpiar_yaml_en_con<F>(dir: &File, nombre: &str, uid: u32, proceso_usa: F) -> bool
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstadoUsoYaml {
+    Libre,
+    EnUso,
+    Indeterminado,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EscaneoProcesos {
+    Libre,
+    Encontrado(Vec<i32>),
+    Indeterminado,
+}
+
+trait FuenteProcesos {
+    fn listar_pids(&self) -> Result<Vec<i32>, String>;
+    fn leer_exe(&self, pid: i32) -> io::Result<PathBuf>;
+    fn leer_cmdline(&self, pid: i32) -> io::Result<Vec<u8>>;
+    fn existe(&self, pid: i32) -> bool;
+}
+
+struct ProcFs;
+
+impl FuenteProcesos for ProcFs {
+    fn listar_pids(&self) -> Result<Vec<i32>, String> {
+        let entries = fs::read_dir("/proc").map_err(|e| e.to_string())?;
+        let mut pids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(pid) = name.parse::<i32>() {
+                    if pid > 0 {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        Ok(pids)
+    }
+
+    fn leer_exe(&self, pid: i32) -> io::Result<PathBuf> {
+        fs::read_link(format!("/proc/{}/exe", pid))
+    }
+
+    fn leer_cmdline(&self, pid: i32) -> io::Result<Vec<u8>> {
+        fs::read(format!("/proc/{}/cmdline", pid))
+    }
+
+    fn existe(&self, pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+fn error_desaparicion(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT) | Some(libc::ESRCH)
+    )
+}
+
+fn proceso_desaparecido<F: FuenteProcesos>(fuente: &F, pid: i32, err: &io::Error) -> bool {
+    error_desaparicion(err) && !fuente.existe(pid)
+}
+
+fn parse_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+fn estado_uso_yaml_con<F: FuenteProcesos>(
+    cfg: &Config,
+    nombre: &str,
+    runtime_dir: &Path,
+    fuente: &F,
+) -> EstadoUsoYaml {
+    if !validar_basename_yaml(nombre) {
+        return EstadoUsoYaml::Indeterminado;
+    }
+    let ruta = runtime_dir.join(nombre).to_string_lossy().into_owned();
+    let expected = fs::canonicalize(&cfg.tun2socks).ok();
+    let pids = match fuente.listar_pids() {
+        Ok(p) => p,
+        Err(_) => return EstadoUsoYaml::Indeterminado,
+    };
+    let mut indeterminado = false;
+    for pid in pids {
+        match fuente.leer_exe(pid) {
+            Ok(exe) => {
+                if let Some(expected) = &expected {
+                    if &exe != expected {
+                        continue;
+                    }
+                }
+                match fuente.leer_cmdline(pid) {
+                    Ok(raw) => {
+                        let args = parse_cmdline(&raw);
+                        if cmdline_usa_config(&args, &ruta) {
+                            if expected.is_some() {
+                                return EstadoUsoYaml::EnUso;
+                            }
+                            indeterminado = true;
+                        }
+                    }
+                    Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+                    Err(_) => indeterminado = true,
+                }
+            }
+            Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+            Err(_) => match fuente.leer_cmdline(pid) {
+                Ok(raw) => {
+                    let args = parse_cmdline(&raw);
+                    if cmdline_usa_config(&args, &ruta) {
+                        indeterminado = true;
+                    }
+                }
+                Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+                Err(_) => indeterminado = true,
+            },
+        }
+    }
+    if indeterminado {
+        EstadoUsoYaml::Indeterminado
+    } else {
+        EstadoUsoYaml::Libre
+    }
+}
+
+fn estado_uso_yaml_en(cfg: &Config, nombre: &str, runtime_dir: &Path) -> EstadoUsoYaml {
+    estado_uso_yaml_con(cfg, nombre, runtime_dir, &ProcFs)
+}
+
+fn escanear_procesos_con<F: FuenteProcesos>(
+    cfg: &Config,
+    runtime_dir: &Path,
+    tun_actual: &str,
+    fuente: &F,
+) -> EscaneoProcesos {
+    let expected = fs::canonicalize(&cfg.tun2socks).ok();
+    let pids = match fuente.listar_pids() {
+        Ok(p) => p,
+        Err(_) => return EscaneoProcesos::Indeterminado,
+    };
+    let mut encontrados = Vec::new();
+    let mut indeterminado = false;
+    for pid in pids {
+        match fuente.leer_exe(pid) {
+            Ok(exe) => {
+                if let Some(expected) = &expected {
+                    if &exe != expected {
+                        continue;
+                    }
+                }
+                match fuente.leer_cmdline(pid) {
+                    Ok(raw) => {
+                        let args = parse_cmdline(&raw);
+                        if cmdline_usa_instalacion(&args, runtime_dir, tun_actual) {
+                            if expected.is_some() {
+                                encontrados.push(pid);
+                            } else {
+                                indeterminado = true;
+                            }
+                        }
+                    }
+                    Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+                    Err(_) => indeterminado = true,
+                }
+            }
+            Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+            Err(_) => match fuente.leer_cmdline(pid) {
+                Ok(raw) => {
+                    let args = parse_cmdline(&raw);
+                    if cmdline_usa_instalacion(&args, runtime_dir, tun_actual) {
+                        indeterminado = true;
+                    }
+                }
+                Err(e) if proceso_desaparecido(fuente, pid, &e) => continue,
+                Err(_) => indeterminado = true,
+            },
+        }
+    }
+    if indeterminado {
+        EscaneoProcesos::Indeterminado
+    } else if !encontrados.is_empty() {
+        encontrados.sort_unstable();
+        encontrados.dedup();
+        EscaneoProcesos::Encontrado(encontrados)
+    } else {
+        EscaneoProcesos::Libre
+    }
+}
+
+fn limpiar_yaml_en_con<F>(dir: &File, nombre: &str, uid: u32, estado_uso: F) -> bool
 where
-    F: FnOnce(&str) -> bool,
+    F: FnOnce(&str) -> EstadoUsoYaml,
 {
-    if proceso_usa(nombre) {
-        println!(
-            "El YAML {} sigue asociado a un proceso vivo; se conserva.",
-            nombre
-        );
-        return false;
+    match estado_uso(nombre) {
+        EstadoUsoYaml::Libre => {}
+        EstadoUsoYaml::EnUso => {
+            println!(
+                "El YAML {} sigue asociado a un proceso vivo; se conserva.",
+                nombre
+            );
+            return false;
+        }
+        EstadoUsoYaml::Indeterminado => {
+            println!(
+                "No se pudo determinar de forma concluyente si el YAML {} esta en uso; se conserva.",
+                nombre
+            );
+            return false;
+        }
     }
     match eliminar_archivo_yaml_en(dir, nombre, uid) {
         Ok(()) => true,
@@ -1305,7 +1516,7 @@ where
     }
 }
 
-fn limpiar_yaml_si_libre(nombre: &str) -> bool {
+fn limpiar_yaml_si_libre(cfg: &Config, nombre: &str) -> bool {
     if !validar_basename_yaml(nombre) {
         println!("Nombre de YAML de sesion invalido; no se elimina.");
         return false;
@@ -1320,7 +1531,9 @@ fn limpiar_yaml_si_libre(nombre: &str) -> bool {
             return false;
         }
     };
-    limpiar_yaml_en_con(&dir, nombre, UID_ROOT, proceso_usa_config_runtime)
+    limpiar_yaml_en_con(&dir, nombre, UID_ROOT, |n| {
+        estado_uso_yaml_en(cfg, n, Path::new(RUNTIME_DIR))
+    })
 }
 
 fn proxy_state_read() -> Option<ProxyState> {
@@ -1395,6 +1608,9 @@ fn pidfile_matches_info_en(
     runtime_dir: &Path,
     tun_actual: &str,
 ) -> bool {
+    if info.start_ticks.is_empty() {
+        return false;
+    }
     if unsafe { libc::kill(info.pid, 0) } != 0 {
         return false;
     }
@@ -1413,27 +1629,19 @@ fn pidfile_matches_info_en(
         Ok(b) => b,
         Err(_) => return false,
     };
-    let cmdline = String::from_utf8_lossy(&raw_cmdline).replace('\0', " ");
-    let args: Vec<String> = raw_cmdline
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
+    let args = parse_cmdline(&raw_cmdline);
     if let Some(config) = &info.config {
         let ruta = runtime_dir.join(config).to_string_lossy().into_owned();
         if !cmdline_usa_config(&args, &ruta) {
             return false;
         }
-    } else if !cmdline.contains(&format!("--device {}", tun_actual)) || !cmdline.contains("--proxy") {
+    } else if !cmdline_usa_legacy(&args, tun_actual) {
         return false;
     }
-    if !info.start_ticks.is_empty() {
-        match proc_start_ticks(info.pid) {
-            Some(actual) if actual == info.start_ticks => {}
-            _ => return false,
-        }
+    match proc_start_ticks(info.pid) {
+        Some(actual) if actual == info.start_ticks => true,
+        _ => false,
     }
-    true
 }
 
 fn pidfile_matches_process_en(
@@ -2192,7 +2400,7 @@ fn abortar_activacion_sin_pidfile(
         );
         return false;
     }
-    if !limpiar_yaml_si_libre(yaml_nombre) {
+    if !limpiar_yaml_si_libre(cfg, yaml_nombre) {
         println!(
             "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
             yaml_nombre
@@ -2492,7 +2700,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         Ok(c) => c,
         Err(e) => {
             println!("No se pudo iniciar tun2socks: {}", e);
-            if !limpiar_yaml_si_libre(&yaml_nombre) {
+            if !limpiar_yaml_si_libre(cfg, &yaml_nombre) {
                 println!(
                     "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
                     yaml_nombre
@@ -2508,7 +2716,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     match child.try_wait() {
         Ok(Some(_)) => {
             println!("tun2socks no permanecio ejecutandose. Revisa {}", LOG);
-            if !limpiar_yaml_si_libre(&yaml_nombre) {
+            if !limpiar_yaml_si_libre(cfg, &yaml_nombre) {
                 println!(
                     "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
                     yaml_nombre
@@ -2623,6 +2831,12 @@ fn detener_proceso_tun2socks_en(
     let info = leer_pidfile_en(pidfile).ok_or_else(|| {
         "PIDFILE invalido; no se enviaran senales a ningun proceso.".to_string()
     })?;
+    if info.start_ticks.is_empty() {
+        return Err(
+            "PIDFILE sin start_ticks: identidad incompleta; no se envia ninguna senal. Se conservan YAML, estado y kill switch."
+                .to_string(),
+        );
+    }
     let pid = info.pid;
     if unsafe { libc::kill(pid, 0) } != 0 {
         let err = io::Error::last_os_error();
@@ -2671,8 +2885,44 @@ fn detener_proceso_tun2socks_en(
     Ok(info.config)
 }
 
-fn detener_proceso_tun2socks(cfg: &Config) -> Result<Option<String>, String> {
-    detener_proceso_tun2socks_en(cfg, Path::new(PIDFILE), Path::new(RUNTIME_DIR), &tun())
+fn preparar_desactivacion_en<F: FuenteProcesos>(
+    cfg: &Config,
+    pidfile: &Path,
+    runtime_dir: &Path,
+    tun_actual: &str,
+    fuente: &F,
+) -> Result<Option<String>, String> {
+    if pidfile.is_file() {
+        return detener_proceso_tun2socks_en(cfg, pidfile, runtime_dir, tun_actual);
+    }
+    match escanear_procesos_con(cfg, runtime_dir, tun_actual, fuente) {
+        EscaneoProcesos::Libre => Ok(None),
+        EscaneoProcesos::Encontrado(pids) => {
+            let lista = pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "Se detecto un proceso tun2socks potencialmente activo sin PIDFILE (PID {}). No se envian senales automaticamente; se requiere recuperacion manual o una identidad verificable.",
+                lista
+            ))
+        }
+        EscaneoProcesos::Indeterminado => Err(
+            "La inspeccion de procesos tun2socks no fue concluyente; se trata como posible proceso activo y no se retiran tun, estado, YAML ni kill switch. Se requiere recuperacion manual."
+                .to_string(),
+        ),
+    }
+}
+
+fn preparar_desactivacion(cfg: &Config) -> Result<Option<String>, String> {
+    preparar_desactivacion_en(
+        cfg,
+        Path::new(PIDFILE),
+        Path::new(RUNTIME_DIR),
+        &tun(),
+        &ProcFs,
+    )
 }
 
 fn desactivar_proxy(cfg: &mut Config) -> bool {
@@ -2689,6 +2939,26 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
     if ethernet_activo() || Path::new(ETHERNET_STATE).is_file() {
         if !desactivar_ethernet() {
             println!("No se continua: el modo Ethernet no pudo apagarse/restaurarse con seguridad.");
+            return false;
+        }
+    }
+
+    let yaml_config = match preparar_desactivacion(cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            println!(
+                "No se completa la desactivacion; se conservan estado, YAML, tun y proteccion."
+            );
+            return false;
+        }
+    };
+    if let Some(nombre) = yaml_config {
+        if !limpiar_yaml_si_libre(cfg, &nombre) {
+            println!(
+                "No se pudo eliminar el YAML {}; se conservan estado y proteccion para reintentar.",
+                nombre
+            );
             return false;
         }
     }
@@ -2719,7 +2989,7 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         println!("El archivo de estado esta incompleto; se hara limpieza conservadora.");
     }
 
-    // Mantener el kill switch hasta que se hayan retirado el tunel y sus rutas.
+    // El proceso ya se detuvo o se confirmo ausente; ahora se retiran ruta y DNS.
     let _ = Command::new("ip")
         .args(["-4", "route", "del", "default", "dev", tun_dev.as_str(), "metric"])
         .arg(&route_metric)
@@ -2729,23 +2999,6 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         .arg(&route_metric)
         .status();
     restaurar_dns();
-    let yaml_config = match detener_proceso_tun2socks(cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            println!("{}", e);
-            println!("No se completa la desactivacion; se conservan estado, YAML y proteccion.");
-            return false;
-        }
-    };
-    if let Some(nombre) = yaml_config {
-        if !limpiar_yaml_si_libre(&nombre) {
-            println!(
-                "No se pudo eliminar el YAML {}; se conservan estado y proteccion para reintentar.",
-                nombre
-            );
-            return false;
-        }
-    }
 
     if ruta_agregada == "1" && !ip_guardada.is_empty() {
         if !gw.is_empty() && !iface.is_empty() {
@@ -6948,7 +7201,14 @@ mod tests {
             .stderr(Stdio::null());
         let mut child = cmd.spawn().unwrap();
         let pid = child.id() as i32;
-        let raw = fs::read(format!("/proc/{}/cmdline", pid)).unwrap();
+        let mut raw = Vec::new();
+        for _ in 0..50 {
+            raw = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+            if String::from_utf8_lossy(&raw).contains("--config") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let cmdline = String::from_utf8_lossy(&raw);
         assert!(cmdline.contains("--config"));
         assert!(cmdline.contains(&ruta_str));
@@ -6961,14 +7221,28 @@ mod tests {
     }
 
     fn spawn_shell_vivo(args: &[String]) -> std::process::Child {
-        Command::new("/bin/sh")
+        let child = Command::new("/bin/sh")
             .args(["-c", "while :; do sleep 1; done", "sh"])
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut listo = false;
+        for _ in 0..200 {
+            if let Ok(raw) = fs::read(format!("/proc/{}/cmdline", pid)) {
+                let cmd = parse_cmdline(&raw);
+                if cmd.iter().any(|a| a == "sh") && cmd.len() >= 4 + args.len() {
+                    listo = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(listo, "el proceso hijo no reflejo sus argumentos tras el exec");
+        child
     }
 
     fn matar_y_esperar(child: &mut std::process::Child) {
@@ -6990,17 +7264,21 @@ mod tests {
                 .unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
+        let mut cfg = Config::default();
+        cfg.tun2socks = "/bin/sh".to_string();
 
         let mut cmd = Command::new(base.join("tun2socks-inexistente"));
         cmd.arg("--config").arg(&ruta);
         assert!(cmd.spawn().is_err());
         assert!(ruta.exists(), "el spawn fallido no debe borrar el YAML");
 
-        assert!(!limpiar_yaml_en_con(&dir, &nombre, uid, |_| true));
+        assert!(!limpiar_yaml_en_con(&dir, &nombre, uid, |_| {
+            EstadoUsoYaml::EnUso
+        }));
         assert!(ruta.exists());
 
         assert!(limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
-            proceso_usa_config_en(n, &runtime)
+            estado_uso_yaml_en(&cfg, n, &runtime)
         }));
         assert!(!ruta.exists());
         let _ = fs::remove_dir_all(&base);
@@ -7097,9 +7375,12 @@ mod tests {
             &runtime,
             "tun0"
         ));
-        assert!(proceso_usa_config_en(&nombre, &runtime));
+        assert_eq!(
+            estado_uso_yaml_en(&cfg, &nombre, &runtime),
+            EstadoUsoYaml::EnUso
+        );
         assert!(!limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
-            proceso_usa_config_en(n, &runtime)
+            estado_uso_yaml_en(&cfg, n, &runtime)
         }));
         assert!(ruta.exists(), "no se borra el YAML de un proceso activo");
 
@@ -7107,10 +7388,13 @@ mod tests {
         assert_eq!(detenido.as_deref(), Some(nombre.as_str()));
         let _ = child.wait();
         assert!(ruta.exists(), "detener no borra el YAML por si mismo");
-        assert!(!proceso_usa_config_en(&nombre, &runtime));
+        assert_ne!(
+            estado_uso_yaml_en(&cfg, &nombre, &runtime),
+            EstadoUsoYaml::EnUso
+        );
 
         assert!(limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
-            proceso_usa_config_en(n, &runtime)
+            estado_uso_yaml_en(&cfg, n, &runtime)
         }));
         assert!(!ruta.exists());
         let _ = fs::remove_dir_all(&base);
@@ -7187,6 +7471,413 @@ mod tests {
             "tun0"
         ));
         matar_y_esperar(&mut legacy);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[derive(Clone)]
+    struct MockProceso {
+        exe: Result<PathBuf, i32>,
+        cmdline: Result<Vec<String>, i32>,
+        vivo: bool,
+    }
+
+    #[derive(Clone)]
+    struct MockProcesos {
+        pids: Result<Vec<i32>, String>,
+        procesos: Vec<(i32, MockProceso)>,
+    }
+
+    impl MockProcesos {
+        fn vacio() -> Self {
+            Self {
+                pids: Ok(Vec::new()),
+                procesos: Vec::new(),
+            }
+        }
+
+        fn con(pid: i32, proceso: MockProceso) -> Self {
+            Self {
+                pids: Ok(vec![pid]),
+                procesos: vec![(pid, proceso)],
+            }
+        }
+
+        fn proceso(&self, pid: i32) -> Option<&MockProceso> {
+            self.procesos
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, proc)| proc)
+        }
+    }
+
+    impl FuenteProcesos for MockProcesos {
+        fn listar_pids(&self) -> Result<Vec<i32>, String> {
+            self.pids.clone()
+        }
+
+        fn leer_exe(&self, pid: i32) -> io::Result<PathBuf> {
+            match self.proceso(pid) {
+                Some(p) => match &p.exe {
+                    Ok(path) => Ok(path.clone()),
+                    Err(code) => Err(io::Error::from_raw_os_error(*code)),
+                },
+                None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            }
+        }
+
+        fn leer_cmdline(&self, pid: i32) -> io::Result<Vec<u8>> {
+            match self.proceso(pid) {
+                Some(p) => match &p.cmdline {
+                    Ok(args) => Ok(args.join("\0").into_bytes()),
+                    Err(code) => Err(io::Error::from_raw_os_error(*code)),
+                },
+                None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            }
+        }
+
+        fn existe(&self, pid: i32) -> bool {
+            self.proceso(pid).map(|p| p.vivo).unwrap_or(false)
+        }
+    }
+
+    fn cfg_tun2socks_sh() -> Config {
+        let mut cfg = Config::default();
+        cfg.tun2socks = "/bin/sh".to_string();
+        cfg
+    }
+
+    fn mock_proceso(
+        exe: Result<PathBuf, i32>,
+        cmdline: Result<Vec<String>, i32>,
+        vivo: bool,
+    ) -> MockProceso {
+        MockProceso {
+            exe,
+            cmdline,
+            vivo,
+        }
+    }
+
+    #[test]
+    fn pidfile_sin_start_ticks_no_permite_senales_ni_desactivacion() {
+        let base = dir_temporal_u1a2("pidfile-sin-ticks");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let pidfile = base.join("proxy-toggle.pid");
+        let nombre = nombre_yaml_sesion(6161, 1, 0);
+        let yaml = runtime.join(&nombre);
+        fs::write(&yaml, b"device: \"tun0\"\n").unwrap();
+        let estado = base.join("proxy-toggle.state");
+        fs::write(&estado, b"203.0.113.1 eth0 - 0 1 0\n").unwrap();
+        let cfg = cfg_tun2socks_sh();
+
+        let mut child = spawn_shell_vivo(&[
+            "--config".to_string(),
+            yaml.to_string_lossy().into_owned(),
+        ]);
+        let pid = child.id() as i32;
+        fs::write(&pidfile, format!("{}\n", pid)).unwrap();
+
+        let info = leer_pidfile_en(&pidfile).unwrap();
+        assert_eq!(info.pid, pid);
+        assert_eq!(info.start_ticks, "");
+        assert!(info.config.is_none());
+
+        assert!(!pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        let err = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap_err();
+        assert!(err.contains("start_ticks"));
+        assert!(err.contains("kill switch"));
+        let mock = MockProcesos::vacio();
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &mock).unwrap_err();
+        assert!(err.contains("start_ticks"));
+        assert!(child.try_wait().unwrap().is_none(), "el proceso sigue vivo");
+        assert!(yaml.exists(), "el YAML se conserva");
+        assert!(estado.exists(), "el estado se conserva");
+        assert_eq!(fs::read_to_string(&pidfile).unwrap(), format!("{}\n", pid));
+
+        matar_y_esperar(&mut child);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pidfile_legacy_con_start_ticks_permite_detener_proceso_verificado() {
+        let base = dir_temporal_u1a2("pidfile-legacy-detener");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let pidfile = base.join("proxy-toggle.pid");
+        let cfg = cfg_tun2socks_sh();
+        let mut child = spawn_shell_vivo(&[
+            "--device".to_string(),
+            "tun0".to_string(),
+            "--proxy".to_string(),
+            "socks5://127.0.0.1:1080".to_string(),
+        ]);
+        let pid = child.id() as i32;
+        let ticks = proc_start_ticks(pid).unwrap();
+        fs::write(&pidfile, format!("{} {}\n", pid, ticks)).unwrap();
+        assert!(pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        let resultado = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap();
+        assert_eq!(resultado, None);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uso_yaml_distingue_libre_en_uso_e_indeterminado() {
+        let cfg = cfg_tun2socks_sh();
+        let expected = fs::canonicalize("/bin/sh").unwrap();
+        let runtime = PathBuf::from("/run/proxy-manager-prueba");
+        let nombre = nombre_yaml_sesion(7171, 1, 0);
+        let ruta = runtime.join(&nombre).to_string_lossy().into_owned();
+        let args_yaml = vec![
+            "tun2socks".to_string(),
+            "--config".to_string(),
+            ruta.clone(),
+        ];
+
+        let mut sin_listar = MockProcesos::vacio();
+        sin_listar.pids = Err("proc no disponible".to_string());
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &sin_listar),
+            EstadoUsoYaml::Indeterminado
+        );
+
+        let ajeno_cmd_err = MockProcesos::con(
+            100,
+            mock_proceso(
+                Ok(PathBuf::from("/bin/cat")),
+                Err(libc::EACCES),
+                true,
+            ),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &ajeno_cmd_err),
+            EstadoUsoYaml::Libre
+        );
+
+        let candidato_cmd_err = MockProcesos::con(
+            101,
+            mock_proceso(Ok(expected.clone()), Err(libc::EACCES), true),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &candidato_cmd_err),
+            EstadoUsoYaml::Indeterminado
+        );
+
+        let en_uso = MockProcesos::con(
+            102,
+            mock_proceso(Ok(expected.clone()), Ok(args_yaml.clone()), true),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &en_uso),
+            EstadoUsoYaml::EnUso
+        );
+
+        let exe_err_cmd_match = MockProcesos::con(
+            103,
+            mock_proceso(Err(libc::EACCES), Ok(args_yaml.clone()), true),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &exe_err_cmd_match),
+            EstadoUsoYaml::Indeterminado
+        );
+
+        let exe_err_cmd_ajeno = MockProcesos::con(
+            104,
+            mock_proceso(
+                Err(libc::EACCES),
+                Ok(vec!["otro".to_string(), "proceso".to_string()]),
+                true,
+            ),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &exe_err_cmd_ajeno),
+            EstadoUsoYaml::Libre
+        );
+
+        let ambos_err = MockProcesos::con(
+            105,
+            mock_proceso(Err(libc::EACCES), Err(libc::EACCES), true),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &ambos_err),
+            EstadoUsoYaml::Indeterminado
+        );
+
+        let desaparecido = MockProcesos::con(
+            106,
+            mock_proceso(Err(libc::ENOENT), Err(libc::ENOENT), false),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &desaparecido),
+            EstadoUsoYaml::Libre
+        );
+
+        let enoent_pero_vivo = MockProcesos::con(
+            107,
+            mock_proceso(Err(libc::ENOENT), Err(libc::ENOENT), true),
+        );
+        assert_eq!(
+            estado_uso_yaml_con(&cfg, &nombre, &runtime, &enoent_pero_vivo),
+            EstadoUsoYaml::Indeterminado
+        );
+        let _ = ruta;
+    }
+
+    #[test]
+    fn escaneo_instalacion_detecta_nuevo_y_legacy_con_tokens_exactos() {
+        let cfg = cfg_tun2socks_sh();
+        let expected = fs::canonicalize("/bin/sh").unwrap();
+        let runtime = PathBuf::from("/run/proxy-manager-prueba");
+        let nombre = nombre_yaml_sesion(7272, 1, 0);
+        let ruta = runtime.join(&nombre).to_string_lossy().into_owned();
+        let mock = MockProcesos {
+            pids: Ok(vec![200, 201, 202, 203]),
+            procesos: vec![
+                (
+                    200,
+                    mock_proceso(
+                        Ok(expected.clone()),
+                        Ok(vec!["tun2socks".to_string(), "--config".to_string(), ruta]),
+                        true,
+                    ),
+                ),
+                (
+                    201,
+                    mock_proceso(
+                        Ok(expected.clone()),
+                        Ok(vec![
+                            "tun2socks".to_string(),
+                            "--device".to_string(),
+                            "tun0".to_string(),
+                            "--proxy".to_string(),
+                            "socks5://127.0.0.1:1080".to_string(),
+                        ]),
+                        true,
+                    ),
+                ),
+                (
+                    202,
+                    mock_proceso(
+                        Ok(expected.clone()),
+                        Ok(vec![
+                            "tun2socks".to_string(),
+                            "--device".to_string(),
+                            "tun0x".to_string(),
+                            "--proxy".to_string(),
+                        ]),
+                        true,
+                    ),
+                ),
+                (
+                    203,
+                    mock_proceso(
+                        Ok(expected),
+                        Ok(vec![
+                            "tun2socks".to_string(),
+                            "--device".to_string(),
+                            "tun0".to_string(),
+                            "--proxyfoo".to_string(),
+                        ]),
+                        true,
+                    ),
+                ),
+            ],
+        };
+        let resultado = escanear_procesos_con(&cfg, &runtime, "tun0", &mock);
+        assert_eq!(resultado, EscaneoProcesos::Encontrado(vec![200, 201]));
+    }
+
+    #[test]
+    fn pidfile_ausente_bloquea_desactivacion_si_hay_proceso_o_duda() {
+        let base = dir_temporal_u1a2("pidfile-ausente");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let pidfile = base.join("proxy-toggle.pid");
+        let cfg = cfg_tun2socks_sh();
+        let expected = fs::canonicalize("/bin/sh").unwrap();
+        let nombre = nombre_yaml_sesion(7373, 1, 0);
+        let yaml = runtime.join(&nombre);
+        fs::write(&yaml, b"device: \"tun0\"\n").unwrap();
+        let estado = base.join("proxy-toggle.state");
+        fs::write(&estado, b"203.0.113.1 eth0 - 0 1 0\n").unwrap();
+        let ruta = yaml.to_string_lossy().into_owned();
+
+        let libre = MockProcesos::vacio();
+        assert_eq!(
+            preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &libre),
+            Ok(None)
+        );
+
+        let nuevo = MockProcesos::con(
+            300,
+            mock_proceso(
+                Ok(expected.clone()),
+                Ok(vec![
+                    "tun2socks".to_string(),
+                    "--config".to_string(),
+                    ruta.clone(),
+                ]),
+                true,
+            ),
+        );
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &nuevo)
+            .unwrap_err();
+        assert!(err.contains("PID 300"));
+        assert!(err.contains("recuperacion manual"));
+        assert!(yaml.exists());
+        assert!(estado.exists());
+        assert!(!pidfile.exists());
+
+        let legacy = MockProcesos::con(
+            301,
+            mock_proceso(
+                Ok(expected.clone()),
+                Ok(vec![
+                    "tun2socks".to_string(),
+                    "--device".to_string(),
+                    "tun0".to_string(),
+                    "--proxy".to_string(),
+                    "socks5://127.0.0.1:1080".to_string(),
+                ]),
+                true,
+            ),
+        );
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &legacy)
+            .unwrap_err();
+        assert!(err.contains("PID 301"));
+        assert!(yaml.exists());
+        assert!(estado.exists());
+
+        let mut indeterminado = MockProcesos::vacio();
+        indeterminado.pids = Err("error".to_string());
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &indeterminado)
+            .unwrap_err();
+        assert!(err.contains("concluyente"));
+        assert!(err.contains("kill switch"));
+        assert!(yaml.exists());
+        assert!(estado.exists());
+
+        let cmd_ilegible = MockProcesos::con(
+            302,
+            mock_proceso(Ok(expected), Err(libc::EACCES), true),
+        );
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &cmd_ilegible)
+            .unwrap_err();
+        assert!(err.contains("concluyente"));
+        assert!(yaml.exists());
+        assert!(estado.exists());
 
         let _ = fs::remove_dir_all(&base);
     }
