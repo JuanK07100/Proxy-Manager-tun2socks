@@ -50,6 +50,10 @@ const SAVED_IP: &str = "/etc/proxy-toggle-ip";
 const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
 const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
 const DEFAULT_KILLSWITCH_TABLE: &str = "p51_proxy_guard";
+const NFT_OWNER_DIR: &str = "/etc/proxy-manager";
+const NFT_OWNER_FILE: &str = "nft-ownership";
+const NFT_OWNER_SCHEMA: u32 = 1;
+const NFT_OWNER_CHAIN_PREFIX: &str = "pm_owner_";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
 const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
@@ -2419,6 +2423,414 @@ fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> Result<(), S
     Ok(())
 }
 
+// ------------------------- Propiedad verificable de nftables -------------------------
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NftOwnership {
+    schema: u32,
+    installation_id: String,
+    table: String,
+    owner_chain: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PropiedadTabla {
+    Ausente { registro: Option<NftOwnership> },
+    Propia(NftOwnership),
+    Ajena { motivo: String },
+}
+
+fn es_hex_minusculas(s: &str, len: usize) -> bool {
+    s.len() == len && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn leer_hex_aleatorio(bytes: usize) -> Result<String, String> {
+    if bytes == 0 {
+        return Err("longitud aleatoria invalida".to_string());
+    }
+    let mut archivo = File::open("/dev/urandom")
+        .map_err(|e| format!("no se pudo abrir /dev/urandom: {}", e))?;
+    let mut buf = vec![0u8; bytes];
+    archivo
+        .read_exact(&mut buf)
+        .map_err(|e| format!("no se pudo leer /dev/urandom: {}", e))?;
+    let mut out = String::with_capacity(bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{:02x}", b));
+    }
+    Ok(out)
+}
+
+fn cadena_propietario_valida(chain: &str) -> bool {
+    match chain.strip_prefix(NFT_OWNER_CHAIN_PREFIX) {
+        Some(token) => es_hex_minusculas(token, 32),
+        None => false,
+    }
+}
+
+fn serializar_registro_propietario(rec: &NftOwnership) -> String {
+    format!(
+        "schema={}\ninstallation_id={}\ntable={}\nowner_chain={}\n",
+        rec.schema, rec.installation_id, rec.table, rec.owner_chain
+    )
+}
+
+fn parse_registro_propietario(content: &str) -> Result<NftOwnership, String> {
+    let mut schema: Option<u32> = None;
+    let mut installation_id: Option<String> = None;
+    let mut table: Option<String> = None;
+    let mut owner_chain: Option<String> = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| "linea sin '=' en el registro de propiedad".to_string())?;
+        if v.contains('\0') || v.contains('\r') {
+            return Err("valor con caracteres no permitidos en el registro de propiedad".to_string());
+        }
+        match k {
+            "schema" => {
+                if schema.is_some() {
+                    return Err("campo schema duplicado".to_string());
+                }
+                let parsed = v
+                    .parse::<u32>()
+                    .map_err(|_| "schema invalido en el registro de propiedad".to_string())?;
+                if parsed != NFT_OWNER_SCHEMA {
+                    return Err(format!("schema de propiedad no soportado: {}", parsed));
+                }
+                schema = Some(parsed);
+            }
+            "installation_id" => {
+                if installation_id.is_some() {
+                    return Err("campo installation_id duplicado".to_string());
+                }
+                if !es_hex_minusculas(v, 32) {
+                    return Err("installation_id invalido".to_string());
+                }
+                installation_id = Some(v.to_string());
+            }
+            "table" => {
+                if table.is_some() {
+                    return Err("campo table duplicado".to_string());
+                }
+                if !validar_nft_table(v) {
+                    return Err("nombre de tabla invalido en el registro de propiedad".to_string());
+                }
+                table = Some(v.to_string());
+            }
+            "owner_chain" => {
+                if owner_chain.is_some() {
+                    return Err("campo owner_chain duplicado".to_string());
+                }
+                if !cadena_propietario_valida(v) {
+                    return Err("cadena de propietario invalida".to_string());
+                }
+                owner_chain = Some(v.to_string());
+            }
+            otro => {
+                return Err(format!("campo desconocido en el registro de propiedad: {}", otro));
+            }
+        }
+    }
+    Ok(NftOwnership {
+        schema: schema.ok_or_else(|| "falta schema en el registro de propiedad".to_string())?,
+        installation_id: installation_id
+            .ok_or_else(|| "falta installation_id en el registro de propiedad".to_string())?,
+        table: table.ok_or_else(|| "falta table en el registro de propiedad".to_string())?,
+        owner_chain: owner_chain
+            .ok_or_else(|| "falta owner_chain en el registro de propiedad".to_string())?,
+    })
+}
+
+fn leer_registro_propietario_en(dir_path: &Path, uid_esperado: u32) -> Result<Option<NftOwnership>, String> {
+    let dir = match abrir_directorio_privado(dir_path, false, uid_esperado) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "directorio de propiedad '{}' no seguro: {}",
+                dir_path.display(),
+                e
+            ))
+        }
+    };
+    let mut archivo = match abrir_archivo_en_directorio(
+        &dir,
+        NFT_OWNER_FILE,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "no se pudo abrir el registro de propiedad de forma segura: {}",
+                e
+            ))
+        }
+    };
+    validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)
+        .map_err(|e| format!("registro de propiedad no seguro: {}", e))?;
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut archivo, 4097)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("no se pudo leer el registro de propiedad: {}", e))?;
+    if buf.len() > 4096 {
+        return Err("registro de propiedad demasiado grande".to_string());
+    }
+    let texto = String::from_utf8(buf)
+        .map_err(|_| "registro de propiedad no es UTF-8 valido".to_string())?;
+    parse_registro_propietario(&texto).map(Some)
+}
+
+fn guardar_registro_propietario_en(
+    dir_path: &Path,
+    uid_esperado: u32,
+    rec: &NftOwnership,
+) -> Result<(), String> {
+    // No sobrescribir silenciosamente un archivo preexistente inseguro o invalido.
+    let _ = leer_registro_propietario_en(dir_path, uid_esperado)?;
+    let dir = abrir_directorio_privado(dir_path, true, uid_esperado)
+        .map_err(|e| format!("no se pudo preparar el directorio de propiedad: {}", e))?;
+    let contenido = serializar_registro_propietario(rec);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_name = format!("{}.tmp-{}-{}", NFT_OWNER_FILE, std::process::id(), nanos);
+    let ctemp = validar_nombre_runtime(&temp_name)
+        .map_err(|e| format!("nombre temporal de propiedad invalido: {}", e))?;
+    let cname = validar_nombre_runtime(NFT_OWNER_FILE)
+        .map_err(|e| format!("nombre de registro de propiedad invalido: {}", e))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            ctemp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "no se pudo crear el temporal del registro de propiedad: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut archivo = unsafe { File::from_raw_fd(fd) };
+    let resultado = (|| -> io::Result<()> {
+        validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+        archivo.write_all(contenido.as_bytes())?;
+        if unsafe { libc::fsync(archivo.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    drop(archivo);
+    if let Err(e) = resultado {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), ctemp.as_ptr(), 0);
+        }
+        return Err(format!("no se pudo escribir el registro de propiedad: {}", e));
+    }
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            ctemp.as_ptr(),
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), ctemp.as_ptr(), 0);
+        }
+        return Err(format!("no se pudo actualizar atomicamente el registro de propiedad: {}", err));
+    }
+    let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+    Ok(())
+}
+
+fn eliminar_registro_propietario_en(dir_path: &Path, uid_esperado: u32) -> Result<(), String> {
+    let dir = match abrir_directorio_privado(dir_path, false, uid_esperado) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "directorio de propiedad '{}' no seguro: {}",
+                dir_path.display(),
+                e
+            ))
+        }
+    };
+    match abrir_archivo_en_directorio(
+        &dir,
+        NFT_OWNER_FILE,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(archivo) => {
+            validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)
+                .map_err(|e| format!("registro de propiedad no seguro; no se elimina: {}", e))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "no se pudo validar el registro de propiedad antes de eliminarlo: {}",
+                e
+            ))
+        }
+    }
+    let cname = validar_nombre_runtime(NFT_OWNER_FILE)
+        .map_err(|e| format!("nombre de registro de propiedad invalido: {}", e))?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(format!("no se pudo eliminar el registro de propiedad: {}", e));
+    }
+    let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+    Ok(())
+}
+
+fn eliminar_registro_si_coincide(
+    dir_path: &Path,
+    uid_esperado: u32,
+    esperado: &NftOwnership,
+) -> Result<(), String> {
+    match leer_registro_propietario_en(dir_path, uid_esperado)? {
+        Some(actual) if actual == *esperado => {
+            eliminar_registro_propietario_en(dir_path, uid_esperado)
+        }
+        Some(_) => Err("el registro de propiedad cambio y no se elimina".to_string()),
+        None => Ok(()),
+    }
+}
+
+fn generar_reglas_nft_con_marca(spec: &KillswitchSpec, owner_chain: Option<&str>) -> Result<String, String> {
+    let mut out = generar_reglas_nft(spec);
+    if let Some(chain) = owner_chain {
+        if !cadena_propietario_valida(chain) {
+            return Err("cadena de propietario invalida".to_string());
+        }
+        if !out.ends_with("}\n") {
+            return Err("formato interno de reglas nftables inesperado".to_string());
+        }
+        out.truncate(out.len() - 2);
+        out.push_str(&format!("    chain {} {{\n    }}\n}}\n", chain));
+    }
+    Ok(out)
+}
+
+fn evaluar_propiedad_tabla(
+    tabla: &str,
+    tabla_existe: bool,
+    reglas: Result<Option<&str>, String>,
+    registro: Result<Option<NftOwnership>, String>,
+) -> Result<PropiedadTabla, String> {
+    if !validar_nft_table(tabla) {
+        return Err("nombre de tabla invalido para verificar propiedad".to_string());
+    }
+    let registro = registro?;
+    if !tabla_existe {
+        return Ok(PropiedadTabla::Ausente { registro });
+    }
+    let reglas = match reglas? {
+        Some(r) => r,
+        None => return Err("la tabla existe pero no se pudieron leer sus reglas".to_string()),
+    };
+    let rec = match registro {
+        Some(r) => r,
+        None => {
+            return Ok(PropiedadTabla::Ajena {
+                motivo: "no existe registro de propiedad".to_string(),
+            })
+        }
+    };
+    if rec.table != tabla {
+        return Ok(PropiedadTabla::Ajena {
+            motivo: format!("el registro de propiedad pertenece a la tabla '{}'", rec.table),
+        });
+    }
+    if extraer_cadena(&reglas, &rec.owner_chain).is_none() {
+        return Ok(PropiedadTabla::Ajena {
+            motivo: format!("falta la cadena de propiedad '{}'", rec.owner_chain),
+        });
+    }
+    Ok(PropiedadTabla::Propia(rec))
+}
+
+fn tabla_nft_existe(tabla: &str) -> bool {
+    validar_nft_table(tabla) && ok_cmd("nft", &["list", "table", "inet", tabla])
+}
+
+fn verificar_propiedad_tabla_actual(
+    tabla: &str,
+    dir_path: &Path,
+    uid_esperado: u32,
+) -> Result<PropiedadTabla, String> {
+    let existe = tabla_nft_existe(tabla);
+    let reglas = if existe {
+        Command::new("nft")
+            .args(["list", "table", "inet", tabla])
+            .output()
+            .map_err(|e| format!("no se pudo ejecutar nft: {}", e))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok(Some(out_text(o)))
+                } else {
+                    Err("nft list table fallo al leer la tabla existente".to_string())
+                }
+            })
+    } else {
+        Ok(None)
+    };
+    let reglas_ref = match &reglas {
+        Ok(Some(s)) => Ok(Some(s.as_str())),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e.clone()),
+    };
+    let registro = leer_registro_propietario_en(dir_path, uid_esperado);
+    evaluar_propiedad_tabla(tabla, existe, reglas_ref, registro)
+}
+
+fn aplicar_decision_retirada<F>(
+    tabla: &str,
+    propiedad: Result<PropiedadTabla, String>,
+    dir_path: &Path,
+    uid_esperado: u32,
+    mut eliminar_nft: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let propiedad = propiedad?;
+    match propiedad {
+        PropiedadTabla::Ausente { registro } => {
+            if let Some(rec) = registro {
+                if rec.table == tabla {
+                    eliminar_registro_propietario_en(dir_path, uid_esperado)?;
+                }
+            }
+            Ok(())
+        }
+        PropiedadTabla::Ajena { motivo } => Err(format!(
+            "la tabla inet {} existe pero no se puede demostrar que sea de Proxy Manager ({}); no se elimina",
+            tabla, motivo
+        )),
+        PropiedadTabla::Propia(_) => {
+            if !eliminar_nft(tabla) {
+                return Err(format!("no se pudo eliminar la tabla inet {}", tabla));
+            }
+            eliminar_registro_propietario_en(dir_path, uid_esperado)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProteccionEstado {
     Valido,
@@ -2540,13 +2952,35 @@ fn evaluar_proteccion_actual(proxy_port: u16) -> ProteccionEstado {
         }
         _ => Err("estado persistente ausente o invalido".to_string()),
     };
-    evaluar_proteccion_con(
+    let estado = evaluar_proteccion_con(
         estado.as_ref(),
         tabla_existe,
         reglas.as_deref(),
         upstream_actual,
         &roles,
-    )
+    );
+    if !matches!(estado, ProteccionEstado::Valido) {
+        return estado;
+    }
+    match verificar_propiedad_tabla_actual(
+        &roles.table,
+        Path::new(NFT_OWNER_DIR),
+        UID_ROOT,
+    ) {
+        Ok(PropiedadTabla::Propia(_)) => ProteccionEstado::Valido,
+        Ok(PropiedadTabla::Ajena { motivo }) => ProteccionEstado::Indeterminado {
+            motivo: format!(
+                "la tabla existe pero Proxy Manager no puede demostrar su propiedad: {}",
+                motivo
+            ),
+        },
+        Ok(PropiedadTabla::Ausente { .. }) => ProteccionEstado::Indeterminado {
+            motivo: "la tabla desaparecio durante la verificacion de propiedad".to_string(),
+        },
+        Err(e) => ProteccionEstado::Indeterminado {
+            motivo: format!("no se pudo verificar la propiedad de la tabla: {}", e),
+        },
+    }
 }
 
 fn killswitch_activo() -> bool {
@@ -2924,15 +3358,88 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
             return false;
         }
     };
-    if killswitch_table_existe() {
+    if tabla_nft_existe(&spec.table) {
         println!(
             "Ya existe la tabla inet {}; no se reemplaza automaticamente sin verificar su contenido.",
             spec.table
         );
         return false;
     }
-
-    let batch = generar_reglas_nft(&spec);
+    let owner_dir = Path::new(NFT_OWNER_DIR);
+    let registro_existente = match leer_registro_propietario_en(owner_dir, UID_ROOT) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("No se puede verificar el registro de propiedad nftables: {}", e);
+            return false;
+        }
+    };
+    let (registro, registro_creado) = match registro_existente {
+        Some(rec) if rec.table == spec.table => (rec, false),
+        Some(rec) => {
+            if tabla_nft_existe(&rec.table) {
+                println!(
+                    "El registro de propiedad apunta a la tabla existente '{}'; no se modifica ni se reemplaza.",
+                    rec.table
+                );
+                return false;
+            }
+            let token = match leer_hex_aleatorio(16) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("No se pudo generar la marca de propiedad nftables: {}", e);
+                    return false;
+                }
+            };
+            let nuevo = NftOwnership {
+                schema: NFT_OWNER_SCHEMA,
+                installation_id: rec.installation_id,
+                table: spec.table.clone(),
+                owner_chain: format!("{}{}", NFT_OWNER_CHAIN_PREFIX, token),
+            };
+            if let Err(e) = guardar_registro_propietario_en(owner_dir, UID_ROOT, &nuevo) {
+                println!("No se pudo guardar el registro de propiedad nftables: {}", e);
+                return false;
+            }
+            (nuevo, true)
+        }
+        None => {
+            let installation_id = match leer_hex_aleatorio(16) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("No se pudo generar el identificador de propiedad nftables: {}", e);
+                    return false;
+                }
+            };
+            let token = match leer_hex_aleatorio(16) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("No se pudo generar la marca de propiedad nftables: {}", e);
+                    return false;
+                }
+            };
+            let nuevo = NftOwnership {
+                schema: NFT_OWNER_SCHEMA,
+                installation_id,
+                table: spec.table.clone(),
+                owner_chain: format!("{}{}", NFT_OWNER_CHAIN_PREFIX, token),
+            };
+            if let Err(e) = guardar_registro_propietario_en(owner_dir, UID_ROOT, &nuevo) {
+                println!("No se pudo guardar el registro de propiedad nftables: {}", e);
+                return false;
+            }
+            (nuevo, true)
+        }
+    };
+    let batch = match generar_reglas_nft_con_marca(&spec, Some(&registro.owner_chain)) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("No se pudieron generar las reglas con marca de propiedad: {}", e);
+            if registro_creado {
+                let _ = eliminar_registro_si_coincide(owner_dir, UID_ROOT, &registro);
+            }
+            return false;
+        }
+    };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2960,6 +3467,14 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
         .unwrap_or(false);
     let _ = fs::remove_file(&path);
     if !ok {
+        if registro_creado && !tabla_nft_existe(&spec.table) {
+            if let Err(e) = eliminar_registro_si_coincide(owner_dir, UID_ROOT, &registro) {
+                println!(
+                    "No se pudo revertir el registro de propiedad tras fallar nft: {}",
+                    e
+                );
+            }
+        }
         println!("No se pudo instalar el kill switch nftables.");
         return false;
     }
@@ -2969,6 +3484,11 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
             "La tabla nftables recien instalada no supera la verificacion: {}",
             describir_proteccion_estado(&estado)
         );
+        if !quitar_killswitch() {
+            println!(
+                "No se pudo retirar la tabla propia tras fallar la verificacion; se conserva para recuperacion."
+            );
+        }
         return false;
     }
     true
@@ -2976,18 +3496,30 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
 
 fn quitar_killswitch() -> bool {
     let table = killswitch_table();
-    if killswitch_table_existe() {
-        let ok = Command::new("nft")
-            .args(["delete", "table", "inet", &table])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            println!("No se pudo eliminar la tabla {}.", table);
-            return false;
+    let propiedad = verificar_propiedad_tabla_actual(
+        &table,
+        Path::new(NFT_OWNER_DIR),
+        UID_ROOT,
+    );
+    match aplicar_decision_retirada(
+        &table,
+        propiedad,
+        Path::new(NFT_OWNER_DIR),
+        UID_ROOT,
+        |t| {
+            Command::new("nft")
+                .args(["delete", "table", "inet", t])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        },
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            println!("{}", e);
+            false
         }
     }
-    true
 }
 
 fn configurar_dns_tunel(udp_supported: bool) -> bool {
@@ -3172,6 +3704,31 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         return false;
     }
 
+    if killswitch_table_existe() {
+        match verificar_propiedad_tabla_actual(
+            &killswitch_table(),
+            Path::new(NFT_OWNER_DIR),
+            UID_ROOT,
+        ) {
+            Ok(PropiedadTabla::Propia(_)) | Ok(PropiedadTabla::Ausente { .. }) => {}
+            Ok(PropiedadTabla::Ajena { motivo }) => {
+                println!(
+                    "La tabla inet {} existe pero no se puede demostrar que sea de Proxy Manager ({}); no se modifica ni se reemplaza.",
+                    killswitch_table(),
+                    motivo
+                );
+                return false;
+            }
+            Err(e) => {
+                println!(
+                    "No se puede verificar la propiedad de la tabla inet {}: {}; no se modifica ni se reemplaza.",
+                    killswitch_table(),
+                    e
+                );
+                return false;
+            }
+        }
+    }
     if Path::new(STATE).is_file() || Path::new(PIDFILE).is_file() || killswitch_table_existe() {
         println!("Se encontraron restos de una sesion anterior. Limpiando antes de iniciar...");
         if !desactivar_proxy(cfg) {
@@ -9028,6 +9585,273 @@ mod tests {
         let mut roles_malos = roles_nft_prueba();
         roles_malos.hotspot_iface = "wlan/0".to_string();
         assert!(construir_spec_killswitch(&roles_malos, "wwan0", "10.221.171.82").is_err());
+    }
+
+    fn registro_propietario_prueba(tabla: &str, token: &str) -> NftOwnership {
+        NftOwnership {
+            schema: NFT_OWNER_SCHEMA,
+            installation_id: "0123456789abcdef0123456789abcdef".to_string(),
+            table: tabla.to_string(),
+            owner_chain: format!("{}{}", NFT_OWNER_CHAIN_PREFIX, token),
+        }
+    }
+
+    fn token_prueba(c: char) -> String {
+        std::iter::repeat(c).take(32).collect()
+    }
+
+    #[test]
+    fn registro_propiedad_parsea_serializa_y_rechaza_invalidos() {
+        let rec = registro_propietario_prueba("p51_proxy_guard", &token_prueba('a'));
+        let texto = serializar_registro_propietario(&rec);
+        let parsed = parse_registro_propietario(&texto).unwrap();
+        assert_eq!(parsed, rec);
+
+        for malo in [
+            "",
+            "schema=2\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=p51_proxy_guard\nowner_chain=pm_owner_0123456789abcdef0123456789abcdef\n",
+            "schema=1\ninstallation_id=XYZ\ntable=p51_proxy_guard\nowner_chain=pm_owner_0123456789abcdef0123456789abcdef\n",
+            "schema=1\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=tabla/mala\nowner_chain=pm_owner_0123456789abcdef0123456789abcdef\n",
+            "schema=1\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=p51_proxy_guard\nowner_chain=otra_0123456789abcdef0123456789abcdef\n",
+            "schema=1\nschema=1\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=p51_proxy_guard\nowner_chain=pm_owner_0123456789abcdef0123456789abcdef\n",
+            "schema=1\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=p51_proxy_guard\nowner_chain=pm_owner_0123456789abcdef0123456789abcdef\nextra=1\n",
+            "schema=1\ninstallation_id=0123456789abcdef0123456789abcdef\ntable=p51_proxy_guard\n",
+        ] {
+            assert!(parse_registro_propietario(malo).is_err(), "acepto {:?}", malo);
+        }
+    }
+
+    #[test]
+    fn registro_propiedad_persistente_es_atomico_y_privado() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("propiedad-persistente");
+        let dir = base.join("etc");
+        let uid = uid_prueba();
+        let rec1 = registro_propietario_prueba("p51_proxy_guard", &token_prueba('a'));
+        let rec2 = registro_propietario_prueba("otra_tabla", &token_prueba('b'));
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
+        guardar_registro_propietario_en(&dir, uid, &rec1).unwrap();
+        let ruta = dir.join(NFT_OWNER_FILE);
+        let meta = fs::symlink_metadata(&ruta).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(
+            fs::symlink_metadata(&dir).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec1.clone()));
+
+        guardar_registro_propietario_en(&dir, uid, &rec2).unwrap();
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec2.clone()));
+        eliminar_registro_propietario_en(&dir, uid).unwrap();
+        assert!(!ruta.exists());
+        eliminar_registro_propietario_en(&dir, uid).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registro_propiedad_rechaza_symlink_permisos_inseguros_y_contenido_invalido() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = dir_temporal_u1a2("propiedad-inseguro");
+        let dir = base.join("etc");
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", &token_prueba('a'));
+
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let victima = base.join("victima");
+        fs::write(&victima, b"no tocar").unwrap();
+        fs::set_permissions(&victima, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&victima, dir.join(NFT_OWNER_FILE)).unwrap();
+        assert!(leer_registro_propietario_en(&dir, uid).is_err());
+        assert!(guardar_registro_propietario_en(&dir, uid, &rec).is_err());
+        assert!(eliminar_registro_propietario_en(&dir, uid).is_err());
+        assert_eq!(fs::read(&victima).unwrap(), b"no tocar");
+        fs::remove_file(dir.join(NFT_OWNER_FILE)).unwrap();
+
+        fs::write(dir.join(NFT_OWNER_FILE), serializar_registro_propietario(&rec)).unwrap();
+        fs::set_permissions(
+            dir.join(NFT_OWNER_FILE),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(leer_registro_propietario_en(&dir, uid).is_err());
+        assert!(guardar_registro_propietario_en(&dir, uid, &rec).is_err());
+        fs::set_permissions(
+            dir.join(NFT_OWNER_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(dir.join(NFT_OWNER_FILE), b"contenido invalido\n").unwrap();
+        assert!(leer_registro_propietario_en(&dir, uid).is_err());
+        assert!(guardar_registro_propietario_en(&dir, uid, &rec).is_err());
+        assert_eq!(
+            fs::read(dir.join(NFT_OWNER_FILE)).unwrap(),
+            b"contenido invalido\n"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn propiedad_tabla_exige_registro_y_marca_para_ser_propia() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        let rec = registro_propietario_prueba(&spec.table, &token_prueba('c'));
+        let rules_marca = generar_reglas_nft_con_marca(&spec, Some(&rec.owner_chain)).unwrap();
+        validar_reglas_killswitch(&rules_marca, &spec).unwrap();
+        assert!(rules_marca.contains(&format!("chain {} {{", rec.owner_chain)));
+
+        assert_eq!(
+            evaluar_propiedad_tabla(
+                &spec.table,
+                true,
+                Ok(Some(&rules_marca)),
+                Ok(Some(rec.clone()))
+            )
+            .unwrap(),
+            PropiedadTabla::Propia(rec.clone())
+        );
+        assert!(matches!(
+            evaluar_propiedad_tabla(&spec.table, true, Ok(Some(&rules_marca)), Ok(None)).unwrap(),
+            PropiedadTabla::Ajena { .. }
+        ));
+        let rules_sin_marca = generar_reglas_nft(&spec);
+        assert!(matches!(
+            evaluar_propiedad_tabla(
+                &spec.table,
+                true,
+                Ok(Some(&rules_sin_marca)),
+                Ok(Some(rec.clone()))
+            )
+            .unwrap(),
+            PropiedadTabla::Ajena { .. }
+        ));
+        let rec_otra = registro_propietario_prueba("otra_tabla", &token_prueba('c'));
+        assert!(matches!(
+            evaluar_propiedad_tabla(
+                &spec.table,
+                true,
+                Ok(Some(&rules_marca)),
+                Ok(Some(rec_otra))
+            )
+            .unwrap(),
+            PropiedadTabla::Ajena { .. }
+        ));
+        assert_eq!(
+            evaluar_propiedad_tabla(
+                &spec.table,
+                false,
+                Ok(None),
+                Ok(Some(rec.clone()))
+            )
+            .unwrap(),
+            PropiedadTabla::Ausente { registro: Some(rec.clone()) }
+        );
+        assert!(evaluar_propiedad_tabla(
+            &spec.table,
+            true,
+            Ok(Some(&rules_marca)),
+            Err("registro malformado".to_string())
+        )
+        .is_err());
+        assert!(generar_reglas_nft_con_marca(&spec, Some("marca-invalida")).is_err());
+    }
+
+    #[test]
+    fn retirada_nft_rechaza_tabla_ajena_sin_ejecutar_delete() {
+        let base = dir_temporal_u1a2("retirada-ajena");
+        let dir = base.join("etc");
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", &token_prueba('d'));
+        guardar_registro_propietario_en(&dir, uid, &rec).unwrap();
+        let mut deletes = 0;
+        let res = aplicar_decision_retirada(
+            "p51_proxy_guard",
+            Ok(PropiedadTabla::Ajena {
+                motivo: "sin registro".to_string(),
+            }),
+            &dir,
+            uid,
+            |_| {
+                deletes += 1;
+                true
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(deletes, 0);
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_some());
+
+        let res = aplicar_decision_retirada(
+            "p51_proxy_guard",
+            Err("registro invalido".to_string()),
+            &dir,
+            uid,
+            |_| {
+                deletes += 1;
+                true
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(deletes, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retirada_nft_solo_elimina_tabla_propia_y_limpia_registro() {
+        let base = dir_temporal_u1a2("retirada-propia");
+        let dir = base.join("etc");
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", &token_prueba('e'));
+        guardar_registro_propietario_en(&dir, uid, &rec).unwrap();
+        let mut eliminada = String::new();
+        aplicar_decision_retirada(
+            "p51_proxy_guard",
+            Ok(PropiedadTabla::Propia(rec.clone())),
+            &dir,
+            uid,
+            |t| {
+                eliminada = t.to_string();
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(eliminada, "p51_proxy_guard");
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
+
+        guardar_registro_propietario_en(&dir, uid, &rec).unwrap();
+        let mut deletes = 0;
+        aplicar_decision_retirada(
+            "p51_proxy_guard",
+            Ok(PropiedadTabla::Ausente {
+                registro: Some(rec.clone()),
+            }),
+            &dir,
+            uid,
+            |_| {
+                deletes += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(deletes, 0);
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_registro_propiedad_solo_borra_si_coincide() {
+        let base = dir_temporal_u1a2("rollback-propiedad");
+        let dir = base.join("etc");
+        let uid = uid_prueba();
+        let rec1 = registro_propietario_prueba("p51_proxy_guard", &token_prueba('f'));
+        let rec2 = registro_propietario_prueba("p51_proxy_guard", &token_prueba('0'));
+        guardar_registro_propietario_en(&dir, uid, &rec2).unwrap();
+        assert!(eliminar_registro_si_coincide(&dir, uid, &rec1).is_err());
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec2.clone()));
+        eliminar_registro_si_coincide(&dir, uid, &rec2).unwrap();
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
+        let _ = fs::remove_dir_all(&base);
     }
 
 }

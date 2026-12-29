@@ -405,23 +405,31 @@ La prueba debe verificar que el tráfico del servidor SOCKS5 sale por la interfa
 
 ## 8. nftables y propiedad de recursos
 
-### 8.1. Problema actual
+### 8.1. Implementación mínima de propiedad (U1A-5)
 
-La implementación actual puede ejecutar:
+La retirada de tablas ya no se basa solo en el nombre. U1A-5 introduce un registro mínimo persistente de propiedad:
 
-```nft
-delete table inet <nombre>
+```text
+/etc/proxy-manager/nft-ownership
 ```
 
-si encuentra una tabla con el nombre configurado.
+- Directorio y archivo propiedad de root, con permisos `0700` y `0600`, validados mediante descriptor (`O_NOFOLLOW`, `fstat`), sin sobrescribir archivos preexistentes inseguros o inválidos.
+- Se actualiza de forma atómica mediante archivo temporal exclusivo + `fsync` + `renameat`.
+- Contiene `schema=1`, `installation_id`, `table` y `owner_chain`.
+- La tabla generada incluye una cadena vacía de marca `pm_owner_<token>` cuyo token aleatorio coincide con el registro.
+- Una tabla solo se considera propia si existen registro válido, coincidencia de nombre de tabla y cadena de marca en `nft list table`.
+- Instalación, activación, desactivación, recuperación y rollback usan esta verificación. Una tabla ajena, un registro ausente/corrupto o una marca ausente no se eliminan ni se reemplazan.
+- Al eliminar una tabla propia se elimina su registro; si falla la creación de la tabla se revierte el registro creado en esa operación.
 
-No comprueba que la tabla pertenezca a Proxy Manager.
+Quedan pendientes para fases posteriores el manifiesto completo `/etc/proxy-manager/manifest.json`, los UUID de perfiles NetworkManager, el journal de operaciones y la migración/adopción explícita de tablas legacy.
 
-Esto puede borrar reglas del usuario u otros programas.
+Si una tabla existe pero no está identificada:
+1. No borrarla.
+2. Inspeccionar su estructura.
+3. Informar del conflicto.
+4. Ofrecer migración explícita cuando corresponda.
 
-Está prohibido conservar ese comportamiento en la arquitectura objetivo.
-
-### 8.2. Mecanismo objetivo
+### 8.2. Mecanismo objetivo completo
 
 Utilizar:
 - Manifiesto propiedad de root.
@@ -438,9 +446,7 @@ Ubicación propuesta:
 
 El manifiesto no debe contener secretos, debe ser propiedad de root con permisos restrictivos y actualizarse atómicamente.
 
-Desde Fase 1 debe existir un registro mínimo de propiedad de la tabla nftables que permita distinguir recursos propios antes del manifiesto completo; no debe contener credenciales.
-
-Debe registrar al menos:
+Además del registro mínimo de propiedad nftables, el manifiesto completo deberá registrar al menos:
 - Versión del esquema.
 - Identificador de instalación.
 - Recursos propios.
@@ -448,14 +454,6 @@ Debe registrar al menos:
 - UUID de perfiles NetworkManager.
 - Estado de migración.
 - Información necesaria para recuperación.
-
-Actualizarlo de forma atómica.
-
-Si una tabla existe pero no está identificada:
-1. No borrarla.
-2. Inspeccionar su estructura.
-3. Informar del conflicto.
-4. Ofrecer migración explícita cuando corresponda.
 
 ### 8.3. owner y persist
 
@@ -480,7 +478,7 @@ U1A-4 corrigió la generación y validación del kill switch para separar roles:
 - Activar hotspot o Ethernet sobre el upstream, o con upstream discrepante/indeterminado, se rechaza antes de ejecutar efectos secundarios (`nmcli`, `sysctl`, nftables o archivos de estado).
 - La tabla se instala cubriendo desde el inicio todas las interfaces configuradas; activar o desactivar modos de compartición no reinstala nftables si la verificación ya es válida.
 
-Quedan pendientes el registro completo de propiedad de tablas nftables, la adopción/migración legacy y un parser semántico genérico de `nft list table`. La validación actual del formato de salida está probada con reglas generadas/mocks; la compatibilidad real del formato entre Arch/CachyOS y Fedora queda pendiente de validación en ambas distribuciones.
+El registro mínimo de propiedad de la tabla nftables está implementado en U1A-5; quedan pendientes el manifiesto completo, la adopción/migración legacy y un parser semántico genérico de `nft list table`. La validación actual del formato de salida está probada con reglas generadas/mocks; la compatibilidad real del formato entre Arch/CachyOS y Fedora queda pendiente de validación en ambas distribuciones.
 
 No declarar activo el kill switch si se han aplicado reglas de clientes sobre el upstream o si falta alguna regla crítica.
 

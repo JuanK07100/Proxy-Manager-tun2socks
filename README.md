@@ -282,6 +282,7 @@ IP del proxy guardada manualmente (opción 5 del CLI, botón "Guardar IP actual"
 - `/run/proxy-manager/proxy-toggle.log` — log de `tun2socks`. El directorio `/run/proxy-manager/` es propiedad de root con permisos `0700`; el archivo se crea con `0600` y se valida antes de leer, truncar o escribir. El archivo legacy `/tmp/proxy-toggle.log` ya no se utiliza ni se elimina automáticamente.
 - `/run/proxy-hotspot-toggle.state` — `ip_forward` previo del hotspot.
 - `/run/proxy-ethernet-toggle.state` — `ip_forward` previo + perfil NM anterior de Ethernet.
+- `/etc/proxy-manager/nft-ownership` — registro mínimo persistente de propiedad de la tabla nftables (`schema=1`, `installation_id`, `table`, `owner_chain`). El directorio `/etc/proxy-manager/` y el archivo son propiedad de root con permisos `0700`/`0600`, se validan antes de leer o escribir y se actualizan atómicamente. La tabla propia incluye una cadena de marca `pm_owner_<token>`; sin registro válido y marca coincidente, Proxy Manager no elimina ni reemplaza la tabla.
 - `/run/lock/proxy-manager.lock` — lock para instancia única.
 
 ---
@@ -574,7 +575,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 - `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
 - `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
-- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. Siguen pendientes la contraseña WPA por argv a `nmcli`, el registro completo de propiedad nftables y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
+- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. U1A-5 añadió el registro mínimo persistente de propiedad nftables (`/etc/proxy-manager/nft-ownership`) y la marca `pm_owner_<token>` en la tabla. Siguen pendientes la contraseña WPA por argv a `nmcli`, el manifiesto completo de recursos y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
 - Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
 - `flock` para instancia única.
 - Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
