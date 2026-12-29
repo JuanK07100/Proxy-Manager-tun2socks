@@ -471,39 +471,16 @@ No introducir estos flags sin una justificación y pruebas específicas.
 
 ## 9. input_guard y roles de interfaces
 
-El código actual genera reglas para hotspot y Ethernet sin excluir correctamente una interfaz que también actúe como upstream.
+U1A-4 corrigió la generación y validación del kill switch para separar roles:
 
-Además, la función de comprobación busca reglas presentes, pero no garantiza su orden relativo.
+- Las reglas de clientes se generan para todas las interfaces configuradas de hotspot y Ethernet, deduplicadas y excluyendo siempre la interfaz upstream. Las redes CIDR se conservan por interfaz; si una misma interfaz aparece con redes incompatibles, la generación se rechaza.
+- `input_guard` y `forward_guard` no incluyen reglas de clientes para el upstream. `output_guard` solo concede al upstream las excepciones SOCKS5 TCP/UDP y DHCPv4, sin heredar excepciones LAN por coincidir con hotspot/Ethernet.
+- La validación comprueba la estructura por cadena, el orden de las reglas por interfaz (incluido `ct state established,related` antes de `ip saddr != <CIDR> drop`), la ausencia de reglas de clientes sobre el upstream y que el upstream registrado en `ProxyState` coincida con la ruta específica al servidor SOCKS5 (`ip -4 route get <proxy_ip>`), no con la ruta por defecto hacia TUN.
+- El estado de protección distingue válido, ausente, degradado por discrepancia de upstream e indeterminado. Una discrepancia o incertidumbre no retira ni reemplaza la tabla existente.
+- Activar hotspot o Ethernet sobre el upstream, o con upstream discrepante/indeterminado, se rechaza antes de ejecutar efectos secundarios (`nmcli`, `sysctl`, nftables o archivos de estado).
+- La tabla se instala cubriendo desde el inicio todas las interfaces configuradas; activar o desactivar modos de compartición no reinstala nftables si la verificación ya es válida.
 
-La generación futura debe separar claramente:
-- Interfaces compartidas activas.
-- Interfaz upstream.
-- Interfaz del túnel.
-- Interfaces inactivas.
-
-La lista de interfaces de clientes debe derivarse de sus roles efectivos:
-
-```text
-interfaces_clientes =
-    interfaces_compartidas_activas - interfaz_upstream
-```
-
-Debe deduplicarse antes de generar reglas.
-
-No aplicar aislamiento de entrada de clientes a la interfaz upstream.
-
-La generación debe contemplar:
-- Solo proxy.
-- Solo hotspot.
-- Solo Ethernet.
-- Hotspot y Ethernet activos (si el modelo de exclusión lo permite).
-- Upstream coincidente con hotspot.
-- Upstream coincidente con Ethernet.
-- Interfaces repetidas.
-- Configuración incompleta.
-- Interfaces inexistentes.
-
-La validación debe comprobar reglas y orden, no solo presencia textual.
+Quedan pendientes el registro completo de propiedad de tablas nftables, la adopción/migración legacy y un parser semántico genérico de `nft list table`. La validación actual del formato de salida está probada con reglas generadas/mocks; la compatibilidad real del formato entre Arch/CachyOS y Fedora queda pendiente de validación en ambas distribuciones.
 
 No declarar activo el kill switch si se han aplicado reglas de clientes sobre el upstream o si falta alguna regla crítica.
 

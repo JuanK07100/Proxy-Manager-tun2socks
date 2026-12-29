@@ -188,6 +188,7 @@ static ETHERNET_ADDRESS_RT: RwLock<String> = RwLock::new(String::new());
 static ETHERNET_NETWORK_RT: RwLock<String> = RwLock::new(String::new());
 static ETHERNET_DHCP_RANGE_RT: RwLock<String> = RwLock::new(String::new());
 static KILLSWITCH_TABLE_RT: RwLock<String> = RwLock::new(String::new());
+static PROXY_PORT_RT: RwLock<u16> = RwLock::new(PROXY_PORT);
 
 fn tun() -> String {
     let g = TUN_RT.read().unwrap();
@@ -307,6 +308,15 @@ fn set_killswitch_table(value: &str) {
 }
 fn reset_killswitch_table() {
     *KILLSWITCH_TABLE_RT.write().unwrap() = DEFAULT_KILLSWITCH_TABLE.to_string();
+}
+
+fn proxy_port_runtime() -> u16 {
+    *PROXY_PORT_RT.read().unwrap()
+}
+fn set_proxy_port_runtime(value: u16) {
+    if value > 0 {
+        *PROXY_PORT_RT.write().unwrap() = value;
+    }
 }
 
 // Gateway IPv4 (con prefijo) derivado de una red CIDR.
@@ -454,6 +464,9 @@ impl Config {
             set_killswitch_table(&self.killswitch_table);
         } else {
             reset_killswitch_table();
+        }
+        if self.proxy_port > 0 {
+            set_proxy_port_runtime(self.proxy_port);
         }
     }
 }
@@ -1708,6 +1721,410 @@ fn killswitch_table_existe() -> bool {
     ok_cmd("nft", &["list", "table", "inet", &killswitch_table()])
 }
 
+// ------------------------- Ruta y estado del upstream -------------------------
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RutaUpstream {
+    iface: String,
+    gw: String,
+}
+
+fn parse_ruta_upstream(salida: &str, tun_dev: &str) -> Result<RutaUpstream, String> {
+    let line = salida
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| "la consulta de ruta no devolvio datos".to_string())?;
+    let dev = token_after(line, "dev")
+        .ok_or_else(|| "la ruta no indica interfaz de salida".to_string())?;
+    if !valid_iface(dev) {
+        return Err(format!("interfaz de salida no valida: '{}'", dev));
+    }
+    if dev == tun_dev {
+        return Err(format!("la ruta utiliza la interfaz del tunel '{}'", tun_dev));
+    }
+    let gw = token_after(line, "via").unwrap_or("").to_string();
+    Ok(RutaUpstream {
+        iface: dev.to_string(),
+        gw,
+    })
+}
+
+fn ruta_upstream_para_ip_con<F>(
+    proxy_ip: &str,
+    tun_dev: &str,
+    mut ejecutar: F,
+) -> Result<RutaUpstream, String>
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    if !validar_ip(proxy_ip) {
+        return Err(format!("IP SOCKS5 no valida: '{}'", proxy_ip));
+    }
+    if !valid_iface(tun_dev) {
+        return Err("interfaz del tunel no valida".to_string());
+    }
+    let salida = ejecutar(&["-4", "route", "get", proxy_ip])
+        .map_err(|e| format!("no se pudo consultar la ruta hacia {}: {}", proxy_ip, e))?;
+    parse_ruta_upstream(&salida, tun_dev)
+}
+
+fn ip_output(args: &[&str]) -> Result<String, String> {
+    let o = Command::new("ip")
+        .args(args)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar ip: {}", e))?;
+    if !o.status.success() {
+        return Err(format!("ip {} fallo", args.join(" ")));
+    }
+    Ok(out_text(o))
+}
+
+fn validar_estado_proxy(st: &ProxyState, tun_dev: &str) -> Result<(), String> {
+    if !validar_ip(&st.ip) {
+        return Err(format!("IP del servidor SOCKS5 invalida en el estado: '{}'", st.ip));
+    }
+    if !valid_iface(&st.upstream_iface) {
+        return Err(format!(
+            "interfaz upstream invalida en el estado: '{}'",
+            st.upstream_iface
+        ));
+    }
+    if st.upstream_iface == tun_dev {
+        return Err(format!(
+            "el upstream registrado coincide con la interfaz del tunel '{}'",
+            tun_dev
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpstreamComprobacion {
+    Coincide,
+    Discrepancia { registrado: String, actual: String },
+    Indeterminado {
+        registrado: Option<String>,
+        motivo: String,
+    },
+}
+
+fn comprobar_upstream_con<F>(
+    estado: Option<&ProxyState>,
+    tun_dev: &str,
+    mut ejecutar: F,
+) -> UpstreamComprobacion
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    let st = match estado {
+        Some(s) => s,
+        None => {
+            return UpstreamComprobacion::Indeterminado {
+                registrado: None,
+                motivo: "estado persistente ausente o incompleto".to_string(),
+            }
+        }
+    };
+    if let Err(e) = validar_estado_proxy(st, tun_dev) {
+        return UpstreamComprobacion::Indeterminado {
+            registrado: Some(st.upstream_iface.clone()),
+            motivo: e,
+        };
+    }
+    match ruta_upstream_para_ip_con(&st.ip, tun_dev, &mut ejecutar) {
+        Ok(ruta) => {
+            if ruta.iface == st.upstream_iface {
+                UpstreamComprobacion::Coincide
+            } else {
+                UpstreamComprobacion::Discrepancia {
+                    registrado: st.upstream_iface.clone(),
+                    actual: ruta.iface,
+                }
+            }
+        }
+        Err(e) => UpstreamComprobacion::Indeterminado {
+            registrado: Some(st.upstream_iface.clone()),
+            motivo: e,
+        },
+    }
+}
+
+fn comprobar_upstream_para_comparticion_con<F>(
+    estado: Option<&ProxyState>,
+    iface_comparticion: &str,
+    tun_dev: &str,
+    mut ejecutar: F,
+) -> Result<String, String>
+where
+    F: FnMut(&[&str]) -> Result<String, String>,
+{
+    if !valid_iface(iface_comparticion) {
+        return Err(format!(
+            "Interfaz de comparticion no valida: '{}'.",
+            iface_comparticion
+        ));
+    }
+    match comprobar_upstream_con(estado, tun_dev, &mut ejecutar) {
+        UpstreamComprobacion::Coincide => {}
+        UpstreamComprobacion::Discrepancia { registrado, actual } => {
+            return Err(format!(
+                "No se compartira: el upstream registrado '{}' no coincide con el actual '{}'.",
+                registrado, actual
+            ));
+        }
+        UpstreamComprobacion::Indeterminado { registrado, motivo } => {
+            return Err(match registrado {
+                Some(r) => format!(
+                    "No se compartira: upstream indeterminado (registrado '{}'): {}.",
+                    r, motivo
+                ),
+                None => format!("No se compartira: upstream indeterminado: {}.", motivo),
+            });
+        }
+    }
+    let registrado = estado
+        .map(|s| s.upstream_iface.as_str())
+        .unwrap_or("");
+    if iface_comparticion == registrado {
+        return Err(format!(
+            "No se puede compartir por '{}': es la interfaz upstream del proxy.",
+            iface_comparticion
+        ));
+    }
+    Ok(registrado.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClienteNft {
+    iface: String,
+    network: String,
+    es_ethernet: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NftRoles {
+    table: String,
+    tun: String,
+    proxy_port: u16,
+    hotspot_iface: String,
+    hotspot_network: String,
+    ethernet_iface: String,
+    ethernet_network: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KillswitchSpec {
+    table: String,
+    tun: String,
+    upstream: String,
+    proxy_ip: String,
+    proxy_port: u16,
+    clientes: Vec<ClienteNft>,
+}
+
+fn construir_clientes_nft(
+    upstream: &str,
+    hot_iface: &str,
+    hot_net: &str,
+    eth_iface: &str,
+    eth_net: &str,
+) -> Result<Vec<ClienteNft>, String> {
+    if !valid_iface(upstream) {
+        return Err("interfaz upstream no valida".to_string());
+    }
+    if !valid_iface(hot_iface) {
+        return Err(format!("interfaz hotspot no valida: '{}'", hot_iface));
+    }
+    if !valid_iface(eth_iface) {
+        return Err(format!("interfaz Ethernet no valida: '{}'", eth_iface));
+    }
+    if !validar_cidr_v4(hot_net) {
+        return Err(format!("red del hotspot no valida: '{}'", hot_net));
+    }
+    if !validar_cidr_v4(eth_net) {
+        return Err(format!("red Ethernet no valida: '{}'", eth_net));
+    }
+
+    let entradas = [
+        (hot_iface, hot_net, false),
+        (eth_iface, eth_net, true),
+    ];
+    let mut clientes: Vec<ClienteNft> = Vec::new();
+    for (iface, net, es_ethernet) in entradas {
+        if iface == upstream {
+            continue;
+        }
+        if let Some(existente) = clientes.iter_mut().find(|c| c.iface == iface) {
+            if existente.network != net {
+                return Err(format!(
+                    "la interfaz '{}' esta configurada con redes incompatibles: {} y {}",
+                    iface, existente.network, net
+                ));
+            }
+            existente.es_ethernet = existente.es_ethernet || es_ethernet;
+        } else {
+            clientes.push(ClienteNft {
+                iface: iface.to_string(),
+                network: net.to_string(),
+                es_ethernet,
+            });
+        }
+    }
+    Ok(clientes)
+}
+
+fn construir_spec_killswitch(
+    roles: &NftRoles,
+    upstream: &str,
+    proxy_ip: &str,
+) -> Result<KillswitchSpec, String> {
+    if !validar_nft_table(&roles.table) {
+        return Err("tabla nftables no valida para el kill switch".to_string());
+    }
+    if !valid_iface(&roles.tun) {
+        return Err("interfaz del tunel no valida".to_string());
+    }
+    if !valid_iface(upstream) {
+        return Err("interfaz upstream no valida".to_string());
+    }
+    if !validar_ip(proxy_ip) {
+        return Err("IP SOCKS5 no valida para el kill switch".to_string());
+    }
+    if roles.proxy_port == 0 {
+        return Err("puerto SOCKS5 no valido para el kill switch".to_string());
+    }
+    let clientes = construir_clientes_nft(
+        upstream,
+        &roles.hotspot_iface,
+        &roles.hotspot_network,
+        &roles.ethernet_iface,
+        &roles.ethernet_network,
+    )?;
+    Ok(KillswitchSpec {
+        table: roles.table.clone(),
+        tun: roles.tun.clone(),
+        upstream: upstream.to_string(),
+        proxy_ip: proxy_ip.to_string(),
+        proxy_port: roles.proxy_port,
+        clientes,
+    })
+}
+
+fn generar_reglas_nft(spec: &KillswitchSpec) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("table inet {} {{\n", spec.table));
+
+    out.push_str("    chain output_guard {\n");
+    out.push_str("        type filter hook output priority -5; policy accept;\n");
+    out.push_str("        oifname \"lo\" counter accept\n");
+    out.push_str("        meta nfproto ipv6 counter drop\n");
+    out.push_str(&format!("        oifname \"{}\" counter accept\n", spec.tun));
+    for c in &spec.clientes {
+        out.push_str(&format!(
+            "        # LAN permitida en la interfaz de clientes {}.\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        oifname \"{}\" ip daddr {} counter accept\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!(
+            "        oifname \"{}\" udp sport 67 udp dport 68 counter accept\n",
+            c.iface
+        ));
+        if c.es_ethernet {
+            out.push_str(&format!(
+                "        oifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
+                c.iface
+            ));
+        }
+    }
+    out.push_str(
+        "        # Unico trafico externo permitido al host: SOCKS5 por el upstream y DHCPv4.\n",
+    );
+    out.push_str(&format!(
+        "        oifname \"{}\" ip daddr {} tcp dport {} counter accept\n",
+        spec.upstream, spec.proxy_ip, spec.proxy_port
+    ));
+    out.push_str(&format!(
+        "        oifname \"{}\" ip daddr {} udp dport {} counter accept\n",
+        spec.upstream, spec.proxy_ip, spec.proxy_port
+    ));
+    out.push_str(&format!(
+        "        oifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
+        spec.upstream
+    ));
+    out.push_str("        counter drop\n");
+    out.push_str("    }\n");
+
+    out.push_str("    chain forward_guard {\n");
+    out.push_str("        type filter hook forward priority -5; policy accept;\n");
+    for c in &spec.clientes {
+        out.push_str(&format!(
+            "        # Clientes en {}: solo IPv4 de {} hacia el tunel.\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" meta nfproto ipv6 counter drop\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" ip saddr != {} counter drop\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" oifname \"{}\" counter accept\n",
+            c.iface, spec.tun
+        ));
+        out.push_str(&format!("        iifname \"{}\" counter drop\n", c.iface));
+    }
+    out.push_str("    }\n");
+
+    out.push_str("    chain input_guard {\n");
+    out.push_str("        type filter hook input priority filter - 5; policy accept;\n");
+    for c in &spec.clientes {
+        out.push_str(&format!(
+            "        # Clientes en {}: aislar servicios del host sin romper DHCP/DNS.\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" meta nfproto ipv6 counter drop\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" udp sport 67 udp dport 68 counter accept\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" ct state established,related counter accept\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" icmp type echo-request counter accept\n",
+            c.iface
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" ip saddr != {} counter drop\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" ip saddr {} udp dport 53 counter accept\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!(
+            "        iifname \"{}\" ip saddr {} tcp dport 53 counter accept\n",
+            c.iface, c.network
+        ));
+        out.push_str(&format!("        iifname \"{}\" counter drop\n", c.iface));
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
+}
+
 fn nft_tokens_sin_contadores(line: &str) -> Vec<&str> {
     let raw: Vec<&str> = line.split_whitespace().collect();
     let mut out = Vec::with_capacity(raw.len());
@@ -1727,94 +2144,437 @@ fn nft_tokens_sin_contadores(line: &str) -> Vec<&str> {
     out
 }
 
-fn nft_regla_presente(rules: &str, esperada: &[&str]) -> bool {
-    if esperada.is_empty() {
+fn extraer_cadena<'a>(rules: &'a str, nombre: &str) -> Option<Vec<&'a str>> {
+    let mut dentro = false;
+    let mut out = Vec::new();
+    for line in rules.lines() {
+        let t = line.trim();
+        if !dentro {
+            if let Some(rest) = t.strip_prefix("chain ") {
+                let head = rest.split('{').next().unwrap_or("").trim();
+                if head == nombre && t.contains('{') {
+                    dentro = true;
+                }
+            }
+        } else if t == "}" {
+            return Some(out);
+        } else if !t.is_empty() {
+            out.push(t);
+        }
+    }
+    None
+}
+
+fn patron_nft(s: &str) -> Vec<String> {
+    s.split_whitespace().map(|t| t.to_string()).collect()
+}
+
+fn linea_coincide_patron(line: &str, patron: &[String]) -> bool {
+    if patron.is_empty() {
         return false;
     }
-    rules.lines().any(|line| {
-        let tokens = nft_tokens_sin_contadores(line);
-        tokens.len() >= esperada.len()
-            && tokens
-                .windows(esperada.len())
-                .any(|ventana| ventana == esperada)
+    let tokens = nft_tokens_sin_contadores(line);
+    tokens.len() >= patron.len()
+        && tokens.windows(patron.len()).any(|w| {
+            w.iter()
+                .zip(patron.iter())
+                .all(|(a, b)| *a == b.as_str())
+        })
+}
+
+fn secuencia_presente(lines: &[&str], patrones: &[Vec<String>]) -> bool {
+    let mut desde = 0;
+    for p in patrones {
+        let mut encontrado = false;
+        for i in desde..lines.len() {
+            if linea_coincide_patron(lines[i], p) {
+                desde = i + 1;
+                encontrado = true;
+                break;
+            }
+        }
+        if !encontrado {
+            return false;
+        }
+    }
+    true
+}
+
+fn dev_de_campo(line: &str, campo: &str) -> Option<String> {
+    let tokens = nft_tokens_sin_contadores(line);
+    tokens.windows(2).find_map(|w| {
+        if w[0] == campo {
+            Some(w[1].trim_matches('"').to_string())
+        } else {
+            None
+        }
     })
 }
 
-fn killswitch_input_guard_ok(rules: &str, dev: &str, net: &str) -> bool {
-    if !rules.contains("chain input_guard") {
-        return false;
+fn patrones_input_cliente(c: &ClienteNft) -> Vec<Vec<String>> {
+    vec![
+        patron_nft(&format!(
+            "iifname \"{}\" meta nfproto ipv6 counter drop",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" udp sport 68 udp dport 67 counter accept",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" udp sport 67 udp dport 68 counter accept",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" ct state established,related counter accept",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" icmp type echo-request counter accept",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" ip saddr != {} counter drop",
+            c.iface, c.network
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" ip saddr {} udp dport 53 counter accept",
+            c.iface, c.network
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" ip saddr {} tcp dport 53 counter accept",
+            c.iface, c.network
+        )),
+        patron_nft(&format!("iifname \"{}\" counter drop", c.iface)),
+    ]
+}
+
+fn patrones_forward_cliente(c: &ClienteNft, tun_dev: &str) -> Vec<Vec<String>> {
+    vec![
+        patron_nft(&format!(
+            "iifname \"{}\" meta nfproto ipv6 counter drop",
+            c.iface
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" ip saddr != {} counter drop",
+            c.iface, c.network
+        )),
+        patron_nft(&format!(
+            "iifname \"{}\" oifname \"{}\" counter accept",
+            c.iface, tun_dev
+        )),
+        patron_nft(&format!("iifname \"{}\" counter drop", c.iface)),
+    ]
+}
+
+fn validar_cadena_clientes(
+    cadena: &[&str],
+    spec: &KillswitchSpec,
+    es_input: bool,
+) -> Result<(), String> {
+    let nombre = if es_input { "input_guard" } else { "forward_guard" };
+    for line in cadena {
+        if let Some(dev) = dev_de_campo(line, "iifname") {
+            if !spec.clientes.iter().any(|c| c.iface == dev) {
+                return Err(format!(
+                    "{} contiene reglas de cliente para la interfaz no cliente '{}'",
+                    nombre, dev
+                ));
+            }
+        }
     }
-    let dev_q = format!("\"{}\"", dev);
-    let d = dev_q.as_str();
-    nft_regla_presente(
-        rules,
-        &["iifname", d, "meta", "nfproto", "ipv6", "counter", "drop"],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname", d, "udp", "sport", "68", "udp", "dport", "67", "counter", "accept",
-        ],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname", d, "ip", "saddr", "!=", net, "counter", "drop",
-        ],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname",
-            d,
-            "icmp",
-            "type",
-            "echo-request",
-            "counter",
-            "accept",
-        ],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname",
-            d,
-            "ct",
-            "state",
-            "established,related",
-            "counter",
-            "accept",
-        ],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname", d, "ip", "saddr", net, "udp", "dport", "53", "counter", "accept",
-        ],
-    ) && nft_regla_presente(
-        rules,
-        &[
-            "iifname", d, "ip", "saddr", net, "tcp", "dport", "53", "counter", "accept",
-        ],
-    ) && nft_regla_presente(rules, &["iifname", d, "counter", "drop"])
+    for c in &spec.clientes {
+        let patrones = if es_input {
+            patrones_input_cliente(c)
+        } else {
+            patrones_forward_cliente(c, &spec.tun)
+        };
+        if !secuencia_presente(cadena, &patrones) {
+            return Err(format!(
+                "{} no contiene las reglas esperadas en orden para '{}'",
+                nombre, c.iface
+            ));
+        }
+        let cuenta = cadena
+            .iter()
+            .filter(|l| dev_de_campo(l, "iifname").as_deref() == Some(c.iface.as_str()))
+            .count();
+        if cuenta != patrones.len() {
+            return Err(format!(
+                "{} tiene reglas inesperadas o duplicadas para '{}'",
+                nombre, c.iface
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn patrones_output_cliente(c: &ClienteNft) -> Vec<Vec<String>> {
+    let mut p = vec![
+        patron_nft(&format!(
+            "oifname \"{}\" ip daddr {} counter accept",
+            c.iface, c.network
+        )),
+        patron_nft(&format!(
+            "oifname \"{}\" udp sport 67 udp dport 68 counter accept",
+            c.iface
+        )),
+    ];
+    if c.es_ethernet {
+        p.push(patron_nft(&format!(
+            "oifname \"{}\" udp sport 68 udp dport 67 counter accept",
+            c.iface
+        )));
+    }
+    p
+}
+
+fn validar_output_guard(cadena: &[&str], spec: &KillswitchSpec) -> Result<(), String> {
+    let mut patrones = vec![
+        patron_nft("oifname \"lo\" counter accept"),
+        patron_nft("meta nfproto ipv6 counter drop"),
+        patron_nft(&format!("oifname \"{}\" counter accept", spec.tun)),
+    ];
+    for c in &spec.clientes {
+        patrones.extend(patrones_output_cliente(c));
+    }
+    patrones.push(patron_nft(&format!(
+        "oifname \"{}\" ip daddr {} tcp dport {} counter accept",
+        spec.upstream, spec.proxy_ip, spec.proxy_port
+    )));
+    patrones.push(patron_nft(&format!(
+        "oifname \"{}\" ip daddr {} udp dport {} counter accept",
+        spec.upstream, spec.proxy_ip, spec.proxy_port
+    )));
+    patrones.push(patron_nft(&format!(
+        "oifname \"{}\" udp sport 68 udp dport 67 counter accept",
+        spec.upstream
+    )));
+    patrones.push(patron_nft("counter drop"));
+
+    if !secuencia_presente(cadena, &patrones) {
+        return Err("output_guard no contiene las reglas esperadas en orden".to_string());
+    }
+    for line in cadena {
+        if let Some(dev) = dev_de_campo(line, "oifname") {
+            let tokens = nft_tokens_sin_contadores(line);
+            if let Some(idx) = tokens.iter().position(|t| *t == "daddr") {
+                let addr = tokens.get(idx + 1).copied().unwrap_or("");
+                if dev == spec.upstream {
+                    if addr != spec.proxy_ip.as_str() {
+                        return Err(format!(
+                            "output_guard concede al upstream '{}' una excepcion LAN no permitida hacia {}",
+                            dev, addr
+                        ));
+                    }
+                } else if !spec
+                    .clientes
+                    .iter()
+                    .any(|c| c.iface == dev && c.network == addr)
+                {
+                    return Err(format!(
+                        "output_guard concede una excepcion LAN inesperada en '{}' hacia {}",
+                        dev, addr
+                    ));
+                }
+            }
+        }
+    }
+    for c in &spec.clientes {
+        let esperado = patrones_output_cliente(c).len();
+        let cuenta = cadena
+            .iter()
+            .filter(|l| dev_de_campo(l, "oifname").as_deref() == Some(c.iface.as_str()))
+            .count();
+        if cuenta != esperado {
+            return Err(format!(
+                "output_guard tiene reglas inesperadas o duplicadas para '{}'",
+                c.iface
+            ));
+        }
+    }
+    let cuenta_upstream = cadena
+        .iter()
+        .filter(|l| dev_de_campo(l, "oifname").as_deref() == Some(spec.upstream.as_str()))
+        .count();
+    if cuenta_upstream != 3 {
+        return Err(format!(
+            "output_guard tiene reglas inesperadas o duplicadas para el upstream '{}'",
+            spec.upstream
+        ));
+    }
+    Ok(())
+}
+
+fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> Result<(), String> {
+    let output = extraer_cadena(rules, "output_guard")
+        .ok_or_else(|| "falta la cadena output_guard".to_string())?;
+    let forward = extraer_cadena(rules, "forward_guard")
+        .ok_or_else(|| "falta la cadena forward_guard".to_string())?;
+    let input = extraer_cadena(rules, "input_guard")
+        .ok_or_else(|| "falta la cadena input_guard".to_string())?;
+    validar_output_guard(&output, spec)?;
+    validar_cadena_clientes(&forward, spec, false)?;
+    validar_cadena_clientes(&input, spec, true)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProteccionEstado {
+    Valido,
+    Ausente,
+    Degradado { registrado: String, actual: String },
+    Indeterminado { motivo: String },
+}
+
+fn describir_proteccion_estado(p: &ProteccionEstado) -> String {
+    match p {
+        ProteccionEstado::Valido => "proteccion valida".to_string(),
+        ProteccionEstado::Ausente => "proteccion ausente".to_string(),
+        ProteccionEstado::Degradado { registrado, actual } => format!(
+            "estado degradado: upstream registrado '{}' distinto del actual '{}'",
+            registrado, actual
+        ),
+        ProteccionEstado::Indeterminado { motivo } => {
+            format!("estado indeterminado: {}", motivo)
+        }
+    }
+}
+
+fn evaluar_proteccion_con(
+    estado: Option<&ProxyState>,
+    tabla_existe: bool,
+    reglas: Option<&str>,
+    upstream_actual: Result<String, String>,
+    roles: &NftRoles,
+) -> ProteccionEstado {
+    let st = match estado {
+        Some(s) => s,
+        None => {
+            return if tabla_existe {
+                ProteccionEstado::Indeterminado {
+                    motivo: "estado persistente ausente o incompleto con tabla existente".to_string(),
+                }
+            } else {
+                ProteccionEstado::Ausente
+            }
+        }
+    };
+    if let Err(e) = validar_estado_proxy(st, &roles.tun) {
+        return ProteccionEstado::Indeterminado { motivo: e };
+    }
+    let actual = match upstream_actual {
+        Ok(a) => a,
+        Err(e) => {
+            return ProteccionEstado::Indeterminado {
+                motivo: format!(
+                    "no se pudo detectar el upstream actual registrado '{}': {}",
+                    st.upstream_iface, e
+                ),
+            }
+        }
+    };
+    if !valid_iface(&actual) {
+        return ProteccionEstado::Indeterminado {
+            motivo: format!("upstream actual no valido: '{}'", actual),
+        };
+    }
+    if actual != st.upstream_iface {
+        return ProteccionEstado::Degradado {
+            registrado: st.upstream_iface.clone(),
+            actual,
+        };
+    }
+    let spec = match construir_spec_killswitch(roles, &st.upstream_iface, &st.ip) {
+        Ok(s) => s,
+        Err(e) => return ProteccionEstado::Indeterminado { motivo: e },
+    };
+    if !tabla_existe {
+        return ProteccionEstado::Ausente;
+    }
+    let rules = match reglas {
+        Some(r) => r,
+        None => {
+            return ProteccionEstado::Indeterminado {
+                motivo: "la tabla existe pero no se pudieron leer sus reglas".to_string(),
+            }
+        }
+    };
+    match validar_reglas_killswitch(rules, &spec) {
+        Ok(()) => ProteccionEstado::Valido,
+        Err(e) => ProteccionEstado::Indeterminado {
+            motivo: format!("la tabla existe pero su contenido no coincide: {}", e),
+        },
+    }
+}
+
+fn roles_nft_actuales(proxy_port: u16) -> NftRoles {
+    NftRoles {
+        table: killswitch_table(),
+        tun: tun(),
+        proxy_port,
+        hotspot_iface: hotspot_iface(),
+        hotspot_network: hotspot_network(),
+        ethernet_iface: ethernet_iface(),
+        ethernet_network: ethernet_network(),
+    }
+}
+
+fn evaluar_proteccion_actual(proxy_port: u16) -> ProteccionEstado {
+    let roles = roles_nft_actuales(proxy_port);
+    let estado = proxy_state_read();
+    let tabla_existe = killswitch_table_existe();
+    let reglas = if tabla_existe {
+        Command::new("nft")
+            .args(["list", "table", "inet", &roles.table])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(out_text)
+    } else {
+        None
+    };
+    let upstream_actual = match estado.as_ref() {
+        Some(st) if validar_estado_proxy(st, &roles.tun).is_ok() => {
+            ruta_upstream_para_ip_con(&st.ip, &roles.tun, ip_output).map(|r| r.iface)
+        }
+        _ => Err("estado persistente ausente o invalido".to_string()),
+    };
+    evaluar_proteccion_con(
+        estado.as_ref(),
+        tabla_existe,
+        reglas.as_deref(),
+        upstream_actual,
+        &roles,
+    )
 }
 
 fn killswitch_activo() -> bool {
-    let table = killswitch_table();
-    let o = Command::new("nft")
-        .args(["list", "table", "inet", &table])
-        .output();
-    let rules = match o {
-        Ok(o) => out_text(o),
-        Err(_) => return false,
-    };
-    let eth = ethernet_iface();
-    let hot = hotspot_iface();
-    let eth_net = ethernet_network();
-    let hot_net = hotspot_network();
-    rules.contains("chain output_guard")
-        && rules.contains("chain forward_guard")
-        && rules.contains("meta nfproto ipv6")
-        && rules.contains(&format!("oifname \"{}\"", tun()))
-        && rules.contains(&format!("iifname \"{}\"", eth))
-        && rules.contains(&eth_net)
-        && killswitch_input_guard_ok(&rules, &hot, &hot_net)
-        && killswitch_input_guard_ok(&rules, &eth, &eth_net)
+    matches!(
+        evaluar_proteccion_actual(proxy_port_runtime()),
+        ProteccionEstado::Valido
+    )
+}
+
+fn aplicar_decision_proteccion<F>(
+    estado: &ProteccionEstado,
+    mut reinstalar: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+{
+    match estado {
+        ProteccionEstado::Valido => Ok(()),
+        ProteccionEstado::Ausente => {
+            if reinstalar() {
+                Ok(())
+            } else {
+                Err("no se pudo reinstalar la proteccion global ausente".to_string())
+            }
+        }
+        ProteccionEstado::Degradado { .. } => Err(describir_proteccion_estado(estado)),
+        ProteccionEstado::Indeterminado { .. } => Err(describir_proteccion_estado(estado)),
+    }
 }
 
 fn imprimir_aislamiento_clientes() {
@@ -2119,138 +2879,60 @@ fn borrar_ip() -> bool {
 }
 
 // ------------------------- Kill switch global -------------------------
-const NFT_TEMPLATE: &str = r##" table inet @TABLE@ {
-     chain output_guard {
-         type filter hook output priority -5; policy accept;
-         oifname "lo" counter accept
-         meta nfproto ipv6 counter drop
-         oifname "@TUN@" counter accept
-
-         # Respuestas/administracion en la LAN del hotspot Wi-Fi.
-         oifname "@HOTSPOT_DEV@" ip daddr @HOTSPOT_NETWORK@ counter accept
-         oifname "@HOTSPOT_DEV@" udp sport 67 udp dport 68 counter accept
-
-         # Respuestas DHCP/DNS y administracion en la LAN Ethernet.
-         oifname "@ETHERNET_DEV@" ip daddr @ETHERNET_NETWORK@ counter accept
-         oifname "@ETHERNET_DEV@" udp sport 67 udp dport 68 counter accept
-         # DHCP cliente, necesario si se restaura el perfil Ethernet normal.
-         oifname "@ETHERNET_DEV@" udp sport 68 udp dport 67 counter accept
-
-         # El unico trafico externo permitido al host es el socket SOCKS5
-         # por su interfaz upstream y la renovacion DHCPv4 de esa interfaz.
-         oifname "@UPSTREAM@" ip daddr @PROXY_IP@ tcp dport @PROXY_PORT@ counter accept
-         oifname "@UPSTREAM@" ip daddr @PROXY_IP@ udp dport @PROXY_PORT@ counter accept
-         oifname "@UPSTREAM@" udp sport 68 udp dport 67 counter accept
-         counter drop
-     }
-     chain forward_guard {
-         type filter hook forward priority -5; policy accept;
-
-         # Clientes del hotspot Wi-Fi: solo IPv4 de la subred esperada hacia tun0.
-         iifname "@HOTSPOT_DEV@" meta nfproto ipv6 counter drop
-         iifname "@HOTSPOT_DEV@" ip saddr != @HOTSPOT_NETWORK@ counter drop
-         iifname "@HOTSPOT_DEV@" oifname "@TUN@" counter accept
-         iifname "@HOTSPOT_DEV@" counter drop
-
-         # Clientes conectados al Askey: solo IPv4 de la LAN hacia tun0.
-         iifname "@ETHERNET_DEV@" meta nfproto ipv6 counter drop
-         iifname "@ETHERNET_DEV@" ip saddr != @ETHERNET_NETWORK@ counter drop
-         iifname "@ETHERNET_DEV@" oifname "@TUN@" counter accept
-         iifname "@ETHERNET_DEV@" counter drop
-     }
-     chain input_guard {
-         type filter hook input priority filter - 5; policy accept;
-
-         # Hotspot Wi-Fi: aislar clientes de servicios del P51 sin romper DHCP/DNS.
-         iifname "@HOTSPOT_DEV@" meta nfproto ipv6 counter drop
-         iifname "@HOTSPOT_DEV@" udp sport 68 udp dport 67 counter accept
-         iifname "@HOTSPOT_DEV@" udp sport 67 udp dport 68 counter accept
-         iifname "@HOTSPOT_DEV@" ct state established,related counter accept
-         iifname "@HOTSPOT_DEV@" icmp type echo-request counter accept
-         iifname "@HOTSPOT_DEV@" ip saddr != @HOTSPOT_NETWORK@ counter drop
-         iifname "@HOTSPOT_DEV@" ip saddr @HOTSPOT_NETWORK@ udp dport 53 counter accept
-         iifname "@HOTSPOT_DEV@" ip saddr @HOTSPOT_NETWORK@ tcp dport 53 counter accept
-         iifname "@HOTSPOT_DEV@" counter drop
-
-         # Ethernet compartido: mismas excepciones para DHCP/DNS/ICMP/establecido.
-         iifname "@ETHERNET_DEV@" meta nfproto ipv6 counter drop
-         iifname "@ETHERNET_DEV@" udp sport 68 udp dport 67 counter accept
-         iifname "@ETHERNET_DEV@" udp sport 67 udp dport 68 counter accept
-         iifname "@ETHERNET_DEV@" ct state established,related counter accept
-         iifname "@ETHERNET_DEV@" icmp type echo-request counter accept
-         iifname "@ETHERNET_DEV@" ip saddr != @ETHERNET_NETWORK@ counter drop
-         iifname "@ETHERNET_DEV@" ip saddr @ETHERNET_NETWORK@ udp dport 53 counter accept
-         iifname "@ETHERNET_DEV@" ip saddr @ETHERNET_NETWORK@ tcp dport 53 counter accept
-         iifname "@ETHERNET_DEV@" counter drop
-     }
- }
-"##;
-
 fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) -> bool {
     if !command_exists("nft") {
         println!("No se encuentra nftables.");
         return false;
     }
-    if !valid_iface(upstream_iface) {
-        println!("Interfaz upstream no valida.");
+    let st = match proxy_state_read() {
+        Some(s) => s,
+        None => {
+            println!("Estado del proxy ausente o incompleto; no se generan reglas nftables.");
+            return false;
+        }
+    };
+    if let Err(e) = validar_estado_proxy(&st, &tun()) {
+        println!("Estado del proxy invalido: {}", e);
         return false;
     }
-    let hot = hotspot_iface();
-    let eth = ethernet_iface();
-    if !valid_iface(&hot) {
-        println!("Interfaz hotspot no valida.");
+    if st.ip != proxy_ip || st.upstream_iface != upstream_iface {
+        println!(
+            "El estado registrado ({} por {}) no coincide con la instalacion solicitada ({} por {}).",
+            st.ip, st.upstream_iface, proxy_ip, upstream_iface
+        );
         return false;
     }
-    if !valid_iface(&eth) {
-        println!("Interfaz Ethernet no valida.");
+    let actual = match ruta_upstream_para_ip_con(&st.ip, &tun(), ip_output) {
+        Ok(r) => r.iface,
+        Err(e) => {
+            println!("No se pudo verificar el upstream actual antes de instalar: {}", e);
+            return false;
+        }
+    };
+    if actual != st.upstream_iface {
+        println!(
+            "Upstream registrado '{}' distinto del actual '{}'; no se generan reglas nuevas.",
+            st.upstream_iface, actual
+        );
         return false;
     }
-    let tun_dev = tun();
-    if !valid_iface(&tun_dev) {
-        println!("Interfaz del tunel no valida.");
-        return false;
-    }
-    let hot_net = hotspot_network();
-    if !validar_cidr_v4(&hot_net) {
-        println!("Red del hotspot no valida para el kill switch.");
-        return false;
-    }
-    let eth_net = ethernet_network();
-    if !validar_cidr_v4(&eth_net) {
-        println!("Red Ethernet no valida para el kill switch.");
-        return false;
-    }
-    let table = killswitch_table();
-    if !validar_nft_table(&table) {
-        println!("Tabla nftables no valida para el kill switch.");
-        return false;
-    }
-    if !validar_ip(proxy_ip) {
-        println!("IP SOCKS5 no valida para el kill switch.");
-        return false;
-    }
-    if proxy_port == 0 {
-        println!("Puerto SOCKS5 no valido para el kill switch.");
-        return false;
-    }
-
-    let mut batch = String::new();
+    let roles = roles_nft_actuales(proxy_port);
+    let spec = match construir_spec_killswitch(&roles, &st.upstream_iface, &st.ip) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("No se pueden generar las reglas nftables: {}", e);
+            return false;
+        }
+    };
     if killswitch_table_existe() {
-        batch.push_str(&format!("delete table inet {}\n", table));
+        println!(
+            "Ya existe la tabla inet {}; no se reemplaza automaticamente sin verificar su contenido.",
+            spec.table
+        );
+        return false;
     }
-    batch.push_str(
-        &NFT_TEMPLATE
-            .replace("@TABLE@", &table)
-            .replace("@TUN@", &tun_dev)
-            .replace("@HOTSPOT_DEV@", &hot)
-            .replace("@HOTSPOT_NETWORK@", &hot_net)
-            .replace("@ETHERNET_DEV@", &eth)
-            .replace("@ETHERNET_NETWORK@", &eth_net)
-            .replace("@UPSTREAM@", upstream_iface)
-            .replace("@PROXY_IP@", proxy_ip)
-            .replace("@PROXY_PORT@", &proxy_port.to_string()),
-    );
 
+    let batch = generar_reglas_nft(&spec);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2279,6 +2961,14 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
     let _ = fs::remove_file(&path);
     if !ok {
         println!("No se pudo instalar el kill switch nftables.");
+        return false;
+    }
+    let estado = evaluar_proteccion_actual(proxy_port);
+    if !matches!(estado, ProteccionEstado::Valido) {
+        println!(
+            "La tabla nftables recien instalada no supera la verificacion: {}",
+            describir_proteccion_estado(&estado)
+        );
         return false;
     }
     true
@@ -2438,18 +3128,23 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 "no soportado (DNS DoT/TCP853)"
             }
         );
-        if !killswitch_activo() {
-            let st = match proxy_state_read() {
-                Some(s) => s,
-                None => {
-                    println!("Estado de proxy incompleto; no se modifica.");
-                    return false;
-                }
-            };
-            println!("Reinstalando la proteccion global que faltaba...");
-            if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
+        let proteccion = evaluar_proteccion_actual(cfg.proxy_port);
+        let st = match proxy_state_read() {
+            Some(s) if validar_estado_proxy(&s, &tun_dev).is_ok() => s,
+            _ => {
+                println!("Estado de proxy incompleto; no se modifica.");
                 return false;
             }
+        };
+        if let Err(e) = aplicar_decision_proteccion(&proteccion, || {
+            println!("Reinstalando la proteccion global que faltaba...");
+            instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port)
+        }) {
+            println!(
+                "No se modifica el kill switch: {}. Se conserva el estado para diagnostico.",
+                e
+            );
+            return false;
         }
         if !ruta_por_tunel() {
             println!("Reparando la ruta IPv4 predeterminada...");
@@ -2494,19 +3189,15 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         return false;
     }
 
-    let route_out = Command::new("ip")
-        .args(["-4", "route", "get"])
-        .arg(&cfg.proxy_ip)
-        .output();
-    let ruta = route_out.map(out_text).unwrap_or_default();
-    let first_line = ruta.lines().next().unwrap_or("");
-    let iface = token_after(first_line, "dev").unwrap_or("").to_string();
-    let gw = token_after(first_line, "via").unwrap_or("").to_string();
-    if iface.is_empty() || iface == tun_dev {
-        println!("No se pudo detectar la interfaz fisica para llegar al SOCKS5.");
-        println!("Ruta: {}", if first_line.is_empty() { "ninguna" } else { first_line });
-        return false;
-    }
+    let ruta_upstream = match ruta_upstream_para_ip_con(&cfg.proxy_ip, &tun_dev, ip_output) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("No se pudo detectar la interfaz fisica para llegar al SOCKS5: {}", e);
+            return false;
+        }
+    };
+    let iface = ruta_upstream.iface;
+    let gw = ruta_upstream.gw;
 
     if !probar_proxy_tcp(cfg) {
         println!(
@@ -3181,17 +3872,30 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
         println!("No se puede activar el hotspot: primero activa y verifica tun2socks.");
         return false;
     }
-    if !killswitch_activo() {
-        let st = match proxy_state_read() {
-            Some(s) => s,
-            None => {
-                println!("No se puede recuperar el estado upstream del proxy.");
-                return false;
-            }
-        };
-        if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
+    let tun_actual = tun();
+    let st = match proxy_state_read() {
+        Some(s) if validar_estado_proxy(&s, &tun_actual).is_ok() => s,
+        _ => {
+            println!("No se puede recuperar el estado upstream del proxy.");
             return false;
         }
+    };
+    let hot_check = hotspot_iface();
+    if let Err(e) =
+        comprobar_upstream_para_comparticion_con(Some(&st), &hot_check, &tun_actual, ip_output)
+    {
+        println!("{}", e);
+        return false;
+    }
+    let proteccion = evaluar_proteccion_actual(cfg.proxy_port);
+    if let Err(e) = aplicar_decision_proteccion(&proteccion, || {
+        instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port)
+    }) {
+        println!(
+            "No se activa el hotspot: {}. Se conserva el kill switch existente.",
+            e
+        );
+        return false;
     }
     if !validar_perfil_hotspot() {
         return false;
@@ -3317,10 +4021,15 @@ fn estado_hotspot() {
     println!("Perfil: {}", conn);
     println!("Interfaz configurada: {}", hot);
     println!("Red esperada: {}", hotspot_network());
-    if killswitch_activo() {
-        println!("Kill switch global: ACTIVADO");
-    } else {
-        println!("Kill switch global: DESACTIVADO");
+    match evaluar_proteccion_actual(proxy_port_runtime()) {
+        ProteccionEstado::Valido => println!("Kill switch global: ACTIVADO"),
+        ProteccionEstado::Ausente => println!("Kill switch global: DESACTIVADO"),
+        ProteccionEstado::Degradado { registrado, actual } => {
+            println!("Kill switch global: DEGRADADO (upstream registrado '{}', actual '{}')", registrado, actual)
+        }
+        ProteccionEstado::Indeterminado { motivo } => {
+            println!("Kill switch global: INDETERMINADO ({})", motivo)
+        }
     }
     print!(
         "{}",
@@ -3424,6 +4133,21 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         println!("Desactiva el hotspot Wi-Fi antes de activar el modo Ethernet.");
         return false;
     }
+    let tun_actual = tun();
+    let st = match proxy_state_read() {
+        Some(s) if validar_estado_proxy(&s, &tun_actual).is_ok() => s,
+        _ => {
+            println!("No se puede recuperar el estado upstream del proxy.");
+            return false;
+        }
+    };
+    let eth_check = ethernet_iface();
+    if let Err(e) =
+        comprobar_upstream_para_comparticion_con(Some(&st), &eth_check, &tun_actual, ip_output)
+    {
+        println!("{}", e);
+        return false;
+    }
     if !validar_perfil_ethernet() {
         return false;
     }
@@ -3432,17 +4156,15 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         println!("Ejecuta la opcion 13 para limpiar y restaurar el estado anterior.");
         return false;
     }
-    if !killswitch_activo() {
-        let st = match proxy_state_read() {
-            Some(s) => s,
-            None => {
-                println!("No se puede recuperar el estado upstream del proxy.");
-                return false;
-            }
-        };
-        if !instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port) {
-            return false;
-        }
+    let proteccion = evaluar_proteccion_actual(cfg.proxy_port);
+    if let Err(e) = aplicar_decision_proteccion(&proteccion, || {
+        instalar_killswitch(&st.upstream_iface, &st.ip, cfg.proxy_port)
+    }) {
+        println!(
+            "No se activa Ethernet: {}. Se conserva el kill switch existente.",
+            e
+        );
+        return false;
     }
 
     if ethernet_activo() {
@@ -3669,12 +4391,26 @@ fn estado_proxy(cfg: &mut Config) {
     println!();
     println!("========== PROTECCION ==========");
     let tun_dev = tun();
-    if killswitch_activo() {
-        println!("Kill switch global: ACTIVADO");
-        println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", tun_dev);
-        println!("Hotspot y Ethernet: solo reenvio IPv4 por {}.", tun_dev);
-    } else {
-        println!("Kill switch global: DESACTIVADO");
+    let proteccion = evaluar_proteccion_actual(cfg.proxy_port);
+    match &proteccion {
+        ProteccionEstado::Valido => {
+            println!("Kill switch global: ACTIVADO");
+            println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", tun_dev);
+            println!("Hotspot y Ethernet: solo reenvio IPv4 por {}; upstream excluido.", tun_dev);
+        }
+        ProteccionEstado::Ausente => println!("Kill switch global: DESACTIVADO"),
+        ProteccionEstado::Degradado { registrado, actual } => {
+            println!(
+                "Kill switch global: DEGRADADO (upstream registrado '{}', actual '{}'); no se retira ni reemplaza.",
+                registrado, actual
+            );
+        }
+        ProteccionEstado::Indeterminado { motivo } => {
+            println!(
+                "Kill switch global: INDETERMINADO ({}); no se retira ni reemplaza.",
+                motivo
+            );
+        }
     }
     let udp_ok = proxy_state_read()
         .map(|s| s.udp_supported == "1")
@@ -7881,4 +8617,417 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+    fn roles_nft_prueba() -> NftRoles {
+        NftRoles {
+            table: "p51_proxy_guard".to_string(),
+            tun: "tun0".to_string(),
+            proxy_port: 1080,
+            hotspot_iface: "wlan0".to_string(),
+            hotspot_network: "10.42.0.0/24".to_string(),
+            ethernet_iface: "eth0".to_string(),
+            ethernet_network: "192.168.1.0/24".to_string(),
+        }
+    }
+
+    fn estado_proxy_prueba(upstream: &str, ip: &str) -> ProxyState {
+        ProxyState {
+            ip: ip.to_string(),
+            upstream_iface: upstream.to_string(),
+            upstream_gw: "192.168.1.1".to_string(),
+            ipv6: "0".to_string(),
+            route_added: "1".to_string(),
+            udp_supported: "1".to_string(),
+        }
+    }
+
+    fn ruta_falsa(dev: &str) -> Result<String, String> {
+        Ok(format!(
+            "10.221.171.82 dev {} via 192.168.1.1 src 192.168.1.2 uid 0\n    cache\n",
+            dev
+        ))
+    }
+
+    fn spec_prueba(upstream: &str, hot: &str, eth: &str) -> KillswitchSpec {
+        let mut roles = roles_nft_prueba();
+        roles.hotspot_iface = hot.to_string();
+        roles.ethernet_iface = eth.to_string();
+        construir_spec_killswitch(&roles, upstream, "10.221.171.82").unwrap()
+    }
+
+    fn contar_subcadena(texto: &str, aguja: &str) -> usize {
+        texto.matches(aguja).count()
+    }
+
+    fn cadena_de(rules: &str, nombre: &str) -> String {
+        let inicio = rules
+            .find(&format!("chain {} {{", nombre))
+            .expect("cadena no encontrada");
+        let resto = &rules[inicio..];
+        let fin = resto.find("\n    }\n").unwrap_or(resto.len());
+        resto[..fin].to_string()
+    }
+
+    #[test]
+    fn nft_hotspot_y_ethernet_distintos_del_upstream_aparecen_una_vez() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        assert_eq!(spec.clientes.len(), 2);
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert_eq!(contar_subcadena(&input, "iifname \"wlan0\""), 9);
+        assert_eq!(contar_subcadena(&input, "iifname \"eth0\""), 9);
+        assert_eq!(contar_subcadena(&forward, "iifname \"wlan0\""), 4);
+        assert_eq!(contar_subcadena(&forward, "iifname \"eth0\""), 4);
+        assert!(!rules.contains("iifname \"wwan0\""));
+        assert!(!rules.contains("iifname \"\""));
+    }
+
+    #[test]
+    fn nft_hotspot_igual_al_upstream_se_excluye_y_ethernet_permanece() {
+        let spec = spec_prueba("wlan0", "wlan0", "eth0");
+        assert_eq!(spec.clientes.len(), 1);
+        assert_eq!(spec.clientes[0].iface, "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert!(!input.contains("iifname \"wlan0\""));
+        assert!(!forward.contains("iifname \"wlan0\""));
+        assert!(input.contains("iifname \"eth0\""));
+        assert!(forward.contains("iifname \"eth0\""));
+        let output = cadena_de(&rules, "output_guard");
+        assert!(!output.contains("oifname \"wlan0\" ip daddr 10.42.0.0/24"));
+        assert!(output.contains("oifname \"wlan0\" ip daddr 10.221.171.82 tcp dport 1080"));
+    }
+
+    #[test]
+    fn nft_ethernet_igual_al_upstream_se_excluye_y_hotspot_permanece() {
+        let spec = spec_prueba("eth0", "wlan0", "eth0");
+        assert_eq!(spec.clientes.len(), 1);
+        assert_eq!(spec.clientes[0].iface, "wlan0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert!(!input.contains("iifname \"eth0\""));
+        assert!(!forward.contains("iifname \"eth0\""));
+        assert!(input.contains("iifname \"wlan0\""));
+        assert!(forward.contains("iifname \"wlan0\""));
+        let output = cadena_de(&rules, "output_guard");
+        assert!(!output.contains("oifname \"eth0\" ip daddr 192.168.1.0/24"));
+    }
+
+    #[test]
+    fn nft_hotspot_y_ethernet_iguales_no_duplican_bloques() {
+        let mut roles = roles_nft_prueba();
+        roles.ethernet_iface = "wlan0".to_string();
+        roles.ethernet_network = "10.42.0.0/24".to_string();
+        let spec = construir_spec_killswitch(&roles, "wwan0", "10.221.171.82").unwrap();
+        assert_eq!(spec.clientes.len(), 1);
+        assert!(spec.clientes[0].es_ethernet);
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert_eq!(contar_subcadena(&input, "iifname \"wlan0\""), 9);
+        assert_eq!(contar_subcadena(&forward, "iifname \"wlan0\""), 4);
+
+        let mut roles2 = roles_nft_prueba();
+        roles2.ethernet_iface = "wlan0".to_string();
+        roles2.ethernet_network = "192.168.1.0/24".to_string();
+        assert!(construir_spec_killswitch(&roles2, "wwan0", "10.221.171.82").is_err());
+    }
+
+    #[test]
+    fn nft_tres_interfaces_iguales_no_generan_reglas_de_clientes() {
+        let spec = spec_prueba("wlan0", "wlan0", "wlan0");
+        assert!(spec.clientes.is_empty());
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        assert!(!rules.contains("iifname"));
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert!(!input.contains("wlan0"));
+        assert!(!forward.contains("wlan0"));
+    }
+
+    #[test]
+    fn upstream_registrado_distinto_del_actual_es_degradado() {
+        let roles = roles_nft_prueba();
+        let st = estado_proxy_prueba("wlp4s0", "10.221.171.82");
+        let spec = construir_spec_killswitch(&roles, "wlp4s0", "10.221.171.82").unwrap();
+        let rules = generar_reglas_nft(&spec);
+        let estado = evaluar_proteccion_con(
+            Some(&st),
+            true,
+            Some(&rules),
+            Ok("wlan0".to_string()),
+            &roles,
+        );
+        assert_eq!(
+            estado,
+            ProteccionEstado::Degradado {
+                registrado: "wlp4s0".to_string(),
+                actual: "wlan0".to_string(),
+            }
+        );
+        let mut llamadas = 0;
+        let res = aplicar_decision_proteccion(&estado, || {
+            llamadas += 1;
+            true
+        });
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("wlp4s0"));
+        assert_eq!(llamadas, 0, "no debe borrar ni reemplazar con discrepancia");
+    }
+
+    #[test]
+    fn upstream_actual_indeterminado_falla_de_forma_segura() {
+        let roles = roles_nft_prueba();
+        let st = estado_proxy_prueba("wlp4s0", "10.221.171.82");
+        let estado = evaluar_proteccion_con(
+            Some(&st),
+            true,
+            Some("tabla existente"),
+            Err("ip route get fallo".to_string()),
+            &roles,
+        );
+        match &estado {
+            ProteccionEstado::Indeterminado { motivo } => {
+                assert!(motivo.contains("wlp4s0"));
+                assert!(motivo.contains("ip route get fallo"));
+            }
+            otro => panic!("esperaba indeterminado, obtenido {:?}", otro),
+        }
+        let mut llamadas = 0;
+        assert!(aplicar_decision_proteccion(&estado, || {
+            llamadas += 1;
+            true
+        })
+        .is_err());
+        assert_eq!(llamadas, 0);
+    }
+
+    #[test]
+    fn upstream_se_detecta_por_ruta_al_socks5_no_por_ruta_por_defecto_tun() {
+        let mut args_vistos: Vec<Vec<String>> = Vec::new();
+        let res = ruta_upstream_para_ip_con("10.221.171.82", "tun0", |args| {
+            args_vistos.push(args.iter().map(|s| s.to_string()).collect());
+            if args.contains(&"1.1.1.1") {
+                ruta_falsa("tun0")
+            } else {
+                ruta_falsa("wlp4s0")
+            }
+        })
+        .unwrap();
+        assert_eq!(res.iface, "wlp4s0");
+        assert_eq!(res.gw, "192.168.1.1");
+        assert_eq!(
+            args_vistos,
+            vec![vec![
+                "-4".to_string(),
+                "route".to_string(),
+                "get".to_string(),
+                "10.221.171.82".to_string()
+            ]]
+        );
+        assert!(!args_vistos[0].iter().any(|a| a == "1.1.1.1"));
+        assert!(parse_ruta_upstream("1.1.1.1 dev tun0 src 198.18.0.1\n", "tun0").is_err());
+    }
+
+    #[test]
+    fn input_guard_exige_established_antes_del_descarte_por_origen() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+
+        let establecido = "iifname \"wlan0\" ct state established,related counter accept";
+        let descarte = "iifname \"wlan0\" ip saddr != 10.42.0.0/24 counter drop";
+        let input = cadena_de(&rules, "input_guard");
+        let pos_est = input.find(establecido).unwrap();
+        let pos_desc = input.find(descarte).unwrap();
+        assert!(pos_est < pos_desc);
+
+        let mut lineas: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
+        let i_est = lineas.iter().position(|l| l.trim() == establecido).unwrap();
+        let i_desc = lineas.iter().rposition(|l| l.trim() == descarte).unwrap();
+        lineas.swap(i_est, i_desc);
+        let alterado = lineas.join("\n");
+        assert!(validar_reglas_killswitch(&alterado, &spec).is_err());
+    }
+
+    #[test]
+    fn forward_guard_valida_orden_de_reglas() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+
+        let saddr = "iifname \"wlan0\" ip saddr != 10.42.0.0/24 counter drop";
+        let aceptar = "iifname \"wlan0\" oifname \"tun0\" counter accept";
+        assert!(rules.find(saddr).unwrap() < rules.find(aceptar).unwrap());
+        let mut lineas: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
+        let i_s = lineas.iter().position(|l| l.trim() == saddr).unwrap();
+        let i_a = lineas.iter().position(|l| l.trim() == aceptar).unwrap();
+        lineas.swap(i_s, i_a);
+        assert!(validar_reglas_killswitch(&lineas.join("\n"), &spec).is_err());
+    }
+
+    #[test]
+    fn upstream_no_aparece_en_reglas_de_clientes_de_cadenas_protegidas() {
+        let spec = spec_prueba("wlan0", "wlan0", "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+        let input = cadena_de(&rules, "input_guard");
+        let forward = cadena_de(&rules, "forward_guard");
+        assert!(!input.contains("wlan0"));
+        assert!(!forward.contains("wlan0"));
+
+        let mut lineas: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
+        let idx = lineas.iter().position(|l| l.trim() == "chain input_guard {").unwrap();
+        lineas.insert(
+            idx + 2,
+            "        iifname \"wlan0\" counter drop".to_string(),
+        );
+        assert!(validar_reglas_killswitch(&lineas.join("\n"), &spec).is_err());
+
+        let mut lineas2: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
+        let idx2 = lineas2.iter().position(|l| l.trim() == "chain output_guard {").unwrap();
+        lineas2.insert(
+            idx2 + 2,
+            "        oifname \"wlan0\" ip daddr 10.42.0.0/24 counter accept".to_string(),
+        );
+        assert!(validar_reglas_killswitch(&lineas2.join("\n"), &spec).is_err());
+    }
+
+    #[test]
+    fn comparticion_sobre_upstream_se_rechaza_antes_de_efectos() {
+        let st = estado_proxy_prueba("wlp4s0", "10.221.171.82");
+        let mut efectos: Vec<&str> = Vec::new();
+        let resultado: Result<(), String> = (|| {
+            comprobar_upstream_para_comparticion_con(
+                Some(&st),
+                "wlp4s0",
+                "tun0",
+                |_| ruta_falsa("wlp4s0"),
+            )?;
+            efectos.push("nmcli connection up");
+            efectos.push("sysctl -w net.ipv4.ip_forward=1");
+            Ok(())
+        })();
+        let err = resultado.unwrap_err();
+        assert!(err.contains("interfaz upstream"));
+        assert!(efectos.is_empty());
+
+        let err = comprobar_upstream_para_comparticion_con(
+            Some(&st),
+            "eth0",
+            "tun0",
+            |_| ruta_falsa("eth0"),
+        )
+        .unwrap_err();
+        assert!(err.contains("wlp4s0"));
+        assert!(err.contains("eth0"));
+
+        let err = comprobar_upstream_para_comparticion_con(
+            Some(&st),
+            "eth0",
+            "tun0",
+            |_| Err("sin ruta".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("indeterminado"));
+
+        // La IP invalida del estado ya se rechaza antes de compartir.
+        let st_malo = estado_proxy_prueba("wlp4s0", "no-es-ip");
+        assert!(comprobar_upstream_para_comparticion_con(
+            Some(&st_malo),
+            "eth0",
+            "tun0",
+            |_| ruta_falsa("wlp4s0")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn nft_no_se_reinstala_si_la_tabla_ya_cubre_las_interfaces() {
+        let roles = roles_nft_prueba();
+        let st = estado_proxy_prueba("wwan0", "10.221.171.82");
+        let spec = construir_spec_killswitch(&roles, "wwan0", "10.221.171.82").unwrap();
+        let rules = generar_reglas_nft(&spec);
+        let estado = evaluar_proteccion_con(
+            Some(&st),
+            true,
+            Some(&rules),
+            Ok("wwan0".to_string()),
+            &roles,
+        );
+        assert_eq!(estado, ProteccionEstado::Valido);
+        let mut instalaciones = 0;
+        aplicar_decision_proteccion(&estado, || {
+            instalaciones += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(instalaciones, 0);
+
+        let ausente = evaluar_proteccion_con(
+            Some(&st),
+            false,
+            None,
+            Ok("wwan0".to_string()),
+            &roles,
+        );
+        assert_eq!(ausente, ProteccionEstado::Ausente);
+        let mut instalaciones = 0;
+        aplicar_decision_proteccion(&ausente, || {
+            instalaciones += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(instalaciones, 1);
+    }
+
+    #[test]
+    fn nft_nombres_invalidos_y_estado_incompleto_fallan_de_forma_segura() {
+        assert!(construir_clientes_nft("wwan0", "wlan/0", "10.42.0.0/24", "eth0", "192.168.1.0/24").is_err());
+        assert!(construir_clientes_nft("wwan 0", "wlan0", "10.42.0.0/24", "eth0", "192.168.1.0/24").is_err());
+        assert!(construir_clientes_nft("wwan0", "wlan0", "no-cidr", "eth0", "192.168.1.0/24").is_err());
+        assert!(construir_clientes_nft("wwan0", "wlan0", "10.42.0.0/24", "eth0", "192.168.1.0/33").is_err());
+
+        let roles = roles_nft_prueba();
+        assert_eq!(
+            evaluar_proteccion_con(None, false, None, Ok("wwan0".to_string()), &roles),
+            ProteccionEstado::Ausente
+        );
+        assert!(matches!(
+            evaluar_proteccion_con(None, true, Some("x"), Ok("wwan0".to_string()), &roles),
+            ProteccionEstado::Indeterminado { .. }
+        ));
+        let st_ip_mala = estado_proxy_prueba("wwan0", "no-ip");
+        assert!(matches!(
+            evaluar_proteccion_con(Some(&st_ip_mala), true, Some("x"), Ok("wwan0".to_string()), &roles),
+            ProteccionEstado::Indeterminado { .. }
+        ));
+        let st_iface_mala = estado_proxy_prueba("wwan/0", "10.221.171.82");
+        assert!(matches!(
+            evaluar_proteccion_con(Some(&st_iface_mala), true, Some("x"), Ok("wwan0".to_string()), &roles),
+            ProteccionEstado::Indeterminado { .. }
+        ));
+        let st_valido = estado_proxy_prueba("wwan0", "10.221.171.82");
+        assert!(matches!(
+            evaluar_proteccion_con(
+                Some(&st_valido),
+                true,
+                Some("contenido ajeno"),
+                Ok("wwan0".to_string()),
+                &roles
+            ),
+            ProteccionEstado::Indeterminado { .. }
+        ));
+        let mut roles_malos = roles_nft_prueba();
+        roles_malos.hotspot_iface = "wlan/0".to_string();
+        assert!(construir_spec_killswitch(&roles_malos, "wwan0", "10.221.171.82").is_err());
+    }
+
 }

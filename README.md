@@ -58,7 +58,7 @@ El diseño es **fail-closed**: si algo falla durante la activación, el sistema 
 - **Kill switch nftables fail-closed** con tres cadenas:
   - `output_guard`: filtra la salida del host.
   - `forward_guard`: filtra el tráfico de los clientes LAN hacia internet.
-  - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas). En la implementación actual, las reglas se aplican a las interfaces configuradas como hotspot/Ethernet aunque alguna coincida con la interfaz upstream (limitación conocida, pendiente de Fase 1).
+  - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas). Las reglas de clientes se generan para todas las interfaces configuradas de hotspot/Ethernet deduplicadas, excluyendo siempre la interfaz upstream.
 - **GUI con eframe/egui 0.37**: 8 pestañas (Panel, Proxy, Hotspot, Ethernet, Herramientas, Registro, Ajustes, Ayuda).
 - **CLI clásico** con menú numerado.
 - **`--doctor` y `--version`**: diagnóstico de solo lectura y versión, útiles para onboarding y soporte.
@@ -365,7 +365,8 @@ Tabla `p51_proxy_guard` (nombre configurable) en `inet`. Tres cadenas con `polic
   6. `ip saddr != @NETWORK@` drop (solo conexiones nuevas no autorizadas)
   7. DNS UDP/TCP 53 desde la subred accept (siempre que el host preste DNS)
   8. `counter drop` final
-- La cadena tiene `policy accept`, pero las reglas anteriores se aplican a las interfaces configuradas como hotspot/Ethernet, incluso si una de ellas coincide con la interfaz upstream. El resto de interfaces no incluidas explícitamente en esas reglas no se filtra. La exclusión del upstream es una limitación conocida pendiente de Fase 1.
+- La cadena tiene `policy accept`; las reglas de clientes se generan para las interfaces configuradas de hotspot/Ethernet que no sean el upstream. Si una interfaz configurada coincide con el upstream, se excluye de `input_guard`, `forward_guard` y de las excepciones LAN de `output_guard`; el upstream conserva solo las excepciones SOCKS5 TCP/UDP y DHCPv4. Las interfaces no incluidas explícitamente no se filtran.
+- La validación comprueba el orden de las reglas por interfaz (incluido `ct state established,related` antes del descarte por origen), la ausencia de reglas de clientes sobre el upstream y la coincidencia entre el upstream registrado en el estado y el obtenido con `ip -4 route get <proxy_ip>`. Una discrepancia o incertidumbre deja el estado como degradado/indeterminado sin retirar ni reemplazar la tabla. La compatibilidad del formato de salida de `nft list table` entre Arch/CachyOS y Fedora queda pendiente de validación real en ambas distribuciones.
 
 ### Estrategia DNS
 
@@ -408,7 +409,7 @@ sudo ./proxy-manager --cli
 Resultado:
 - `tun0` creado, `tun2socks` corriendo, ruta default por `tun0`.
 - `output_guard` bloquea cualquier salida no tunelizada.
-- `input_guard` aplica el aislamiento a las interfaces configuradas como hotspot/Ethernet para proteger los servicios del host (SSH, dnsmasq, etc.) desde la LAN; en la implementación actual, también las aplica si la interfaz coincide con upstream (limitación conocida, pendiente de Fase 1).
+- `input_guard` aplica el aislamiento a las interfaces configuradas como hotspot/Ethernet para proteger los servicios del host (SSH, dnsmasq, etc.) desde la LAN, excluyendo la interfaz upstream.
 - `forward_guard` activo pero sin tráfico (no hay clientes que compartan).
 
 ### Modo 2: Compartir Internet (hotspot / Ethernet)
@@ -562,7 +563,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 ### Aislamiento de clientes LAN
 
-`input_guard` impide que los clientes del hotspot o Ethernet inicien conexiones nuevas contra servicios del host (SSH, `dnsmasq`, `systemd-resolved`, etc.). En la implementación actual, las reglas de `input_guard` se aplican a las interfaces configuradas como hotspot/Ethernet aunque alguna coincida con la interfaz upstream; excluir el upstream está pendiente de Fase 1. Solo se permiten:
+`input_guard` impide que los clientes del hotspot o Ethernet inicien conexiones nuevas contra servicios del host (SSH, `dnsmasq`, `systemd-resolved`, etc.). Las reglas de clientes se aplican a las interfaces configuradas como hotspot/Ethernet excluyendo la interfaz upstream. Solo se permiten:
 
 - DHCP request/response (necesario para que obtengan IP).
 - ICMP echo-request (ping al host para diagnóstico).
@@ -573,7 +574,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 - `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
 - `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
-- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. Siguen pendientes la contraseña WPA por argv a `nmcli`, el aislamiento `input_guard` del upstream y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
+- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. Siguen pendientes la contraseña WPA por argv a `nmcli`, el registro completo de propiedad nftables y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
 - Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
 - `flock` para instancia única.
 - Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
@@ -583,7 +584,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 ### Lo que **no** hace
 
-- No pretende filtrar tráfico entrante desde `lo` ni desde interfaces no compartidas; sin embargo, la implementación actual aplica reglas de `input_guard` a las interfaces configuradas como hotspot/Ethernet, incluida una interfaz que coincida con upstream (limitación conocida, pendiente de Fase 1). No existe actualmente una opción de configuración para desactivar `input_guard`.
+- No pretende filtrar tráfico entrante desde `lo` ni desde interfaces no compartidas; las reglas de `input_guard` se aplican a las interfaces configuradas como hotspot/Ethernet que no sean el upstream. No existe actualmente una opción de configuración para desactivar `input_guard`.
 - No permite iniciar conexiones nuevas desde clientes LAN al host (excepto los casos documentados arriba).
 - No termina sesiones ya establecidas al activar el aislamiento (`ct state established,related` las mantiene).
 - No soporta IPv6 tunelizado (bloqueado globalmente fuera de loopback).
@@ -664,7 +665,7 @@ strip = true
 
 ### Interfaz de red
 
-- **`input_guard` aplica reglas de hotspot a `wlan0` incluso cuando `wlan0` es upstream** (no hotspot activo). El tráfico `established`, DHCP, ICMP y DNS funcionan, pero conexiones nuevas desde el router (`10.221.171.x`) al host están bloqueadas. No existe actualmente una opción de configuración para desactivar `input_guard`; la exclusión de interfaces upstream está pendiente de Fase 1.
+- Si una interfaz configurada como hotspot o Ethernet coincide con el upstream, queda excluida de las reglas de clientes. Activar un modo de compartición sobre la interfaz upstream, o mientras el upstream actual no coincida con el registrado, se rechaza antes de ejecutar `nmcli`, `sysctl` o cambios de nftables.
 - **Se asume que el hardware no puede recibir y emitir Wi-Fi simultáneamente** (no doble banda). Si tu equipo lo soporta, no está aprovechado por el código.
 
 ### GUI
