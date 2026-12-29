@@ -2763,6 +2763,216 @@ fn estado_proxy(cfg: &mut Config) {
     }
 }
 
+// ------------------------- curl seguro -------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CurlConfigOption {
+    Proxy,
+    ProxyUser,
+}
+
+impl CurlConfigOption {
+    fn nombre(self) -> &'static str {
+        match self {
+            CurlConfigOption::Proxy => "proxy",
+            CurlConfigOption::ProxyUser => "proxy-user",
+        }
+    }
+}
+
+// `-q` debe ser siempre el primer argumento para ignorar .curlrc.
+fn comando_curl() -> Command {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-q");
+    cmd
+}
+
+fn args_curl_directos(extra: &[&str]) -> Vec<String> {
+    let mut args = vec!["-q".to_string()];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args
+}
+
+fn escapar_valor_curl_config(valor: &str) -> Result<String, String> {
+    if valor.is_empty() {
+        return Err("El valor de configuracion de curl no puede estar vacio.".to_string());
+    }
+    let mut out = String::with_capacity(valor.len());
+    for c in valor.chars() {
+        if c == '\0' || c == '\r' || c == '\n' || c.is_control() {
+            return Err(
+                "El valor de configuracion de curl contiene caracteres de control no permitidos."
+                    .to_string(),
+            );
+        }
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+fn serializar_curl_config(opciones: &[(CurlConfigOption, &str)]) -> Result<String, String> {
+    let mut out = String::new();
+    for (idx, (opt, valor)) in opciones.iter().enumerate() {
+        if opciones[..idx].iter().any(|(previa, _)| previa == opt) {
+            return Err("Opcion de configuracion de curl duplicada.".to_string());
+        }
+        let escapado = escapar_valor_curl_config(valor)?;
+        out.push_str(opt.nombre());
+        out.push_str(" = \"");
+        out.push_str(&escapado);
+        out.push_str("\"\n");
+    }
+    Ok(out)
+}
+
+fn construir_curl_proxy_config(
+    proxy_ip: &str,
+    proxy_port: u16,
+    usuario: &str,
+    clave: &str,
+) -> Result<String, String> {
+    if !validar_ip(proxy_ip) || proxy_port == 0 {
+        return Err("Proxy no valido para configurar curl.".to_string());
+    }
+    let proxy = format!("socks5h://{}:{}", proxy_ip, proxy_port);
+    if usuario.is_empty() {
+        serializar_curl_config(&[(CurlConfigOption::Proxy, proxy.as_str())])
+    } else {
+        let credenciales = format!("{}:{}", usuario, clave);
+        serializar_curl_config(&[
+            (CurlConfigOption::Proxy, proxy.as_str()),
+            (CurlConfigOption::ProxyUser, credenciales.as_str()),
+        ])
+    }
+}
+
+fn escribir_curl_config_stdin(
+    child: &mut std::process::Child,
+    config: &str,
+) -> io::Result<()> {
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "stdin de curl no disponible")
+    })?;
+    stdin.write_all(config.as_bytes())?;
+    stdin.flush()?;
+    drop(stdin);
+    Ok(())
+}
+
+fn ejecutar_curl_config_stdin(
+    cmd: &mut Command,
+    config: &str,
+) -> io::Result<std::process::ExitStatus> {
+    cmd.stdin(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if escribir_curl_config_stdin(&mut child, config).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "No se pudo enviar la configuracion a curl",
+        ));
+    }
+    child.wait()
+}
+
+fn serializar_solicitud_curl_proxy(
+    proxy_ip: &str,
+    proxy_port: u16,
+    usuario: &str,
+    clave: &str,
+) -> Result<Vec<u8>, String> {
+    if !validar_ip(proxy_ip) || proxy_port == 0 {
+        return Err("Proxy no valido.".to_string());
+    }
+    if usuario.contains('\0') || clave.contains('\0') {
+        return Err("Credenciales no validas.".to_string());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(proxy_ip.as_bytes());
+    out.push(0);
+    out.extend_from_slice(proxy_port.to_string().as_bytes());
+    out.push(0);
+    out.extend_from_slice(usuario.as_bytes());
+    out.push(0);
+    out.extend_from_slice(clave.as_bytes());
+    Ok(out)
+}
+
+fn parsear_solicitud_curl_proxy(
+    texto: &str,
+) -> Result<(String, u16, String, String), String> {
+    let campos: Vec<&str> = texto.split('\0').collect();
+    if campos.len() != 4 {
+        return Err("Solicitud interna invalida.".to_string());
+    }
+    let ip = campos[0].to_string();
+    let puerto: u16 = campos[1]
+        .parse()
+        .map_err(|_| "Puerto de proxy no valido.".to_string())?;
+    if !validar_ip(&ip) || puerto == 0 {
+        return Err("Proxy no valido.".to_string());
+    }
+    Ok((ip, puerto, campos[2].to_string(), campos[3].to_string()))
+}
+
+fn leer_solicitud_curl_proxy_stdin() -> Result<(String, u16, String, String), String> {
+    let mut raw = Vec::new();
+    io::stdin()
+        .read_to_end(&mut raw)
+        .map_err(|_| "No se pudo leer la solicitud interna por stdin.".to_string())?;
+    let texto = String::from_utf8(raw).map_err(|_| "Solicitud interna invalida.".to_string())?;
+    parsear_solicitud_curl_proxy(&texto)
+}
+
+fn ejecutar_curl_ip_publica_proxy(
+    proxy_ip: &str,
+    proxy_port: u16,
+    usuario: &str,
+    clave: &str,
+) -> bool {
+    let config = match construir_curl_proxy_config(proxy_ip, proxy_port, usuario, clave) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    let mut cmd = comando_curl();
+    cmd.args([
+        "--config",
+        "-",
+        "-sS",
+        "--max-time",
+        "12",
+        "https://api.ipify.org",
+    ]);
+    match ejecutar_curl_config_stdin(&mut cmd, &config) {
+        Ok(status) => status.success(),
+        Err(e) => {
+            println!("No se pudo ejecutar curl: {}", e);
+            false
+        }
+    }
+}
+
+fn sha256_archivo(path: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut f = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 // ------------------------- Instalador tun2socks -------------------------
 fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     if buscar_tun2socks(cfg) {
@@ -2828,7 +3038,7 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     match metodo.as_str() {
         "1" => {
             println!("Descargando desde GitHub sin proxy...");
-            let ok = Command::new("curl")
+            let ok = comando_curl()
                 .args(["--fail", "--location", "--show-error", "--retry", "2"])
                 .arg(TUN2SOCKS_URL)
                 .arg("-o")
@@ -2847,19 +3057,33 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
                 println!("No se puede alcanzar {}:{}.", cfg.proxy_ip, cfg.proxy_port);
                 return false;
             }
-            let proxy_url = format!("socks5h://{}:{}", cfg.proxy_ip, cfg.proxy_port);
-            let mut cmd = Command::new("curl");
-            cmd.args(["--fail", "--location", "--show-error", "--retry", "2"])
-                .args(["--proxy", &proxy_url]);
-            if !cfg.proxy_user.is_empty() {
-                cmd.args([
-                    "--proxy-user",
-                    &format!("{}:{}", cfg.proxy_user, cfg.proxy_pass),
-                ]);
-            }
+            let config = match construir_curl_proxy_config(
+                &cfg.proxy_ip,
+                cfg.proxy_port,
+                &cfg.proxy_user,
+                &cfg.proxy_pass,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            let mut cmd = comando_curl();
+            cmd.args([
+                "--config",
+                "-",
+                "--fail",
+                "--location",
+                "--show-error",
+                "--retry",
+                "2",
+            ]);
             cmd.arg(TUN2SOCKS_URL).arg("-o").arg(&zipfile);
             println!("Descargando mediante SOCKS5...");
-            let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+            let ok = ejecutar_curl_config_stdin(&mut cmd, &config)
+                .map(|s| s.success())
+                .unwrap_or(false);
             if !ok {
                 println!("Fallo la descarga mediante SOCKS5.");
                 return false;
@@ -2872,26 +3096,13 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     }
 
     // Verificar SHA-256 del archivo descargado.
-    let mut hasher = Sha256::new();
-    let mut f = match File::open(&zipfile) {
-        Ok(f) => f,
+    let got = match sha256_archivo(&zipfile) {
+        Ok(v) => v,
         Err(e) => {
-            println!("No se pudo abrir el ZIP descargado para calcular SHA-256: {}", e);
+            println!("No se pudo calcular SHA-256 del ZIP descargado: {}", e);
             return false;
         }
     };
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(e) => {
-                println!("Error leyendo el ZIP para calcular SHA-256: {}", e);
-                return false;
-            }
-        }
-    }
-    let got = format!("{:x}", hasher.finalize());
     if !got.eq_ignore_ascii_case(TUN2SOCKS_SHA256) {
         println!("SHA-256 incorrecto. No se instalara el archivo.");
         println!("SHA-256 esperado: {}", TUN2SOCKS_SHA256);
@@ -4572,7 +4783,11 @@ fn run_internal_action(args: &[String]) -> i32 {
                 ("uname", "-m"),
             ] {
                 if command_exists(cmd) {
-                    let out = text_cmd(cmd, &[arg]);
+                    let out = if cmd == "curl" {
+                        text_cmd(cmd, &["-q", arg])
+                    } else {
+                        text_cmd(cmd, &[arg])
+                    };
                     let line = out.lines().next().unwrap_or("").trim();
                     println!("[OK] {}: {}", cmd, line);
                 } else {
@@ -4596,6 +4811,19 @@ fn run_internal_action(args: &[String]) -> i32 {
             }
             0
         }
+        "curl-public-ip-proxy" => match leer_solicitud_curl_proxy_stdin() {
+            Ok((proxy_ip, proxy_port, usuario, clave)) => {
+                if ejecutar_curl_ip_publica_proxy(&proxy_ip, proxy_port, &usuario, &clave) {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(e) => {
+                println!("{}", e);
+                1
+            }
+        },
         "repair-hotspot" => {
             let pwd = args.get(1).map(String::as_str);
             if repair_hotspot_profile(pwd) { 0 } else { 1 }
@@ -4939,4 +5167,555 @@ fn main() {
     cfg.apply_runtime();
     actualizar_proxy(&mut cfg);
     menu(&mut cfg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct MockSocks {
+        port: u16,
+        auth_rx: mpsc::Receiver<(String, String)>,
+        request_rx: mpsc::Receiver<Vec<u8>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockSocks {
+        fn join(&mut self) {
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn leer_exacto(stream: &mut std::net::TcpStream, n: usize) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        stream.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn spawn_mock_socks(
+        expected_user: &str,
+        expected_pass: &str,
+        body: &str,
+        hold_rx: Option<mpsc::Receiver<()>>,
+    ) -> MockSocks {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (auth_tx, auth_rx) = mpsc::channel();
+        let (request_tx, request_rx) = mpsc::channel();
+        let expected_user = expected_user.to_string();
+        let expected_pass = expected_pass.to_string();
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let head = match leer_exacto(&mut stream, 2) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            if head[0] != 5 {
+                return;
+            }
+            let methods = match leer_exacto(&mut stream, head[1] as usize) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            if !methods.contains(&2) {
+                let _ = stream.write_all(&[5, 0xff]);
+                return;
+            }
+            if stream.write_all(&[5, 2]).is_err() {
+                return;
+            }
+            let ver_ulen = match leer_exacto(&mut stream, 2) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            if ver_ulen[0] != 1 {
+                return;
+            }
+            let user = match leer_exacto(&mut stream, ver_ulen[1] as usize) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let plen = match leer_exacto(&mut stream, 1) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let pass = match leer_exacto(&mut stream, plen[0] as usize) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let user_s = String::from_utf8_lossy(&user).into_owned();
+            let pass_s = String::from_utf8_lossy(&pass).into_owned();
+            let _ = auth_tx.send((user_s.clone(), pass_s.clone()));
+            if user_s != expected_user || pass_s != expected_pass {
+                let _ = stream.write_all(&[1, 1]);
+                return;
+            }
+            if stream.write_all(&[1, 0]).is_err() {
+                return;
+            }
+            let req_head = match leer_exacto(&mut stream, 4) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            if req_head[0] != 5 || req_head[1] != 1 {
+                return;
+            }
+            match req_head[3] {
+                1 => {
+                    if leer_exacto(&mut stream, 4 + 2).is_err() {
+                        return;
+                    }
+                }
+                3 => {
+                    let len = match leer_exacto(&mut stream, 1) {
+                        Ok(v) => v[0] as usize,
+                        Err(_) => return,
+                    };
+                    if leer_exacto(&mut stream, len + 2).is_err() {
+                        return;
+                    }
+                }
+                4 => {
+                    if leer_exacto(&mut stream, 16 + 2).is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+            if stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .is_err()
+            {
+                return;
+            }
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = request_tx.send(request);
+            if let Some(rx) = hold_rx {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.as_bytes().len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        MockSocks {
+            port,
+            auth_rx,
+            request_rx,
+            join: Some(handle),
+        }
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let base = Path::new("/tmp/opencode");
+        let _ = fs::create_dir_all(base);
+        let dir = base.join(format!(
+            "proxy-manager-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ejecutar_curl_capturando(
+        config: &str,
+        extra_args: &[&str],
+        env_dir: Option<&Path>,
+    ) -> std::process::Output {
+        let mut cmd = comando_curl();
+        cmd.args(["--config", "-"]);
+        cmd.args(extra_args);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = env_dir {
+            cmd.env("HOME", dir)
+                .env("CURL_HOME", dir)
+                .env("XDG_CONFIG_HOME", dir)
+                .current_dir(dir);
+        }
+        let mut child = cmd.spawn().unwrap();
+        escribir_curl_config_stdin(&mut child, config).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn curl_config_serializa_escapa_y_rechaza_controles() {
+        let config = serializar_curl_config(&[
+            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:1080"),
+            (
+                CurlConfigOption::ProxyUser,
+                "SOCKS_USER_MARKER:p a\"s\\s#;:@ñ",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            config,
+            "proxy = \"socks5h://127.0.0.1:1080\"\nproxy-user = \"SOCKS_USER_MARKER:p a\\\"s\\\\s#;:@ñ\"\n"
+        );
+
+        for bad in ["\0", "\r", "\n", "\t", "\x01", "\x7f"] {
+            let valor = format!("SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER{}", bad);
+            let err = serializar_curl_config(&[(CurlConfigOption::ProxyUser, valor.as_str())])
+                .unwrap_err();
+            assert!(!err.contains("SOCKS_USER_MARKER"));
+            assert!(!err.contains("SOCKS_PASSWORD_MARKER"));
+        }
+
+        let err = serializar_curl_config(&[
+            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:1"),
+            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:2"),
+        ])
+        .unwrap_err();
+        assert!(!err.contains("socks5h"));
+    }
+
+    #[test]
+    fn solicitud_interna_curl_proxy_conserva_campos() {
+        let clave = "SOCKS_PASSWORD_MARKER p\"a\\s#;:@ñ";
+        let payload = serializar_solicitud_curl_proxy(
+            "127.0.0.1",
+            1080,
+            "SOCKS_USER_MARKER",
+            clave,
+        )
+        .unwrap();
+        let texto = String::from_utf8(payload).unwrap();
+        let (ip, puerto, usuario, pass) = parsear_solicitud_curl_proxy(&texto).unwrap();
+        assert_eq!(ip, "127.0.0.1");
+        assert_eq!(puerto, 1080);
+        assert_eq!(usuario, "SOCKS_USER_MARKER");
+        assert_eq!(pass, clave);
+
+        let err = serializar_solicitud_curl_proxy(
+            "127.0.0.1",
+            1080,
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER\0x",
+        )
+        .unwrap_err();
+        assert!(!err.contains("SOCKS_"));
+        let err = parsear_solicitud_curl_proxy("127.0.0.1\0no-es-puerto\0u\0p").unwrap_err();
+        assert!(!err.contains("no-es-puerto"));
+    }
+
+    #[test]
+    fn curl_config_stdin_autentica_y_no_expone_marcadores_en_argv() {
+        if !command_exists("curl") {
+            return;
+        }
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let mut mock = spawn_mock_socks(
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+            "203.0.113.10\n",
+            Some(hold_rx),
+        );
+        let config = construir_curl_proxy_config(
+            "127.0.0.1",
+            mock.port,
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+        )
+        .unwrap();
+        let mut cmd = comando_curl();
+        cmd.args([
+            "--config",
+            "-",
+            "-sS",
+            "--max-time",
+            "5",
+            "http://ip.test/",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        escribir_curl_config_stdin(&mut child, &config).unwrap();
+
+        let (user, pass) = mock
+            .auth_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("curl no envio autenticacion por stdin");
+        assert_eq!(user, "SOCKS_USER_MARKER");
+        assert_eq!(pass, "SOCKS_PASSWORD_MARKER");
+
+        let raw_cmdline = fs::read(format!("/proc/{}/cmdline", pid)).unwrap();
+        let cmdline = String::from_utf8_lossy(&raw_cmdline);
+        let args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
+        assert_eq!(args.get(1), Some(&"-q"));
+        assert!(!cmdline.contains("SOCKS_USER_MARKER"));
+        assert!(!cmdline.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!args.iter().any(|a| *a == "--proxy-user"));
+        assert!(args.contains(&"--config"));
+        assert!(args.contains(&"-"));
+
+        hold_tx.send(()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr: {}", stderr);
+        assert!(stdout.contains("203.0.113.10"));
+        assert!(!stdout.contains("SOCKS_USER_MARKER"));
+        assert!(!stdout.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!stderr.contains("SOCKS_USER_MARKER"));
+        assert!(!stderr.contains("SOCKS_PASSWORD_MARKER"));
+        mock.join();
+    }
+
+    #[test]
+    fn curl_config_stdin_soporta_caracteres_especiales_y_no_imprime_secretos() {
+        if !command_exists("curl") {
+            return;
+        }
+        let user = "SOCKS_USER_MARKER \"q\" \\ #;@ñ";
+        let pass = "SOCKS_PASSWORD_MARKER p\"a\\s#;:@ñ";
+        let mut mock = spawn_mock_socks(user, pass, "198.51.100.7\n", None);
+        let config = construir_curl_proxy_config("127.0.0.1", mock.port, user, pass).unwrap();
+        let out = ejecutar_curl_capturando(
+            &config,
+            &["-sS", "--max-time", "5", "http://ip.test/"],
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr: {}", stderr);
+        assert!(stdout.contains("198.51.100.7"));
+        assert!(!stdout.contains("SOCKS_USER_MARKER"));
+        assert!(!stdout.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!stderr.contains("SOCKS_USER_MARKER"));
+        assert!(!stderr.contains("SOCKS_PASSWORD_MARKER"));
+        let (got_user, got_pass) = mock
+            .auth_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sin autenticacion");
+        assert_eq!(got_user, user);
+        assert_eq!(got_pass, pass);
+        mock.join();
+    }
+
+    #[test]
+    fn curl_ignora_curlrc_con_q() {
+        if !command_exists("curl") {
+            return;
+        }
+        let dir = temp_test_dir("curlrc");
+        let curlrc = "proxy = \"http://127.0.0.1:1\"\nuser-agent = \"CURLRC_MARKER\"\nfail\n";
+        fs::write(dir.join(".curlrc"), curlrc).unwrap();
+        fs::write(dir.join("curlrc"), curlrc).unwrap();
+
+        let mut mock = spawn_mock_socks(
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+            "respuesta-local\n",
+            None,
+        );
+        let config = construir_curl_proxy_config(
+            "127.0.0.1",
+            mock.port,
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+        )
+        .unwrap();
+        let out = ejecutar_curl_capturando(
+            &config,
+            &["-sS", "--max-time", "5", "http://ip.test/"],
+            Some(&dir),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr: {}", stderr);
+        assert!(stdout.contains("respuesta-local"));
+        let request = mock
+            .request_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sin peticion HTTP");
+        let request_text = String::from_utf8_lossy(&request);
+        assert!(!request_text.contains("CURLRC_MARKER"));
+        mock.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_autenticacion_incorrecta_falla_sin_imprimir_secretos() {
+        if !command_exists("curl") {
+            return;
+        }
+        let mut mock = spawn_mock_socks(
+            "SOCKS_USER_MARKER",
+            "clave-correcta-ficticia",
+            "no-debe-llegar\n",
+            None,
+        );
+        let config = construir_curl_proxy_config(
+            "127.0.0.1",
+            mock.port,
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER_INCORRECTA",
+        )
+        .unwrap();
+        let out = ejecutar_curl_capturando(
+            &config,
+            &["-sS", "--max-time", "5", "http://ip.test/"],
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(!stdout.contains("SOCKS_USER_MARKER"));
+        assert!(!stdout.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!stderr.contains("SOCKS_USER_MARKER"));
+        assert!(!stderr.contains("SOCKS_PASSWORD_MARKER"));
+        let (_, got_pass) = mock
+            .auth_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sin intento de autenticacion");
+        assert_eq!(got_pass, "SOCKS_PASSWORD_MARKER_INCORRECTA");
+        mock.join();
+    }
+
+    #[test]
+    fn invocaciones_curl_usan_q_y_no_argv_con_credenciales() {
+        let mut cmd = comando_curl();
+        cmd.arg("--version");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args.first().copied(), Some(std::ffi::OsStr::new("-q")));
+        let directos = args_curl_directos(&["-sS", "http://127.0.0.1/"]);
+        assert_eq!(directos.first().map(String::as_str), Some("-q"));
+
+        let main_src = include_str!("main.rs");
+        let sin_tests = main_src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(sin_tests.matches("Command::new(\"curl\")").count(), 1);
+        assert!(!sin_tests.contains("--proxy-user"));
+        let gui_src = include_str!("gui.rs");
+        assert!(!gui_src.contains("Command::new(\"curl\")"));
+        assert!(!gui_src.contains("--proxy-user"));
+        assert!(!gui_src.contains("format!(\"{}:{}\", self.cfg.proxy_user, self.cfg.proxy_pass)"));
+    }
+
+    #[test]
+    fn sha256_archivo_y_descarga_conservan_comportamiento() {
+        if !command_exists("curl") {
+            return;
+        }
+        let dir = temp_test_dir("sha256");
+        let file = dir.join("abc.bin");
+        fs::write(&file, b"abc").unwrap();
+        let esperado_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_archivo(&file).unwrap(), esperado_abc);
+        fs::write(&file, b"abd").unwrap();
+        assert_ne!(sha256_archivo(&file).unwrap(), esperado_abc);
+
+        let contenido = b"contenido-ficticio-tun2socks";
+        let esperado = format!("{:x}", Sha256::digest(contenido));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = contenido.to_vec();
+        let hilo = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        let directo = dir.join("directo.zip");
+        let url = format!("http://127.0.0.1:{}/asset.zip", port);
+        let status = comando_curl()
+            .args(["--fail", "--location", "--show-error", "--retry", "2"])
+            .arg(&url)
+            .arg("-o")
+            .arg(&directo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        hilo.join().unwrap();
+        assert_eq!(fs::read(&directo).unwrap(), contenido);
+        assert_eq!(sha256_archivo(&directo).unwrap(), esperado);
+
+        let mut mock = spawn_mock_socks(
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+            std::str::from_utf8(contenido).unwrap(),
+            None,
+        );
+        let config = construir_curl_proxy_config(
+            "127.0.0.1",
+            mock.port,
+            "SOCKS_USER_MARKER",
+            "SOCKS_PASSWORD_MARKER",
+        )
+        .unwrap();
+        let proxy_file = dir.join("proxy.zip");
+        let mut cmd = comando_curl();
+        cmd.args([
+            "--config",
+            "-",
+            "--fail",
+            "--location",
+            "--show-error",
+            "--retry",
+            "2",
+            "http://ip.test/asset.zip",
+            "-o",
+        ])
+        .arg(&proxy_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let status = ejecutar_curl_config_stdin(&mut cmd, &config).unwrap();
+        assert!(status.success());
+        mock.join();
+        assert_eq!(fs::read(&proxy_file).unwrap(), contenido);
+        assert_eq!(sha256_archivo(&proxy_file).unwrap(), esperado);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

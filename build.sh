@@ -15,7 +15,7 @@ if ! command -v cargo >/dev/null 2>&1; then
         echo "Falta curl para instalar rustup. Instalalo con: sudo dnf install curl" >&2
         exit 1
     }
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    curl -q --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
         sh -s -- -y --profile minimal --no-modify-path
     export PATH="$HOME/.cargo/bin:$PATH"
 fi

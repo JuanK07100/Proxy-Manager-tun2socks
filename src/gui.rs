@@ -480,6 +480,7 @@ impl ProxyApp {
         title: &str,
         program: String,
         args: Vec<String>,
+        stdin_data: Option<Vec<u8>>,
     ) {
         if self.job_rx.is_some() {
             self.last_msg = format!(
@@ -497,7 +498,37 @@ impl ProxyApp {
         let title_s = title.to_string();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
-            let result = Command::new(&program).args(&args).output();
+            let result = if let Some(data) = stdin_data {
+                let mut cmd = Command::new(&program);
+                cmd.args(&args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            if let Err(e) = stdin.write_all(&data) {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                Err(e)
+                            } else {
+                                drop(stdin);
+                                child.wait_with_output()
+                            }
+                        } else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                "stdin no disponible",
+                            ))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Command::new(&program).args(&args).output()
+            };
             let (success, output) = match result {
                 Ok(o) => {
                     let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -535,7 +566,7 @@ impl ProxyApp {
         let exe = current_exe().to_string_lossy().into_owned();
         let mut args = vec!["--internal-action".to_string(), action.to_string()];
         args.extend(extra_args.iter().map(|s| s.to_string()));
-        self.start_job(ctx, JobKind::Action, title, exe, args);
+        self.start_job(ctx, JobKind::Action, title, exe, args, None);
     }
 
     fn run_tool_internal(
@@ -548,7 +579,21 @@ impl ProxyApp {
         let exe = current_exe().to_string_lossy().into_owned();
         let mut args = vec!["--internal-action".to_string(), action.to_string()];
         args.extend(extra_args.iter().map(|s| s.to_string()));
-        self.start_job(ctx, JobKind::Tool, title, exe, args);
+        self.start_job(ctx, JobKind::Tool, title, exe, args, None);
+    }
+
+    fn run_tool_internal_stdin(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        action: &str,
+        extra_args: &[&str],
+        stdin_data: Vec<u8>,
+    ) {
+        let exe = current_exe().to_string_lossy().into_owned();
+        let mut args = vec!["--internal-action".to_string(), action.to_string()];
+        args.extend(extra_args.iter().map(|s| s.to_string()));
+        self.start_job(ctx, JobKind::Tool, title, exe, args, Some(stdin_data));
     }
 
     fn run_tool(
@@ -564,6 +609,7 @@ impl ProxyApp {
             title,
             program.to_string(),
             args,
+            None,
         );
     }
 
@@ -1679,29 +1725,36 @@ impl ProxyApp {
                         ctx,
                         "IP publica directa",
                         "curl",
-                        vec![
-                            "-sS".into(),
-                            "--max-time".into(),
-                            "8".into(),
-                            "https://api.ipify.org".into(),
-                        ],
+                        args_curl_directos(&[
+                            "-sS",
+                            "--max-time",
+                            "8",
+                            "https://api.ipify.org",
+                        ]),
                     );
                 }
                 if ui.button("IP publica via proxy").clicked() {
                     if self.prepare_edits() {
-                        let mut args = vec![
-                            "-sS".into(),
-                            "--max-time".into(),
-                            "12".into(),
-                            "--socks5-hostname".into(),
-                            format!("{}:{}", self.cfg.proxy_ip, self.cfg.proxy_port),
-                        ];
-                        if !self.cfg.proxy_user.is_empty() {
-                            args.push("--proxy-user".into());
-                            args.push(format!("{}:{}", self.cfg.proxy_user, self.cfg.proxy_pass));
+                        match serializar_solicitud_curl_proxy(
+                            &self.cfg.proxy_ip,
+                            self.cfg.proxy_port,
+                            &self.cfg.proxy_user,
+                            &self.cfg.proxy_pass,
+                        ) {
+                            Ok(solicitud) => {
+                                self.run_tool_internal_stdin(
+                                    ctx,
+                                    "IP publica via proxy",
+                                    "curl-public-ip-proxy",
+                                    &[],
+                                    solicitud,
+                                );
+                            }
+                            Err(e) => {
+                                self.last_msg = e;
+                                self.last_ok = Some(false);
+                            }
                         }
-                        args.push("https://api.ipify.org".into());
-                        self.run_tool(ctx, "IP publica via proxy", "curl", args);
                     }
                 }
                 if ui.button("Descargar URL").clicked() {
@@ -1714,13 +1767,13 @@ impl ProxyApp {
                             ctx,
                             "Descarga HTTP",
                             "curl",
-                            vec![
-                                "-sS".into(),
-                                "-I".into(),
-                                "--max-time".into(),
-                                "10".into(),
-                                url,
-                            ],
+                            args_curl_directos(&[
+                                "-sS",
+                                "-I",
+                                "--max-time",
+                                "10",
+                                url.as_str(),
+                            ]),
                         );
                     }
                 }
