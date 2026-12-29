@@ -20,9 +20,11 @@ use zip::ZipArchive;
 
 mod curl_config;
 mod gui;
+mod pidfile;
 mod tun2socks_yaml;
 
 use curl_config::{serializar_curl_config, CurlConfigOption};
+use pidfile::{parse_pidfile, PidFileInfo};
 use tun2socks_yaml::Tun2socksYaml;
 
 // ========================= CONFIGURACION =========================
@@ -1506,32 +1508,6 @@ fn proc_start_ticks(pid: i32) -> Option<String> {
         return None;
     }
     Some(fields[19].to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PidFileInfo {
-    pid: i32,
-    start_ticks: String,
-    config: Option<String>,
-}
-
-fn parse_pidfile(content: &str) -> Option<PidFileInfo> {
-    let mut it = content.split_whitespace();
-    let pid = it.next()?.parse::<i32>().ok().filter(|p| *p > 0)?;
-    let start_ticks = it.next().unwrap_or("").to_string();
-    let mut config = None;
-    for token in it {
-        let value = token.strip_prefix("config=")?;
-        if config.is_some() || !validar_basename_yaml(value) {
-            return None;
-        }
-        config = Some(value.to_string());
-    }
-    Some(PidFileInfo {
-        pid,
-        start_ticks,
-        config,
-    })
 }
 
 fn leer_pidfile_en(path: &Path) -> Option<PidFileInfo> {
@@ -8856,37 +8832,37 @@ mod tests {
     }
 
     #[test]
-    fn pidfile_parsea_legacy_y_config_sin_romper_formato() {
-        let legacy = parse_pidfile("123 456\n").unwrap();
-        assert_eq!(legacy.pid, 123);
-        assert_eq!(legacy.start_ticks, "456");
-        assert!(legacy.config.is_none());
-
-        let solo_pid = parse_pidfile("123\n").unwrap();
-        assert_eq!(solo_pid.pid, 123);
-        assert_eq!(solo_pid.start_ticks, "");
-        assert!(solo_pid.config.is_none());
-
-        let nuevo =
-            parse_pidfile("123 456 config=proxy-manager-123-1-0.yaml\n").unwrap();
-        assert_eq!(nuevo.pid, 123);
-        assert_eq!(nuevo.start_ticks, "456");
-        assert_eq!(
-            nuevo.config.as_deref(),
-            Some("proxy-manager-123-1-0.yaml")
-        );
-
-        for malo in [
-            "0 456\n",
-            "abc 456\n",
-            "123 456 config=../x.yaml\n",
-            "123 456 config=/run/proxy-manager/proxy-manager-1.yaml\n",
-            "123 456 config=proxy-manager-1.yaml extra\n",
-            "123 456 config=proxy-manager-1.yaml config=proxy-manager-2.yaml\n",
-            "123 456 foo=bar\n",
+    fn validar_basename_yaml_pidfile_equivalente_a_validador_global() {
+        for caso in [
+            "",
+            "proxy-manager-123-1-0.yaml",
+            "proxy-manager-1.yaml",
+            "proxy-manager-../1.yaml",
+            "../proxy-manager-1.yaml",
+            "/run/proxy-manager/proxy-manager-1.yaml",
+            "proxy-manager-1.yaml/../x",
+            "proxy-manager-1.yaml/2",
+            "proxy-manager-1.yaml\n",
+            "otro.yaml",
+            "proxy-manager-1.yml",
+            "proxy-manager-1.txt",
+            "proxy-manager-1.yaml ",
+            "proxy-manager-ñ.yaml",
+            ".yaml",
+            "proxy-manager-.yaml",
         ] {
-            assert!(parse_pidfile(malo).is_none(), "acepto {:?}", malo);
+            assert_eq!(
+                validar_basename_yaml(caso),
+                pidfile::validar_basename_yaml_pidfile(caso),
+                "divergencia para {:?}",
+                caso
+            );
         }
+        let largo = format!("proxy-manager-{}.yaml", "a".repeat(240));
+        assert_eq!(
+            validar_basename_yaml(&largo),
+            pidfile::validar_basename_yaml_pidfile(&largo)
+        );
     }
 
     #[test]
