@@ -18,7 +18,10 @@ use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
+mod curl_config;
 mod gui;
+
+use curl_config::{serializar_curl_config, CurlConfigOption};
 
 // ========================= CONFIGURACION =========================
 const DEFAULT_PROXY_IP: &str = "10.221.171.82";
@@ -5634,21 +5637,6 @@ fn estado_proxy(cfg: &mut Config) {
 }
 
 // ------------------------- curl seguro -------------------------
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CurlConfigOption {
-    Proxy,
-    ProxyUser,
-}
-
-impl CurlConfigOption {
-    fn nombre(self) -> &'static str {
-        match self {
-            CurlConfigOption::Proxy => "proxy",
-            CurlConfigOption::ProxyUser => "proxy-user",
-        }
-    }
-}
-
 // `-q` debe ser siempre el primer argumento para ignorar .curlrc.
 fn comando_curl() -> Command {
     let mut cmd = Command::new("curl");
@@ -5660,42 +5648,6 @@ fn args_curl_directos(extra: &[&str]) -> Vec<String> {
     let mut args = vec!["-q".to_string()];
     args.extend(extra.iter().map(|s| s.to_string()));
     args
-}
-
-fn escapar_valor_curl_config(valor: &str) -> Result<String, String> {
-    if valor.is_empty() {
-        return Err("El valor de configuracion de curl no puede estar vacio.".to_string());
-    }
-    let mut out = String::with_capacity(valor.len());
-    for c in valor.chars() {
-        if c == '\0' || c == '\r' || c == '\n' || c.is_control() {
-            return Err(
-                "El valor de configuracion de curl contiene caracteres de control no permitidos."
-                    .to_string(),
-            );
-        }
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            _ => out.push(c),
-        }
-    }
-    Ok(out)
-}
-
-fn serializar_curl_config(opciones: &[(CurlConfigOption, &str)]) -> Result<String, String> {
-    let mut out = String::new();
-    for (idx, (opt, valor)) in opciones.iter().enumerate() {
-        if opciones[..idx].iter().any(|(previa, _)| previa == opt) {
-            return Err("Opcion de configuracion de curl duplicada.".to_string());
-        }
-        let escapado = escapar_valor_curl_config(valor)?;
-        out.push_str(opt.nombre());
-        out.push_str(" = \"");
-        out.push_str(&escapado);
-        out.push_str("\"\n");
-    }
-    Ok(out)
 }
 
 fn construir_curl_proxy_config(
@@ -8241,37 +8193,6 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         escribir_curl_config_stdin(&mut child, config).unwrap();
         child.wait_with_output().unwrap()
-    }
-
-    #[test]
-    fn curl_config_serializa_escapa_y_rechaza_controles() {
-        let config = serializar_curl_config(&[
-            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:1080"),
-            (
-                CurlConfigOption::ProxyUser,
-                "SOCKS_USER_MARKER:p a\"s\\s#;:@ñ",
-            ),
-        ])
-        .unwrap();
-        assert_eq!(
-            config,
-            "proxy = \"socks5h://127.0.0.1:1080\"\nproxy-user = \"SOCKS_USER_MARKER:p a\\\"s\\\\s#;:@ñ\"\n"
-        );
-
-        for bad in ["\0", "\r", "\n", "\t", "\x01", "\x7f"] {
-            let valor = format!("SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER{}", bad);
-            let err = serializar_curl_config(&[(CurlConfigOption::ProxyUser, valor.as_str())])
-                .unwrap_err();
-            assert!(!err.contains("SOCKS_USER_MARKER"));
-            assert!(!err.contains("SOCKS_PASSWORD_MARKER"));
-        }
-
-        let err = serializar_curl_config(&[
-            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:1"),
-            (CurlConfigOption::Proxy, "socks5h://127.0.0.1:2"),
-        ])
-        .unwrap_err();
-        assert!(!err.contains("socks5h"));
     }
 
     #[test]
