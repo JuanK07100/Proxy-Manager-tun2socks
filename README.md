@@ -1,1 +1,714 @@
-# Proxy-Manager-tun2socks
+![Rust](https://img.shields.io/badge/rust-stable-orange)
+![Platform](https://img.shields.io/badge/platform-linux%20x86__64-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+
+# Proxy Manager
+
+Gestor unificado de proxy SOCKS5 con `tun2socks`, kill switch de `nftables` y compartición de Internet por hotspot Wi-Fi o Ethernet.
+
+Pensado para escenarios donde un teléfono expone un proxy SOCKS5 (VPN, tethering) y el PC Linux necesita:
+
+- navegar a través de ese proxy con el **kill switch activado** (fail-closed),
+- o **compartir Internet** con dispositivos que no soportan SOCKS5 (Smart TV, etc.) usando el PC como gateway.
+
+Incluye GUI (eframe/egui) y CLI. Detecta automáticamente el soporte `UDP ASSOCIATE` del proxy y elige la estrategia DNS óptima (UDP nativo o DoT).
+
+---
+
+## Tabla de contenidos
+
+- [Qué hace](#qué-hace)
+- [Características](#características)
+- [Requisitos](#requisitos)
+- [Instalación](#instalación)
+- [Uso](#uso)
+- [Configuración](#configuración)
+- [Cómo funciona](#cómo-funciona)
+- [Modos de uso](#modos-de-uso)
+- [Diagnóstico y resolución de problemas](#diagnóstico-y-resolución-de-problemas)
+- [Seguridad](#seguridad)
+- [Compilar desde fuente](#compilar-desde-fuente)
+- [Limitaciones conocidas](#limitaciones-conocidas)
+- [Estructura del proyecto](#estructura-del-proyecto)
+- [Licencia](#licencia)
+
+---
+
+## Qué hace
+
+`proxy-manager` envuelve el tráfico del sistema a través de un proxy SOCKS5 usando un túnel virtual (`tun0`) gestionado por `tun2socks`. Mientras está activo:
+
+- Todo el tráfico del host sale por `tun0` → `tun2socks` → `SOCKS5` → internet.
+- Un **kill switch nftables** instalado antes de tocar las rutas garantiza que no haya fugas si el túnel cae.
+- Opcionalmente, el host actúa como **gateway** para otros dispositivos: hotspot Wi-Fi y/o Ethernet compartida.
+
+El diseño es **fail-closed**: si algo falla durante la activación, el sistema vuelve al estado anterior o queda sin conectividad (nunca expuesto sin tunelizar).
+
+---
+
+## Características
+
+- **Autodetección de interfaces**: encuentra la interfaz Ethernet física y la Wi-Fi, con override manual desde la GUI o config.
+- **11 parámetros de red configurables**: nombre del túnel, dirección, métrica, SSID del hotspot, subredes, rango DHCP, tabla nftables, etc.
+- **Detección automática de UDP ASSOCIATE**: sondea el proxy SOCKS5 al activar y decide:
+  - Si el proxy soporta UDP → DNS por UDP/53 nativo (sin DoT, más rápido).
+  - Si no soporta UDP → DNS over TLS (TCP/853) para evitar los timeouts de 5 s del fallback TCP/53 de `systemd-resolved`.
+- **Kill switch nftables fail-closed** con tres cadenas:
+  - `output_guard`: filtra la salida del host.
+  - `forward_guard`: filtra el tráfico de los clientes LAN hacia internet.
+  - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas).
+- **GUI con eframe/egui 0.37**: 8 pestañas (Panel, Proxy, Hotspot, Ethernet, Herramientas, Registro, Ajustes, Ayuda).
+- **CLI clásico** con menú numerado.
+- **`--doctor` y `--version`**: diagnóstico de solo lectura y versión, útiles para onboarding y soporte.
+- **IPv6 bloqueado fuera de loopback** mientras el proxy esté activo (diseño actual: solo IPv4 tunelizado).
+
+---
+
+## Requisitos
+
+### Sistema operativo
+
+- **Linux x86_64** con `systemd`. Probado en CachyOS/Arch y compatible con Fedora.
+- No es portable a Windows, macOS ni ARM en el binario publicado (se necesitaría recompilar).
+
+### Dependencias del sistema
+
+| Herramienta | Paquete en Arch | Paquete en Fedora | Necesaria para |
+|---|---|---|---|
+| `ip` | `iproute2` | `iproute` | rutas, interfaces, túnel |
+| `nmcli` | `NetworkManager` | `NetworkManager` | perfiles hotspot/Ethernet |
+| `nft` | `nftables` | `nftables` | kill switch |
+| `sysctl` | `procps-ng` | `procps-ng` | `ip_forward` |
+| `resolvectl` | `systemd` | `systemd` | DNS del túnel |
+| `curl` | `curl` | `curl` | solo si hay que instalar `tun2socks` |
+| `iw` | `iw` | `iw` | listar clientes Wi-Fi (opcional) |
+
+### Servicios del sistema
+
+- `systemd-resolved` activo (para `resolvectl` y DNS del túnel).
+- `NetworkManager` activo (para perfiles hotspot/Ethernet).
+
+### `tun2socks`
+
+Se puede instalar desde la propia aplicación (opción 11 del CLI o botón en la pestaña Proxy de la GUI), que descarga la versión oficial `v2.7.0` y verifica su SHA-256. También puedes instalarlo manualmente:
+
+```bash
+sudo curl -L -o /tmp/tun2socks.zip \
+  https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-linux-amd64.zip
+unzip -p /tmp/tun2socks.zip tun2socks-linux-amd64 | sudo tee /usr/local/bin/tun2socks >/dev/null
+sudo chmod 0755 /usr/local/bin/tun2socks
+```
+
+---
+
+## Instalación
+
+### Desde release (recomendado)
+
+1. Descarga `proxy-manager-linux-x86_64.tar.gz` desde la página de **Releases** del repositorio.
+2. Extrae y ejecuta:
+
+```bash
+tar -xzf proxy-manager-linux-x86_64.tar.gz
+sudo ./proxy-manager
+```
+
+La primera vez, instala `tun2socks` desde la propia app:
+- GUI: pestaña **Proxy** → **Descargar e instalar tun2socks**.
+- CLI: `sudo ./proxy-manager --cli` → opción **11**.
+
+### Compilar desde fuente
+
+Ver [Compilar desde fuente](#compilar-desde-fuente).
+
+---
+
+## Uso
+
+### GUI (recomendado)
+
+```bash
+sudo ./proxy-manager
+```
+
+Requiere root para manipular rutas, nftables, NetworkManager y `tun2socks`.
+
+Si arrancas sin root desde una terminal, la app se re-eleva automáticamente mediante `sudo` o `pkexec`. También intenta recuperar las variables de entorno gráficas del usuario original (`WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`) para que la GUI funcione bajo `sudo`.
+
+Pestañas principales:
+
+- **Panel principal**: estado general, salud de la protección, resumen de hotspot y Ethernet.
+- **Proxy SOCKS5**: IP, puerto, usuario, contraseña, IP guardada, instalador de `tun2socks`, botones de activar/desactivar/verificar.
+- **Hotspot Wi-Fi**: estado, perfil NetworkManager, clientes conectados, concesiones DHCP.
+- **Ethernet / Askey**: estado, perfil, activación de compartición, concesiones DHCP.
+- **Herramientas**: pruebas de conectividad, IP pública, inspección del sistema (rutas, reglas nftables, puertos, ARP).
+- **Registro y actividad**: historial de acciones + log de `tun2socks`.
+- **Ajustes**: configuración del proxy, configuración de red avanzada (los 11 parámetros), rutas y archivos.
+- **Ayuda / Acerca de**: flujo recomendado, notas de seguridad, modo terminal.
+
+### CLI
+
+```bash
+sudo ./proxy-manager --cli
+```
+
+Menú numerado clásico:
+
+```
+1) Activar proxy (kill switch global)
+2) Desactivar proxy y restaurar red normal
+3) Consultar estado completo
+4) Cambiar IP del proxy
+5) Guardar IP actual
+6) Cargar IP guardada
+7) Eliminar IP guardada
+8) Activar hotspot Wi-Fi (requiere proxy activo)
+9) Desactivar hotspot Wi-Fi
+10) Consultar estado del hotspot/clientes
+11) Descargar / instalar tun2socks
+12) Activar comparticion Ethernet (Askey)
+13) Desactivar comparticion Ethernet
+14) Consultar estado Ethernet/clientes
+0) Salir
+```
+
+### Subcomandos de diagnóstico
+
+```bash
+./proxy-manager --version
+```
+Muestra la versión de `proxy-manager` y de `tun2socks` (si está instalado). **Siempre devuelve exit 0** aunque `tun2socks` no esté.
+
+```bash
+./proxy-manager --doctor
+```
+Diagnóstico completo de solo lectura (no requiere root):
+
+- Versión, OS, arquitectura, kernel.
+- Dependencias disponibles / ausentes.
+- Servicios del sistema.
+- Capacidades del kernel (`/dev/net/tun`, `nf_tables`, `nft_reject`).
+- `tun2socks` (instalado, versión, ruta).
+- Archivos de configuración y estado.
+- Interfaces detectadas (entrada, Ethernet, hotspot).
+- Firewall externo (UFW, firewalld) como advertencia.
+- Diagnóstico por modo (proxy local vs compartir).
+- Recomendaciones de instalación según distro (`pacman`/`dnf`/`apt-get`).
+
+Exit 0 si todo lo crítico está OK; exit 1 si falta algo crítico.
+
+### Acciones internas (usadas por la GUI)
+
+```bash
+./proxy-manager --internal-action <action> [args...]
+```
+
+Pensado para ser invocado por la GUI como subproceso. No está diseñado para uso interactivo directo, aunque es útil para scripting y debugging:
+
+- `probe-tcp <host> <port>` — prueba TCP contra un host:puerto.
+- `probe-udp <host> <port>` — prueba `UDP ASSOCIATE` contra un SOCKS5.
+- `check-system` — comprueba dependencias.
+- `doctor` — igual que `--doctor`.
+- `activate-proxy`, `deactivate-proxy`, `save-ip`, `load-ip`, `delete-ip`.
+- `activate-hotspot`, `deactivate-hotspot`, `validate-hotspot`, `repair-hotspot`.
+- `activate-ethernet`, `deactivate-ethernet`, `validate-ethernet`, `repair-ethernet`.
+- `install-tun2socks <method>` — método `1` (directo) o `2` (vía SOCKS5).
+
+---
+
+## Configuración
+
+### `/etc/proxy-manager.conf`
+
+Archivo principal de configuración, permisos `0600`, propietario `root:root`. Formato `clave=valor`, una por línea.
+
+| Clave | Default | Descripción |
+|---|---|---|
+| `proxy_ip` | `10.221.171.82` | IP del servidor SOCKS5 |
+| `proxy_port` | `1080` | Puerto del servidor SOCKS5 |
+| `proxy_user` | *(vacío)* | Usuario SOCKS5 (percent-encoded) |
+| `proxy_pass` | *(vacío)* | Contraseña SOCKS5 (percent-encoded) |
+| `ethernet_iface` | *(vacío = autodetectar)* | Interfaz Ethernet para compartir |
+| `hotspot_iface` | *(vacío = autodetectar)* | Interfaz Wi-Fi para hotspot |
+| `tun` | `tun0` | Nombre del dispositivo `tun` |
+| `tun_address` | `198.18.0.1/15` | Dirección CIDR del túnel |
+| `metric` | `1` | Métrica de la ruta por defecto del túnel |
+| `hotspot_ssid` | `P51-Proxy` | SSID de la red Wi-Fi creada |
+| `hotspot_network` | `10.42.0.0/24` | Subred del hotspot |
+| `hotspot_conn` | `Proxy-Hotspot` | Nombre del perfil NetworkManager |
+| `ethernet_conn` | `Proxy-Ethernet` | Nombre del perfil NetworkManager |
+| `ethernet_address` | `192.168.1.2/24` | IP/CIDR del host en Ethernet compartida |
+| `ethernet_network` | `192.168.1.0/24` | Subred de Ethernet compartida |
+| `ethernet_dhcp_range` | `192.168.1.117,192.168.1.254` | Rango DHCP para clientes Ethernet |
+| `killswitch_table` | `p51_proxy_guard` | Nombre de la tabla nftables |
+
+Una clave ausente o con valor inválido → se usa el default con aviso por `stderr`.
+
+### `/run/proxy-toggle.state`
+
+Archivo de estado volátil (se borra al reiniciar). Formato de **6 campos** separados por espacios:
+
+```
+<ip> <iface> <gw_o_-> <ipv6_flag> <route_added_flag> <udp_supported_flag>
+```
+
+Ejemplo:
+
+```
+10.88.192.200 wlan0 - 0 1 1
+```
+
+Significado:
+
+- `ip`: IP del proxy que estaba activo.
+- `iface`: interfaz upstream detectada por `ip -4 route get <ip>`.
+- `gw_o_-`: gateway upstream o `-` si no aplica.
+- `ipv6_flag`: `1` si había ruta IPv6 default al activar.
+- `route_added_flag`: `1` si se añadió una ruta `/32` al proxy.
+- `udp_supported_flag`: `1` si `probar_proxy_udp()` detectó soporte `UDP ASSOCIATE`.
+
+Compatibilidad: un archivo con **5 campos** (formato antiguo) se acepta; el 6º campo se asume `"0"` (conservador → DoT).
+
+### `/etc/proxy-toggle-ip`
+
+IP del proxy guardada manualmente (opción 5 del CLI, botón "Guardar IP actual" en GUI). Permisos `0600`.
+
+### Otros archivos de estado
+
+- `/run/proxy-toggle.pid` — PID y start_ticks de `tun2socks` (para detectar reutilización de PID).
+- `/tmp/proxy-toggle.log` — log de `tun2socks`.
+- `/run/proxy-hotspot-toggle.state` — `ip_forward` previo del hotspot.
+- `/run/proxy-ethernet-toggle.state` — `ip_forward` previo + perfil NM anterior de Ethernet.
+- `/run/lock/proxy-manager.lock` — lock para instancia única.
+
+---
+
+## Cómo funciona
+
+### Arquitectura general
+
+```
+                 ┌──────────────────────────────────┐
+                 │  Host (P51)                      │
+                 │                                  │
+   [tun2socks] ──┤  tun0 (198.18.0.1/15)            │
+        │        │    ↑                             │
+        │        │    │ default route metric 1      │
+   socks5://      │    │                             │
+   proxy:1080     │  [nftables p51_proxy_guard]     │
+        │        │   - output_guard: drop todo lo   │
+        │        │     no sea lo/ipv6-tun0/dhcp/    │
+        │        │     socks5/established           │
+        │        │   - forward_guard: drop todo lo  │
+        │        │     no sea clientes→tun0         │
+        │        │   - input_guard: aislamiento     │
+        │        │     de servicios del host         │
+        │        │                                  │
+        ▼        └──────────────────────────────────┘
+   [interfaz física: enp0s31f6 / wlan0]
+        │
+   ┌────┴────────────────────┐
+   │                         │
+   ▼                         ▼
+[Proxy SOCKS5]          [Router / Askey]  ← compartición Ethernet
+(IP:1080)               [Clientes Wi-Fi]  ← compartición Hotspot
+```
+
+### Flujo de activación
+
+Al pulsar "Activar proxy":
+
+1. Comprobar si ya está activo (idempotente).
+2. Si hay restos de sesión anterior, limpiar.
+3. `ip -4 route get <proxy_ip>` → detectar interfaz upstream + gateway.
+4. `probar_proxy_tcp()` — verificar que el proxy acepta TCP.
+5. `probar_proxy_udp()` — handshake SOCKS5 completo y `UDP ASSOCIATE`.
+6. Añadir ruta `/32` al proxy si no existe (para que `tun2socks` llegue al proxy **sin pasar por el túnel**).
+7. Crear `tun0` con `TUN_ADDRESS`, marcarlo `up`.
+8. Guardar estado en `/run/proxy-toggle.state` (6 campos).
+9. Lanzar `tun2socks` (daemonizado con `setsid`, `SIGHUP` ignorado).
+10. Esperar 1 s + `sleep` + validar PID/starttime/exe.
+11. **`instalar_killswitch`** (ANTES de tocar la ruta por defecto).
+12. `ip -4 route add default dev tun0 metric <metric>`.
+13. `configurar_dns_tunel(udp_supported)` — DNS por UDP o DoT según soporte.
+14. Verificar `ruta_por_tunel()` y `killswitch_activo()`.
+
+Si cualquiera de los pasos 11-14 falla → rollback completo con `desactivar_proxy()`.
+
+### Kill switch nftables
+
+Tabla `p51_proxy_guard` (nombre configurable) en `inet`. Tres cadenas con `policy accept` y terminación en `counter drop`:
+
+**`output_guard`** — tráfico del host:
+- `lo` aceptado
+- IPv6 drop global
+- `tun0` aceptado
+- Respuestas LAN del hotspot y Ethernet (DHCP, DNS, admin)
+- DHCP client en upstream
+- SOCKS5 TCP+UDP al `proxy_ip:proxy_port` desde la iface upstream
+- `counter drop` (todo lo demás)
+
+**`forward_guard`** — tráfico enrutado de clientes:
+- Hotspot: drop IPv6, drop si `saddr != 10.42.0.0/24`, accept si `oifname tun0`, drop resto
+- Ethernet: ídem con `192.168.1.0/24`
+
+**`input_guard`** — tráfico entrante al host:
+- Para cada interfaz compartida (`@HOTSPOT_DEV@`, `@ETHERNET_DEV@`):
+  1. IPv6 drop
+  2. DHCP request (`udp sport 68 udp dport 67`) accept
+  3. DHCP response (`udp sport 67 udp dport 68`) accept
+  4. `ct state established,related` accept (**antes** de validar saddr — crítico)
+  5. ICMP echo-request accept
+  6. `ip saddr != @NETWORK@` drop (solo conexiones nuevas no autorizadas)
+  7. DNS UDP/TCP 53 desde la subred accept (siempre que el host preste DNS)
+  8. `counter drop` final
+- `policy accept` — el tráfico de `lo`, upstream y otras interfaces no se filtra.
+
+### Estrategia DNS
+
+Al activar, `probar_proxy_udp()` sondea el proxy con un handshake SOCKS5 completo (method negotiation + auth opcional + `UDP ASSOCIATE`). Según el resultado:
+
+| Escenario | DoT | DNS Servers | Por qué |
+|---|---|---|---|
+| `udp_supported=1` | `-DNSOverTLS` | `1.1.1.1 8.8.8.8` | UDP/53 nativo viaja por el proxy, rápido y sin overhead TLS |
+| `udp_supported=0` | `+DNSOverTLS` | `1.1.1.1 8.8.8.8` | DoT (TCP/853) evita el timeout de 5 s del fallback TCP/53 de `systemd-resolved` |
+
+El estado `udp_supported` se persiste en `/run/proxy-toggle.state` para que la verificación/reparación (`activar_proxy` sobre un proxy ya activo) no tenga que re-sondear.
+
+### Restauración al desactivar
+
+`desactivar_proxy()`:
+
+1. Detener hotspot/Ethernet si están activos.
+2. Quitar ruta default `tun0`.
+3. `restaurar_dns()` — `resolvectl dnsovertls tun0 no` + `resolvectl revert tun0`.
+4. Detener `tun2socks` (SIGTERM, timeout 4 s, SIGKILL si resiste; revalidando PID antes).
+5. Quitar ruta `/32` al proxy si se había añadido.
+6. Borrar `tun0`.
+7. Borrar archivos de estado.
+8. **`quitar_killswitch`** al final (la protección se mantiene hasta el último momento).
+
+---
+
+## Modos de uso
+
+### Modo 1: Proxy SOCKS5 local
+
+El PC usa el proxy del teléfono para su propio tráfico. Los clientes LAN no participan.
+
+```bash
+sudo ./proxy-manager --cli
+# Opción 1: activar proxy
+# Opción 0: salir
+```
+
+Resultado:
+- `tun0` creado, `tun2socks` corriendo, ruta default por `tun0`.
+- `output_guard` bloquea cualquier salida no tunelizada.
+- `input_guard` protege los servicios del host (SSH, dnsmasq, etc.) desde la LAN.
+- `forward_guard` activo pero sin tráfico (no hay clientes que compartan).
+
+### Modo 2: Compartir Internet (hotspot / Ethernet)
+
+Requiere el proxy ya activo. El P51 actúa como gateway para otros dispositivos.
+
+#### Hotspot Wi-Fi
+
+```bash
+sudo ./proxy-manager --cli
+# Opción 8: activar hotspot (crea/usa perfil NetworkManager)
+```
+
+El perfil `Proxy-Hotspot` se crea/repara automáticamente con:
+- Modo AP, SSID configurable (default `P51-Proxy`).
+- `ipv4.method=shared` (NetworkManager arranca `dnsmasq` en 10.42.0.1).
+- `ipv6.method=disabled`.
+- `connection.autoconnect=no`.
+
+#### Ethernet (hacia router Askey u otro)
+
+```bash
+sudo ./proxy-manager --cli
+# Opción 12: activar compartición Ethernet
+# Escribir "DESACTIVADOS" cuando pida confirmación
+```
+
+**Importante**: antes de activar, los pools DHCP del router Askey deben estar desactivados (índice 0 `TEF_IPTV`, índice 1 `DHCP general`). Si siguen activos pueden entregar un gateway incorrecto y evitar que el túnel se use.
+
+El perfil `Proxy-Ethernet`:
+- `ipv4.method=shared` (dnsmasq en 192.168.1.2).
+- `ipv4.addresses=192.168.1.2/24`.
+- `ipv4.shared-dhcp-range=192.168.1.117,192.168.1.254`.
+- `ipv4.never-default=yes`.
+- `ipv6.method=disabled`.
+- `connection.autoconnect=no`.
+
+---
+
+## Diagnóstico y resolución de problemas
+
+### Diagnóstico rápido
+
+```bash
+./proxy-manager --doctor
+```
+
+Cubre: dependencias, servicios, kernel, tun2socks, archivos, interfaces, firewall externo, análisis por modo y recomendaciones.
+
+```bash
+./proxy-manager --version
+```
+
+Solo versiones.
+
+### Problemas comunes
+
+#### El proxy no responde al activar
+
+```bash
+sudo ./proxy-manager --internal-action probe-tcp <ip> <port>
+```
+
+- Si dice `accesible`: el proxy responde. El problema puede estar en `tun2socks` o en el kill switch.
+- Si dice `connection refused` o `timeout`: el proxy no es alcanzable desde la red actual. Verifica el tethering/VPN del teléfono.
+
+#### DNS no resuelve con el proxy activo
+
+```bash
+# Verificar DoT
+resolvectl status tun0 | grep -E 'DNSOverTLS|Protocols'
+
+# Verificar que el proxy soporta UDP
+sudo ./proxy-manager --internal-action probe-udp <ip> <port>
+
+# Verificar log de tun2socks
+sudo tail -50 /tmp/proxy-toggle.log | grep -E ':853|:53|:1080'
+```
+
+Si el proxy **no** soporta UDP y `-DNSOverTLS` aparece en `resolvectl status tun0`, algo falló en la detección — revisa el 6º campo de `/run/proxy-toggle.state`.
+
+#### Un cliente LAN no obtiene IP
+
+```bash
+# Ver si el dnsmasq de NM está corriendo
+ps aux | grep dnsmasq
+
+# Ver concesiones
+sudo cat /var/lib/NetworkManager/dnsmasq-<iface>.leases
+
+# Ver reglas DHCP del kill switch
+sudo nft list table inet p51_proxy_guard | grep -E 'dport 67|dport 68'
+```
+
+Las reglas DHCP de `input_guard` permiten `sport 68 dport 67` (request del cliente) y `sport 67 dport 68` (respuesta del router al host).
+
+#### UFW bloquea DHCP o forwarding
+
+Si UFW está activo (`sudo ufw status`), su política `Default: deny (routed)` rompe el modo compartir de NetworkManager. Verifica:
+
+```bash
+sudo ufw status verbose | grep -E 'Default|ALLOW FWD'
+```
+
+Si bloquea, desactívalo temporalmente para probar (`sudo ufw disable`) o añade reglas específicas:
+
+```bash
+sudo ufw allow in on <ethernet_iface> to any port 67 proto udp
+sudo ufw route allow in on <ethernet_iface> out on <tun>
+sudo ufw route allow in on <tun> out on <ethernet_iface>
+```
+
+`--doctor` detecta UFW y firewalld activos como `[WARN]`.
+
+#### `tun2socks` no arranca o muere al segundo
+
+```bash
+sudo cat /tmp/proxy-toggle.log | tail -30
+```
+
+Causas comunes:
+- SHA-256 del zip no coincide → descarga corrupta.
+- El binario es de otra arquitectura.
+- `--version` cuelga (raro, pero cubierto con `timeout`).
+
+Reinstala desde la GUI o `sudo ./proxy-manager --cli` → opción 11.
+
+#### El proxy desaparece de la red y el host se queda sin internet
+
+Verifica que `wlan0` (o la interfaz upstream) tenga IP:
+
+```bash
+ip -4 addr show <upstream_iface>
+```
+
+Si no tiene IP, el lease DHCP expiró y no se renovó. La regla `udp sport 67 udp dport 68 accept` de `input_guard` está pensada precisamente para permitir esa renovación. Si no aparece en las reglas instaladas:
+
+```bash
+sudo nft list table inet p51_proxy_guard | grep 'dport 68'
+```
+
+---
+
+## Seguridad
+
+### Modelo fail-closed
+
+- El kill switch `nftables` se instala **antes** de cambiar la ruta por defecto.
+- Si `tun2socks` muere, `tun0` desaparece pero el kill switch sigue bloqueando la salida → el host queda sin red (no hay fuga).
+- Al desactivar, el kill switch se quita **al final**, después de retirar `tun0` y sus rutas.
+
+### Aislamiento de clientes LAN
+
+`input_guard` impide que los clientes del hotspot o Ethernet inicien conexiones nuevas contra servicios del host (SSH, `dnsmasq`, `systemd-resolved`, etc.). Solo se permiten:
+
+- DHCP request/response (necesario para que obtengan IP).
+- ICMP echo-request (ping al host para diagnóstico).
+- DNS UDP/TCP 53 desde la subred correspondiente (siempre que el host preste DNS).
+- `ct state established,related` (respuestas a conexiones iniciadas por los clientes, como DNS queries que ya están cursadas).
+
+### Otras medidas
+
+- `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
+- `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
+- Contraseñas SOCKS5 percent-encoded en la URL; nunca se imprimen en logs ni diagnóstico.
+- Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
+- `flock` para instancia única.
+- Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
+- SHA-256 verificado antes de instalar `tun2socks`.
+- Sin `sh -c` en ningún sitio — todo `Command::new().args(...)` directo (sin inyección de shell).
+- Validación estricta de nombres de interfaz (`[a-zA-Z0-9_.:-]{1,15}`), IPs, puertos, CIDR, rango DHCP, identificador nftables, SSID.
+
+### Lo que **no** hace
+
+- No filtra tráfico entrante desde `lo`, upstream u otras interfaces no compartidas.
+- No permite iniciar conexiones nuevas desde clientes LAN al host (excepto los casos documentados arriba).
+- No termina sesiones ya establecidas al activar el aislamiento (`ct state established,related` las mantiene).
+- No soporta IPv6 tunelizado (bloqueado globalmente fuera de loopback).
+
+---
+
+## Compilar desde fuente
+
+### Dependencias de compilación
+
+En Arch/CachyOS:
+
+```bash
+sudo pacman -S --needed rustup base-devel pkg-config libxcb libxkbcommon openssl
+rustup default stable
+```
+
+En Fedora:
+
+```bash
+sudo dnf install rust cargo gcc pkg-config libxcb-devel libxkbcommon-devel openssl-devel
+```
+
+Opcional (acelera la compilación):
+
+```bash
+# Arch/CachyOS
+sudo pacman -S clang mold
+# y añade a ~/.cargo/config.toml:
+# [target.x86_64-unknown-linux-gnu]
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+```
+
+### Compilar
+
+```bash
+git clone https://github.com/TU_USUARIO/proxy-manager.git
+cd proxy-manager
+./build.sh
+```
+
+`build.sh` compila en release, copia el binario a `./proxy-manager` y opcionalmente lo instala:
+
+```bash
+./build.sh --install    # instala en /usr/local/bin
+```
+
+Perfil release en `Cargo.toml`:
+
+```toml
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+```
+
+### Dependencias Rust
+
+- `libc` — llamadas de bajo nivel (signals, flock, setsid, kill).
+- `sha2` — verificación SHA-256 del zip de `tun2socks`.
+- `zip` (features: `deflate`) — extracción del binario de `tun2socks`.
+- `eframe` (features: `default_fonts`, `glow`, `x11`, `wayland`) — GUI con egui 0.37.
+
+---
+
+## Limitaciones conocidas
+
+### Plataforma
+
+- **Solo Linux x86_64** en el binario publicado. No hay builds para ARM, macOS ni Windows.
+- Asume **systemd + NetworkManager + nftables + systemd-resolved**. No funciona en sistemas con OpenRC, `systemd-networkd` puro, `iptables-legacy` o sin `systemd-resolved`.
+
+### Proxy
+
+- **UDP ASSOCIATE**: si el proxy no lo soporta, todas las apps UDP (juegos, QUIC/HTTP3, NTP, VoIP) fallan a través del túnel. El DNS se resuelve con DoT, pero el resto de UDP no.
+- **QUIC**: los navegadores caen a HTTP/2 (TCP) tras 1-2 intentos fallidos por UDP. Primera carga algo más lenta.
+- **NTP**: no sincroniza por UDP/123 a través del túnel. Si necesitas hora precisa, usa `chrony` con NTS-KE (TCP/4460) o servidores NTP accesibles por TCP.
+
+### Interfaz de red
+
+- **`input_guard` aplica reglas de hotspot a `wlan0` incluso cuando `wlan0` es upstream** (no hotspot activo). El tráfico `established`, DHCP, ICMP y DNS funcionan, pero conexiones nuevas desde el router (`10.221.171.x`) al host están bloqueadas. Si necesitas SSH desde el router al host, añade una regla explícita o desactiva `input_guard` en la configuración.
+- **Se asume que el hardware no puede recibir y emitir Wi-Fi simultáneamente** (no doble banda). Si tu equipo lo soporta, no está aprovechado por el código.
+
+### GUI
+
+- Bajo **Hyprland**, en versiones antiguas de `eframe`, puede aparecer un aviso "la aplicación no responde" al mover la ventana a otro escritorio. Corregido con eframe 0.37.
+- La GUI requiere root. Al arrancar sin root intenta re-elevarse con `sudo` (si hay TTY) o `pkexec` (sin TTY).
+
+### Otros
+
+- `desactivar_proxy()` puede fallar si `nmcli connection down` no coopera; en ese caso el kill switch permanece activo hasta que el usuario resuelva manualmente el bloqueo del hotspot/Ethernet.
+- `/tmp/proxy-toggle.log` no rota. En sesiones largas puede crecer mucho.
+
+---
+
+## Estructura del proyecto
+
+```
+proxy-manager-rust/
+├── Cargo.toml
+├── Cargo.lock
+├── build.sh               # script de compilación
+├── README.md
+├── src/
+│   ├── main.rs            # lógica principal + CLI + acciones internas
+│   └── gui.rs             # GUI (eframe/egui)
+└── LICENSE
+```
+
+`main.rs` y `gui.rs` están en proceso de modularización (pendiente).
+
+---
+
+## Licencia
+
+*(Elige una licencia y sustituye este bloque. Opciones comunes:)*
+
+- MIT — permisiva, común en proyectos Rust.
+- Apache-2.0 — permisiva con concesión explícita de patentes.
+- GPL-3.0 — copyleft, obliga a liberar derivados.
+
+Añade un archivo `LICENSE` en la raíz y actualiza esta sección.
+
+---
+
+## Créditos
+
+- [`tun2socks`](https://github.com/xjasonlyu/tun2socks) — túnel SOCKS5 sobre TUN.
+- [`eframe`](https://github.com/emilk/egui) — framework GUI.
+- Proyecto original en bash `proxy-manager-v2.sh` — base del port a Rust.
