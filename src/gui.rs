@@ -1199,7 +1199,7 @@ impl ProxyApp {
             });
             if !self.edit_user.is_empty() {
                 ui.label(
-                    RichText::new("Con autenticacion SOCKS5: el usuario y la clave se codifican en la URL de tun2socks.")
+                    RichText::new("Con autenticacion SOCKS5: las credenciales se guardan en un YAML privado (/run/proxy-manager/, root 0600) mientras tun2socks esta activo y se elimina al confirmar su terminacion. No es cifrado; no se pasan por argv.")
                         .small()
                         .color(Color32::from_gray(150)),
                 );

@@ -277,7 +277,8 @@ IP del proxy guardada manualmente (opción 5 del CLI, botón "Guardar IP actual"
 
 ### Otros archivos de estado
 
-- `/run/proxy-toggle.pid` — PID y start_ticks de `tun2socks` (para detectar reutilización de PID).
+- `/run/proxy-toggle.pid` — PID, start_ticks y, en sesiones nuevas, `config=<basename>` del YAML de `tun2socks` (para detectar reutilización de PID y asociar la configuración al proceso). El formato legacy `PID start_ticks` y los procesos antiguos lanzados con `--device`/`--proxy` siguen reconociéndose.
+- `/run/proxy-manager/proxy-manager-<pid>-<contador>-<intento>.yaml` — configuración tipada de `tun2socks` pasada mediante `--config`, sin credenciales en argv. Solo admite las claves `device`, `proxy`, `interface`, `loglevel` (`warn`) y `udp-timeout` (`60s`); nunca `tun-pre-up` ni `tun-post-up`. Se crea de forma exclusiva con propietario root y permisos `0600` dentro de `/run/proxy-manager/` (`0700`). Mientras `tun2socks` está activo contiene la URI SOCKS5 con credenciales recuperables: **no es cifrado**, solo protección por permisos root. Permanece mientras el proceso está activo, aunque se cierre la GUI o la CLI, y se elimina únicamente después de confirmar la terminación del proceso y que ningún proceso usa ese YAML. Si la terminación o la identidad no pueden verificarse, se conserva junto con el estado y la protección.
 - `/run/proxy-manager/proxy-toggle.log` — log de `tun2socks`. El directorio `/run/proxy-manager/` es propiedad de root con permisos `0700`; el archivo se crea con `0600` y se valida antes de leer, truncar o escribir. El archivo legacy `/tmp/proxy-toggle.log` ya no se utiliza ni se elimina automáticamente.
 - `/run/proxy-hotspot-toggle.state` — `ip_forward` previo del hotspot.
 - `/run/proxy-ethernet-toggle.state` — `ip_forward` previo + perfil NM anterior de Ethernet.
@@ -328,8 +329,8 @@ Al pulsar "Activar proxy":
 6. Añadir ruta `/32` al proxy si no existe (para que `tun2socks` llegue al proxy **sin pasar por el túnel**).
 7. Crear `tun0` con `TUN_ADDRESS`, marcarlo `up`.
 8. Guardar estado en `/run/proxy-toggle.state` (6 campos).
-9. Lanzar `tun2socks` (daemonizado con `setsid`, `SIGHUP` ignorado).
-10. Esperar 1 s + `sleep` + validar PID/starttime/exe.
+9. Generar el YAML tipado privado (cinco claves permitidas, root `0600` en `/run/proxy-manager/`) y lanzar `tun2socks --config <ruta_yaml>` (daemonizado con `setsid`, `SIGHUP` ignorado; sin credenciales en argv).
+10. Esperar 1 s + validar PID/starttime/exe y la ruta `--config` en `/proc/<pid>/cmdline`. Si el spawn falla o el proceso muere al arrancar, el YAML solo se elimina tras comprobar que ningún proceso lo usa; si no puede confirmarse, se conservan el YAML, el estado y los recursos.
 11. **`instalar_killswitch`** (ANTES de tocar la ruta por defecto).
 12. `ip -4 route add default dev tun0 metric <metric>`.
 13. `configurar_dns_tunel(udp_supported)` — DNS por UDP o DoT según soporte.
@@ -384,8 +385,8 @@ El estado `udp_supported` se persiste en `/run/proxy-toggle.state` para que la v
 1. Detener hotspot/Ethernet si están activos.
 2. Quitar ruta default `tun0`.
 3. `restaurar_dns()` — `resolvectl dnsovertls tun0 no` + `resolvectl revert tun0`.
-4. Detener `tun2socks` (SIGTERM, timeout 4 s, SIGKILL si resiste; revalidando PID antes).
-5. Quitar ruta `/32` al proxy si se había añadido.
+4. Detener `tun2socks` (SIGTERM, timeout 4 s, SIGKILL si resiste; revalidando PID/starttime/exe/`--config` antes y sin enviar señales si la identidad es dudosa). No se declara desactivación completada hasta confirmar la terminación.
+5. Solo tras confirmar la terminación, comprobar que ningún proceso usa el YAML y eliminarlo; si no puede confirmarse, se conservan YAML, estado y kill switch. Después quitar la ruta `/32` al proxy si se había añadido.
 6. Borrar `tun0`.
 7. Borrar archivos de estado.
 8. **`quitar_killswitch`** al final (la protección se mantiene hasta el último momento).
@@ -572,7 +573,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 - `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
 - `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
-- Las credenciales SOCKS5 se codifican con percent-encoding al construir la URI; esto no es cifrado ni protección. El diagnóstico no muestra la contraseña, pero el flujo actual pasa credenciales por argv a `tun2socks`/`curl`, puede exponerlas en el log `info` de `tun2socks` y pasa la contraseña WPA por argv a `nmcli`. Son hallazgos pendientes de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
+- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. Siguen pendientes la contraseña WPA por argv a `nmcli`, el aislamiento `input_guard` del upstream y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
 - Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
 - `flock` para instancia única.
 - Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
@@ -678,6 +679,7 @@ strip = true
 - `/tmp/proxy-toggle.log` es un archivo legacy de versiones anteriores: la aplicación actual ya no lo lee, escribe, sigue ni elimina automáticamente.
 - `write_private` y los perfiles NetworkManager gestionados por nombre siguen teniendo endurecimiento pendiente de Fase 1 (ver [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md)).
 - La sonda `UDP ASSOCIATE` actual no valida que `BND.ADDR`/`BND.PORT` coincidan con el relay esperado; el soporte UDP debe revisarse antes de confiar en él.
+- La prueba de U1A-3 con el binario `tun2socks` v2.7.0 instalado validó el parseo del YAML y alcanzó el paso de creación de TUN, pero no completó un túnel funcional porque esa operación falló por falta de permisos (`operation not permitted`).
 
 ---
 

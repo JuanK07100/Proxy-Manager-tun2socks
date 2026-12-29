@@ -52,6 +52,10 @@ const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
 const DEFAULT_KILLSWITCH_TABLE: &str = "p51_proxy_guard";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
+const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
+const TUN2SOCKS_YAML_SUFFIX: &str = ".yaml";
+const TUN2SOCKS_YAML_LOGLEVEL: &str = "warn";
+const TUN2SOCKS_YAML_UDP_TIMEOUT: &str = "60s";
 
 const TUN2SOCKS_VERSION: &str = "v2.7.0";
 const TUN2SOCKS_ASSET: &str = "tun2socks-linux-amd64.zip";
@@ -780,18 +784,170 @@ fn save_config(cfg: &Config) -> io::Result<()> {
     write_private(CONFIG_FILE, &content)
 }
 
-fn actualizar_proxy(cfg: &mut Config) {
+fn construir_proxy_socks5(cfg: &Config) -> String {
     if !cfg.proxy_user.is_empty() {
-        cfg.socks = format!(
+        format!(
             "socks5://{}:{}@{}:{}",
             percent_encode(&cfg.proxy_user),
             percent_encode(&cfg.proxy_pass),
             cfg.proxy_ip,
             cfg.proxy_port
-        );
+        )
     } else {
-        cfg.socks = format!("socks5://{}:{}", cfg.proxy_ip, cfg.proxy_port);
+        format!("socks5://{}:{}", cfg.proxy_ip, cfg.proxy_port)
     }
+}
+
+fn actualizar_proxy(cfg: &mut Config) {
+    cfg.socks = construir_proxy_socks5(cfg);
+}
+
+// Configuracion YAML tipada y de lista blanca cerrada para tun2socks v2.7.0.
+// Ver engine/key.go (yaml tags) y main.go: los campos desconocidos se rechazan
+// en Rust; nunca se serializa texto YAML arbitrario ni se habilitan hooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tun2socksYaml {
+    device: String,
+    proxy: String,
+    interface: String,
+    loglevel: String,
+    udp_timeout: String,
+}
+
+fn escalar_yaml(s: &str) -> io::Result<String> {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' | '\r' | '\n' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Caracter de control no admitido en YAML de tun2socks.",
+                ));
+            }
+            c if c.is_control() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Caracter de control no admitido en YAML de tun2socks.",
+                ));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+impl Tun2socksYaml {
+    fn desde_config(cfg: &Config, device: &str, interface: &str) -> io::Result<Self> {
+        if !valid_iface(device) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Interfaz del tunel no valida para YAML.",
+            ));
+        }
+        if !valid_iface(interface) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Interfaz fisica no valida para YAML.",
+            ));
+        }
+        if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Proxy SOCKS5 no valido para YAML.",
+            ));
+        }
+        Ok(Self {
+            device: device.to_string(),
+            proxy: construir_proxy_socks5(cfg),
+            interface: interface.to_string(),
+            loglevel: TUN2SOCKS_YAML_LOGLEVEL.to_string(),
+            udp_timeout: TUN2SOCKS_YAML_UDP_TIMEOUT.to_string(),
+        })
+    }
+
+    fn serializar(&self) -> io::Result<String> {
+        if !valid_iface(&self.device) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Interfaz del tunel no valida para YAML.",
+            ));
+        }
+        if !valid_iface(&self.interface) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Interfaz fisica no valida para YAML.",
+            ));
+        }
+        if !self.proxy.starts_with("socks5://") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Proxy SOCKS5 no valido para YAML.",
+            ));
+        }
+        if self.loglevel != TUN2SOCKS_YAML_LOGLEVEL {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Nivel de log no permitido para YAML.",
+            ));
+        }
+        if self.udp_timeout != TUN2SOCKS_YAML_UDP_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Timeout UDP no permitido para YAML.",
+            ));
+        }
+        let device = escalar_yaml(&self.device)?;
+        let proxy = escalar_yaml(&self.proxy)?;
+        let interface = escalar_yaml(&self.interface)?;
+        let loglevel = escalar_yaml(&self.loglevel)?;
+        let udp_timeout = escalar_yaml(&self.udp_timeout)?;
+        Ok(format!(
+            "device: {}\nproxy: {}\ninterface: {}\nloglevel: {}\nudp-timeout: {}\n",
+            device, proxy, interface, loglevel, udp_timeout
+        ))
+    }
+}
+
+fn validar_basename_yaml(nombre: &str) -> bool {
+    if nombre.is_empty() || nombre.len() > 255 || nombre.contains("..") {
+        return false;
+    }
+    if !nombre.starts_with(TUN2SOCKS_YAML_PREFIX) || !nombre.ends_with(TUN2SOCKS_YAML_SUFFIX) {
+        return false;
+    }
+    nombre
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn nombre_yaml_sesion(pid: u32, contador: usize, intento: usize) -> String {
+    format!(
+        "{}{}-{}-{}{}",
+        TUN2SOCKS_YAML_PREFIX, pid, contador, intento, TUN2SOCKS_YAML_SUFFIX
+    )
+}
+
+fn crear_yaml_privado_sesion(contenido: &[u8]) -> io::Result<(String, File)> {
+    static CONTADOR_YAML: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    let pid = std::process::id();
+    let contador = CONTADOR_YAML.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    for intento in 0..1000usize {
+        let nombre = nombre_yaml_sesion(pid, contador, intento);
+        match crear_archivo_privado_exclusivo(&nombre, contenido) {
+            Ok(archivo) => return Ok((nombre, archivo)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No se pudo crear un archivo YAML exclusivo para tun2socks.",
+    ))
 }
 
 fn buscar_tun2socks(cfg: &mut Config) -> bool {
@@ -1017,7 +1173,6 @@ fn log_runtime_existe() -> bool {
     abrir_log_lectura().is_ok()
 }
 
-#[allow(dead_code)]
 fn crear_archivo_privado_exclusivo_en(
     dir: &File,
     nombre: &str,
@@ -1059,10 +1214,113 @@ fn crear_archivo_privado_exclusivo_en(
     Ok(archivo)
 }
 
-#[allow(dead_code)]
 fn crear_archivo_privado_exclusivo(nombre: &str, contenido: &[u8]) -> io::Result<File> {
     let dir = asegurar_directorio_runtime()?;
     crear_archivo_privado_exclusivo_en(&dir, nombre, contenido, UID_ROOT)
+}
+
+fn eliminar_archivo_yaml_en(dir: &File, nombre: &str, uid_esperado: u32) -> io::Result<()> {
+    if !validar_basename_yaml(nombre) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Nombre de YAML de sesion invalido.",
+        ));
+    }
+    let cname = validar_nombre_runtime(nombre)?;
+    match abrir_archivo_en_directorio(dir, nombre, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+        Ok(archivo) => {
+            validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn cmdline_usa_config(args: &[String], ruta: &str) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--config" && w[1] == ruta)
+        || args.iter().any(|a| a == &format!("--config={}", ruta))
+}
+
+fn proceso_usa_config_en(nombre: &str, runtime_dir: &Path) -> bool {
+    if !validar_basename_yaml(nombre) {
+        return true;
+    }
+    let ruta = runtime_dir.join(nombre).to_string_lossy().into_owned();
+    let entries = match fs::read_dir("/proc") {
+        Ok(e) => e,
+        Err(_) => return true,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let raw = match fs::read(entry.path().join("cmdline")) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if cmdline_usa_config(&args, &ruta) {
+            return true;
+        }
+    }
+    false
+}
+
+fn proceso_usa_config_runtime(nombre: &str) -> bool {
+    proceso_usa_config_en(nombre, Path::new(RUNTIME_DIR))
+}
+
+fn limpiar_yaml_en_con<F>(dir: &File, nombre: &str, uid: u32, proceso_usa: F) -> bool
+where
+    F: FnOnce(&str) -> bool,
+{
+    if proceso_usa(nombre) {
+        println!(
+            "El YAML {} sigue asociado a un proceso vivo; se conserva.",
+            nombre
+        );
+        return false;
+    }
+    match eliminar_archivo_yaml_en(dir, nombre, uid) {
+        Ok(()) => true,
+        Err(e) => {
+            println!("No se pudo eliminar el YAML {}: {}", nombre, e);
+            false
+        }
+    }
+}
+
+fn limpiar_yaml_si_libre(nombre: &str) -> bool {
+    if !validar_basename_yaml(nombre) {
+        println!("Nombre de YAML de sesion invalido; no se elimina.");
+        return false;
+    }
+    let dir = match abrir_directorio_runtime_existente() {
+        Ok(d) => d,
+        Err(e) => {
+            println!(
+                "No se pudo abrir el directorio runtime para eliminar {}: {}",
+                nombre, e
+            );
+            return false;
+        }
+    };
+    limpiar_yaml_en_con(&dir, nombre, UID_ROOT, proceso_usa_config_runtime)
 }
 
 fn proxy_state_read() -> Option<ProxyState> {
@@ -1100,25 +1358,47 @@ fn proc_start_ticks(pid: i32) -> Option<String> {
     Some(fields[19].to_string())
 }
 
-fn pidfile_matches_process(cfg: &Config) -> bool {
-    let content = match fs::read_to_string(PIDFILE) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PidFileInfo {
+    pid: i32,
+    start_ticks: String,
+    config: Option<String>,
+}
+
+fn parse_pidfile(content: &str) -> Option<PidFileInfo> {
     let mut it = content.split_whitespace();
-    let pid_s = match it.next() {
-        Some(s) => s,
-        None => return false,
-    };
-    let saved_start = it.next().unwrap_or("");
-    let pid: i32 = match pid_s.parse() {
-        Ok(p) if p > 0 => p,
-        _ => return false,
-    };
-    if unsafe { libc::kill(pid, 0) } != 0 {
+    let pid = it.next()?.parse::<i32>().ok().filter(|p| *p > 0)?;
+    let start_ticks = it.next().unwrap_or("").to_string();
+    let mut config = None;
+    for token in it {
+        let value = token.strip_prefix("config=")?;
+        if config.is_some() || !validar_basename_yaml(value) {
+            return None;
+        }
+        config = Some(value.to_string());
+    }
+    Some(PidFileInfo {
+        pid,
+        start_ticks,
+        config,
+    })
+}
+
+fn leer_pidfile_en(path: &Path) -> Option<PidFileInfo> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_pidfile(&content)
+}
+
+fn pidfile_matches_info_en(
+    cfg: &Config,
+    info: &PidFileInfo,
+    runtime_dir: &Path,
+    tun_actual: &str,
+) -> bool {
+    if unsafe { libc::kill(info.pid, 0) } != 0 {
         return false;
     }
-    let exe = match fs::read_link(format!("/proc/{}/exe", pid)) {
+    let exe = match fs::read_link(format!("/proc/{}/exe", info.pid)) {
         Ok(p) => p,
         Err(_) => return false,
     };
@@ -1129,20 +1409,48 @@ fn pidfile_matches_process(cfg: &Config) -> bool {
     if exe != expected {
         return false;
     }
-    let cmdline = match fs::read(format!("/proc/{}/cmdline", pid)) {
-        Ok(b) => String::from_utf8_lossy(&b).replace('\0', " "),
+    let raw_cmdline = match fs::read(format!("/proc/{}/cmdline", info.pid)) {
+        Ok(b) => b,
         Err(_) => return false,
     };
-    if !cmdline.contains(&format!("--device {}", tun())) || !cmdline.contains("--proxy") {
+    let cmdline = String::from_utf8_lossy(&raw_cmdline).replace('\0', " ");
+    let args: Vec<String> = raw_cmdline
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if let Some(config) = &info.config {
+        let ruta = runtime_dir.join(config).to_string_lossy().into_owned();
+        if !cmdline_usa_config(&args, &ruta) {
+            return false;
+        }
+    } else if !cmdline.contains(&format!("--device {}", tun_actual)) || !cmdline.contains("--proxy") {
         return false;
     }
-    if !saved_start.is_empty() {
-        match proc_start_ticks(pid) {
-            Some(actual) if actual == saved_start => {}
+    if !info.start_ticks.is_empty() {
+        match proc_start_ticks(info.pid) {
+            Some(actual) if actual == info.start_ticks => {}
             _ => return false,
         }
     }
     true
+}
+
+fn pidfile_matches_process_en(
+    cfg: &Config,
+    pidfile: &Path,
+    runtime_dir: &Path,
+    tun_actual: &str,
+) -> bool {
+    let info = match leer_pidfile_en(pidfile) {
+        Some(i) => i,
+        None => return false,
+    };
+    pidfile_matches_info_en(cfg, &info, runtime_dir, tun_actual)
+}
+
+fn pidfile_matches_process(cfg: &Config) -> bool {
+    pidfile_matches_process_en(cfg, Path::new(PIDFILE), Path::new(RUNTIME_DIR), &tun())
 }
 
 fn iface_is_up(iface: &str) -> bool {
@@ -1834,6 +2142,68 @@ fn restaurar_dns() {
 }
 
 // ------------------------- Proxy tun2socks -------------------------
+fn preparar_comando_tun2socks(cfg: &Config, ruta_yaml: &str) -> Command {
+    let mut cmd = Command::new(&cfg.tun2socks);
+    cmd.args(["--config", ruta_yaml]);
+    cmd
+}
+
+fn terminar_hijo_confirmado(child: &mut std::process::Child, pid: i32) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => return false,
+        }
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => return false,
+        }
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+fn abortar_activacion_sin_pidfile(
+    cfg: &mut Config,
+    child: &mut std::process::Child,
+    pid: i32,
+    yaml_nombre: &str,
+    mensaje: &str,
+) -> bool {
+    println!("{}", mensaje);
+    if !terminar_hijo_confirmado(child, pid) {
+        println!(
+            "No se pudo confirmar la terminacion de tun2socks; se conservan el YAML {} y el estado.",
+            yaml_nombre
+        );
+        return false;
+    }
+    if !limpiar_yaml_si_libre(yaml_nombre) {
+        println!(
+            "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
+            yaml_nombre
+        );
+        return false;
+    }
+    let _ = fs::remove_file(PIDFILE);
+    desactivar_proxy(cfg);
+    false
+}
+
 fn activar_proxy(cfg: &mut Config) -> bool {
     actualizar_proxy(cfg);
     let tun_dev = tun();
@@ -2082,22 +2452,34 @@ fn activar_proxy(cfg: &mut Config) -> bool {
             return false;
         }
     };
-    let mut cmd = Command::new(&cfg.tun2socks);
-    cmd.args([
-        "--device",
-        tun_dev.as_str(),
-        "--proxy",
-        &cfg.socks,
-        "--interface",
-        &iface,
-        "--udp-timeout",
-        "60s",
-        "--loglevel",
-        "info",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::from(log))
-    .stderr(Stdio::from(log_err));
+    let yaml = match Tun2socksYaml::desde_config(cfg, &tun_dev, &iface)
+        .and_then(|y| y.serializar())
+    {
+        Ok(y) => y,
+        Err(e) => {
+            println!("No se pudo generar la configuracion YAML de tun2socks: {}", e);
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    let (yaml_nombre, yaml_archivo) = match crear_yaml_privado_sesion(yaml.as_bytes()) {
+        Ok(v) => v,
+        Err(e) => {
+            println!(
+                "No se pudo crear el archivo de configuracion privado de tun2socks: {}",
+                e
+            );
+            desactivar_proxy(cfg);
+            return false;
+        }
+    };
+    drop(yaml_archivo);
+    drop(yaml);
+    let ruta_yaml = format!("{}/{}", RUNTIME_DIR, yaml_nombre);
+    let mut cmd = preparar_comando_tun2socks(cfg, &ruta_yaml);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
@@ -2110,35 +2492,72 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         Ok(c) => c,
         Err(e) => {
             println!("No se pudo iniciar tun2socks: {}", e);
+            if !limpiar_yaml_si_libre(&yaml_nombre) {
+                println!(
+                    "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
+                    yaml_nombre
+                );
+                return false;
+            }
             desactivar_proxy(cfg);
             return false;
         }
     };
     let pid = child.id() as i32;
+    std::thread::sleep(Duration::from_secs(1));
+    match child.try_wait() {
+        Ok(Some(_)) => {
+            println!("tun2socks no permanecio ejecutandose. Revisa {}", LOG);
+            if !limpiar_yaml_si_libre(&yaml_nombre) {
+                println!(
+                    "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
+                    yaml_nombre
+                );
+                return false;
+            }
+            let _ = fs::remove_file(PIDFILE);
+            desactivar_proxy(cfg);
+            return false;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let msg = format!("No se pudo comprobar el estado de tun2socks: {}", e);
+            return abortar_activacion_sin_pidfile(cfg, &mut child, pid, &yaml_nombre, &msg);
+        }
+    }
+    let start_ticks = match proc_start_ticks(pid) {
+        Some(t) => t,
+        None => {
+            return abortar_activacion_sin_pidfile(
+                cfg,
+                &mut child,
+                pid,
+                &yaml_nombre,
+                &format!("tun2socks no permanecio ejecutandose. Revisa {}", LOG),
+            );
+        }
+    };
+    if let Err(e) = write_private(
+        PIDFILE,
+        &format!("{} {} config={}\n", pid, start_ticks, yaml_nombre),
+    ) {
+        let msg = format!("No se pudo escribir el PID: {}", e);
+        return abortar_activacion_sin_pidfile(cfg, &mut child, pid, &yaml_nombre, &msg);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    if !pidfile_matches_process(cfg) {
+        return abortar_activacion_sin_pidfile(
+            cfg,
+            &mut child,
+            pid,
+            &yaml_nombre,
+            &format!("No se pudo validar el proceso tun2socks. Revisa {}", LOG),
+        );
+    }
     // Recolector en segundo plano para evitar procesos zombie.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let start_ticks = match proc_start_ticks(pid) {
-        Some(t) => t,
-        None => {
-            println!("tun2socks no permanecio ejecutandose. Revisa {}", LOG);
-            desactivar_proxy(cfg);
-            return false;
-        }
-    };
-    if let Err(e) = write_private(PIDFILE, &format!("{} {}\n", pid, start_ticks)) {
-        println!("No se pudo escribir el PID: {}", e);
-        desactivar_proxy(cfg);
-        return false;
-    }
-    std::thread::sleep(Duration::from_secs(1));
-    if !pidfile_matches_process(cfg) {
-        println!("No se pudo validar el proceso tun2socks. Revisa {}", LOG);
-        desactivar_proxy(cfg);
-        return false;
-    }
 
     // La proteccion se instala ANTES de cambiar la ruta por defecto.
     if !instalar_killswitch(&iface, &cfg.proxy_ip, cfg.proxy_port) {
@@ -2192,39 +2611,68 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     true
 }
 
-fn detener_proceso_tun2socks(cfg: &Config) -> bool {
-    if !Path::new(PIDFILE).is_file() {
-        return true;
+fn detener_proceso_tun2socks_en(
+    cfg: &Config,
+    pidfile: &Path,
+    runtime_dir: &Path,
+    tun_actual: &str,
+) -> Result<Option<String>, String> {
+    if !pidfile.is_file() {
+        return Ok(None);
     }
-    let content = fs::read_to_string(PIDFILE).unwrap_or_default();
-    let pid_s = content.split_whitespace().next().unwrap_or("");
-    let pid: i32 = match pid_s.parse() {
-        Ok(p) if p > 0 => p,
-        _ => {
-            println!("PIDFILE invalido; no se enviaran senales a ningun proceso.");
-            return false;
+    let info = leer_pidfile_en(pidfile).ok_or_else(|| {
+        "PIDFILE invalido; no se enviaran senales a ningun proceso.".to_string()
+    })?;
+    let pid = info.pid;
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(info.config);
         }
-    };
-    if pidfile_matches_process(cfg) {
+        return Err(format!(
+            "No se pudo comprobar el proceso tun2socks (PID {}): {}; no se envia SIGKILL.",
+            pid, err
+        ));
+    }
+    let coincide = || pidfile_matches_info_en(cfg, &info, runtime_dir, tun_actual);
+    if !coincide() {
+        return Err(
+            "El PID guardado ya no corresponde al ejecutable tun2socks; no se mata. Se conservan el YAML y el estado."
+                .to_string(),
+        );
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        if !coincide() {
+            return Ok(info.config);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Revalidar identidad y starttime inmediatamente antes de SIGKILL.
+    if coincide() {
         unsafe {
-            libc::kill(pid, libc::SIGTERM);
+            libc::kill(pid, libc::SIGKILL);
         }
-        for _ in 0..20 {
-            if !pidfile_matches_process(cfg) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        // Revalidar identidad y starttime inmediatamente antes de SIGKILL.
-        if pidfile_matches_process(cfg) {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-    } else {
-        println!("El PID guardado ya no corresponde al ejecutable tun2socks; no se mata.");
     }
-    true
+    for _ in 0..20 {
+        if !coincide() {
+            return Ok(info.config);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if coincide() {
+        return Err(format!(
+            "No se pudo confirmar la terminacion de tun2socks (PID {}); se conservan el YAML y el estado.",
+            pid
+        ));
+    }
+    Ok(info.config)
+}
+
+fn detener_proceso_tun2socks(cfg: &Config) -> Result<Option<String>, String> {
+    detener_proceso_tun2socks_en(cfg, Path::new(PIDFILE), Path::new(RUNTIME_DIR), &tun())
 }
 
 fn desactivar_proxy(cfg: &mut Config) -> bool {
@@ -2281,7 +2729,23 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
         .arg(&route_metric)
         .status();
     restaurar_dns();
-    let _ = detener_proceso_tun2socks(cfg);
+    let yaml_config = match detener_proceso_tun2socks(cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            println!("No se completa la desactivacion; se conservan estado, YAML y proteccion.");
+            return false;
+        }
+    };
+    if let Some(nombre) = yaml_config {
+        if !limpiar_yaml_si_libre(&nombre) {
+            println!(
+                "No se pudo eliminar el YAML {}; se conservan estado y proteccion para reintentar.",
+                nombre
+            );
+            return false;
+        }
+    }
 
     if ruta_agregada == "1" && !ip_guardada.is_empty() {
         if !gw.is_empty() && !iface.is_empty() {
@@ -6224,6 +6688,506 @@ mod tests {
         assert!(abrir_log_lectura_en(&dir, uid).is_err());
         assert_eq!(fs::read(&ruta).unwrap(), b"contenido intocable");
         assert_eq!(fs::symlink_metadata(&ruta).unwrap().mode() & 0o7777, 0o644);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn yaml_tun2socks_serializa_cinco_claves_con_warn_y_timeout() {
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "10.0.0.2".to_string();
+        cfg.proxy_port = 1080;
+        cfg.proxy_user = "us er@x".to_string();
+        cfg.proxy_pass = "p:a/ss".to_string();
+        actualizar_proxy(&mut cfg);
+        let proxy_esperado = "socks5://us%20er%40x:p%3Aa%2Fss@10.0.0.2:1080";
+        assert_eq!(cfg.socks, proxy_esperado);
+
+        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0").unwrap();
+        assert_eq!(yaml.proxy, proxy_esperado);
+        let texto = yaml.serializar().unwrap();
+        assert_eq!(
+            texto,
+            format!(
+                "device: \"tun0\"\nproxy: \"{}\"\ninterface: \"wlp4s0\"\nloglevel: \"warn\"\nudp-timeout: \"60s\"\n",
+                proxy_esperado
+            )
+        );
+        let claves: Vec<&str> = texto
+            .lines()
+            .map(|l| l.split_once(':').unwrap().0)
+            .collect();
+        assert_eq!(
+            claves,
+            vec!["device", "proxy", "interface", "loglevel", "udp-timeout"]
+        );
+        assert!(!texto.contains("%25"));
+        assert!(!texto.contains("tun-pre-up"));
+        assert!(!texto.contains("tun-post-up"));
+    }
+
+    #[test]
+    fn yaml_tun2socks_escapa_escalares_y_rechaza_controles() {
+        assert_eq!(
+            escalar_yaml(r#"a\b"c"#).unwrap(),
+            r#""a\\b\"c""#
+        );
+        for malo in ["a\0b", "a\nb", "a\rb", "a\tb", "a\u{7f}b", "a\u{85}b"] {
+            assert!(escalar_yaml(malo).is_err(), "no rechazo {:?}", malo);
+        }
+        let yaml = Tun2socksYaml {
+            device: "tun0".to_string(),
+            proxy: r#"socks5://u\"x@h:1"#.to_string(),
+            interface: "eth0".to_string(),
+            loglevel: "warn".to_string(),
+            udp_timeout: "60s".to_string(),
+        };
+        let texto = yaml.serializar().unwrap();
+        assert_eq!(texto.lines().count(), 5);
+        assert!(texto.contains(
+            r##"proxy: "socks5://u\\\"x@h:1""##
+        ));
+    }
+
+    #[test]
+    fn yaml_tun2socks_valida_device_interface_y_valores_cerrados() {
+        let mut cfg = Config::default();
+        cfg.proxy_port = 1080;
+        assert!(Tun2socksYaml::desde_config(&cfg, "tun/0", "eth0").is_err());
+        assert!(Tun2socksYaml::desde_config(&cfg, "tun0", "eth 0").is_err());
+
+        let mut yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "eth0").unwrap();
+        yaml.device = "tun/0".to_string();
+        assert!(yaml.serializar().is_err());
+        yaml.device = "tun0".to_string();
+        yaml.interface = "eth 0".to_string();
+        assert!(yaml.serializar().is_err());
+        yaml.interface = "eth0".to_string();
+        yaml.loglevel = "info".to_string();
+        assert!(yaml.serializar().is_err());
+        yaml.loglevel = "warn".to_string();
+        yaml.udp_timeout = "10s".to_string();
+        assert!(yaml.serializar().is_err());
+        yaml.udp_timeout = "60s".to_string();
+        assert!(yaml.serializar().is_ok());
+    }
+
+    #[test]
+    fn tun2socks_recibe_solo_ruta_yaml_sin_credenciales_en_argv() {
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "203.0.113.5".to_string();
+        cfg.proxy_port = 1080;
+        cfg.proxy_user = "SOCKS_USER_MARKER".to_string();
+        cfg.proxy_pass = "SOCKS_PASSWORD_MARKER".to_string();
+        cfg.tun2socks = "/usr/local/bin/tun2socks".to_string();
+        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0").unwrap();
+        let texto = yaml.serializar().unwrap();
+        assert!(texto.contains("SOCKS_USER_MARKER"));
+        assert!(texto.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(texto.contains("loglevel: \"warn\""));
+
+        let ruta = "/run/proxy-manager/proxy-manager-123-1-0.yaml";
+        let cmd = preparar_comando_tun2socks(&cfg, ruta);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["--config".to_string(), ruta.to_string()]);
+        for a in &args {
+            assert!(!a.contains("SOCKS_USER_MARKER"));
+            assert!(!a.contains("SOCKS_PASSWORD_MARKER"));
+            assert!(!a.contains("--proxy"));
+            assert!(!a.contains("socks5://"));
+        }
+        let err = Tun2socksYaml::desde_config(&cfg, "tun/bad", "wlp4s0").unwrap_err();
+        let msg = format!("{}", err);
+        assert!(!msg.contains("SOCKS_USER_MARKER"));
+        assert!(!msg.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!msg.contains("socks5://"));
+    }
+
+    #[test]
+    fn yaml_archivo_exclusivo_y_eliminacion_por_basename_validado() {
+        use std::os::unix::fs::MetadataExt;
+        let base = dir_temporal_u1a2("yaml-archivo");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(4242, 7, 0);
+        assert!(validar_basename_yaml(&nombre));
+        let contenido = b"device: \"tun0\"\n";
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, contenido, uid).unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+        let meta = fs::symlink_metadata(&ruta).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(fs::read(&ruta).unwrap(), contenido);
+        assert!(crear_archivo_privado_exclusivo_en(&dir, &nombre, b"otro", uid).is_err());
+        assert_eq!(fs::read(&ruta).unwrap(), contenido);
+
+        for malo in [
+            "",
+            "proxy-manager-1.yaml/../x",
+            "../proxy-manager-1.yaml",
+            "/run/proxy-manager/proxy-manager-1.yaml",
+            "proxy-manager-../1.yaml",
+            "otro.yaml",
+            "proxy-manager-1.yml",
+            "proxy-manager-1.yaml\n",
+            "proxy-manager-1.yaml/2",
+        ] {
+            assert!(!validar_basename_yaml(malo), "acepto {:?}", malo);
+            assert!(eliminar_archivo_yaml_en(&dir, malo, uid).is_err());
+        }
+        assert!(ruta.exists());
+        eliminar_archivo_yaml_en(&dir, &nombre, uid).unwrap();
+        assert!(!ruta.exists());
+        eliminar_archivo_yaml_en(&dir, &nombre, uid).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pidfile_parsea_legacy_y_config_sin_romper_formato() {
+        let legacy = parse_pidfile("123 456\n").unwrap();
+        assert_eq!(legacy.pid, 123);
+        assert_eq!(legacy.start_ticks, "456");
+        assert!(legacy.config.is_none());
+
+        let solo_pid = parse_pidfile("123\n").unwrap();
+        assert_eq!(solo_pid.pid, 123);
+        assert_eq!(solo_pid.start_ticks, "");
+        assert!(solo_pid.config.is_none());
+
+        let nuevo =
+            parse_pidfile("123 456 config=proxy-manager-123-1-0.yaml\n").unwrap();
+        assert_eq!(nuevo.pid, 123);
+        assert_eq!(nuevo.start_ticks, "456");
+        assert_eq!(
+            nuevo.config.as_deref(),
+            Some("proxy-manager-123-1-0.yaml")
+        );
+
+        for malo in [
+            "0 456\n",
+            "abc 456\n",
+            "123 456 config=../x.yaml\n",
+            "123 456 config=/run/proxy-manager/proxy-manager-1.yaml\n",
+            "123 456 config=proxy-manager-1.yaml extra\n",
+            "123 456 config=proxy-manager-1.yaml config=proxy-manager-2.yaml\n",
+            "123 456 foo=bar\n",
+        ] {
+            assert!(parse_pidfile(malo).is_none(), "acepto {:?}", malo);
+        }
+    }
+
+    #[test]
+    fn cmdline_reconoce_config_yaml_y_rechaza_rutas_distintas() {
+        let ruta = "/run/proxy-manager/proxy-manager-123-1-0.yaml";
+        let args = vec![
+            "/usr/local/bin/tun2socks".to_string(),
+            "--config".to_string(),
+            ruta.to_string(),
+        ];
+        assert!(cmdline_usa_config(&args, ruta));
+        assert!(!cmdline_usa_config(
+            &args,
+            "/run/proxy-manager/proxy-manager-123-1-1.yaml"
+        ));
+        let eq = vec![format!("--config={}", ruta)];
+        assert!(cmdline_usa_config(&eq, ruta));
+        let legacy = vec![
+            "tun2socks".to_string(),
+            "--device".to_string(),
+            "tun0".to_string(),
+            "--proxy".to_string(),
+            "socks5://127.0.0.1:1080".to_string(),
+        ];
+        assert!(!cmdline_usa_config(&legacy, ruta));
+    }
+
+    #[test]
+    fn cmdline_real_no_expone_credenciales_ni_ruta_sensible() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = dir_temporal_u1a2("cmdline-real");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(5656, 1, 0);
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "203.0.113.9".to_string();
+        cfg.proxy_port = 1080;
+        cfg.proxy_user = "SOCKS_USER_MARKER".to_string();
+        cfg.proxy_pass = "SOCKS_PASSWORD_MARKER".to_string();
+        actualizar_proxy(&mut cfg);
+        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0")
+            .unwrap()
+            .serializar()
+            .unwrap();
+        assert!(yaml.contains("SOCKS_USER_MARKER"));
+        assert!(yaml.contains("SOCKS_PASSWORD_MARKER"));
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, yaml.as_bytes(), uid).unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+        let ruta_str = ruta.to_string_lossy().into_owned();
+        assert!(!nombre.contains("SOCKS_"));
+        assert!(!ruta_str.contains("SOCKS_"));
+        assert!(!ruta_str.contains("203.0.113.9"));
+
+        let script = base.join("tun2socks-falso.sh");
+        fs::write(&script, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg_falso = cfg.clone();
+        cfg_falso.tun2socks = script.to_string_lossy().into_owned();
+        let mut cmd = preparar_comando_tun2socks(&cfg_falso, &ruta_str);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as i32;
+        let raw = fs::read(format!("/proc/{}/cmdline", pid)).unwrap();
+        let cmdline = String::from_utf8_lossy(&raw);
+        assert!(cmdline.contains("--config"));
+        assert!(cmdline.contains(&ruta_str));
+        assert!(!cmdline.contains("SOCKS_USER_MARKER"));
+        assert!(!cmdline.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!cmdline.contains("socks5://"));
+        assert!(!cmdline.contains("203.0.113.9"));
+        matar_y_esperar(&mut child);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn spawn_shell_vivo(args: &[String]) -> std::process::Child {
+        Command::new("/bin/sh")
+            .args(["-c", "while :; do sleep 1; done", "sh"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn matar_y_esperar(child: &mut std::process::Child) {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn spawn_fallido_no_elimina_yaml_si_hay_proceso_activo() {
+        let base = dir_temporal_u1a2("spawn-fallido");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(5151, 1, 0);
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
+                .unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+
+        let mut cmd = Command::new(base.join("tun2socks-inexistente"));
+        cmd.arg("--config").arg(&ruta);
+        assert!(cmd.spawn().is_err());
+        assert!(ruta.exists(), "el spawn fallido no debe borrar el YAML");
+
+        assert!(!limpiar_yaml_en_con(&dir, &nombre, uid, |_| true));
+        assert!(ruta.exists());
+
+        assert!(limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
+            proceso_usa_config_en(n, &runtime)
+        }));
+        assert!(!ruta.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn identidad_dudosa_no_mata_y_conserva_yaml() {
+        let base = dir_temporal_u1a2("identidad-dudosa");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(5252, 1, 0);
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
+                .unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+        let mut cfg = Config::default();
+        cfg.tun2socks = "/bin/sh".to_string();
+
+        let mut child = spawn_shell_vivo(&[]);
+        let pid = child.id() as i32;
+        let ticks = proc_start_ticks(pid).unwrap();
+        let pidfile = base.join("proxy-toggle.pid");
+        fs::write(
+            &pidfile,
+            format!("{} {} config={}\n", pid, ticks, nombre),
+        )
+        .unwrap();
+
+        assert!(!pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        let err = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap_err();
+        assert!(err.contains("no se mata"));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(ruta.exists());
+
+        fs::write(&pidfile, "pid-invalido\n").unwrap();
+        assert!(detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").is_err());
+        assert!(ruta.exists());
+
+        matar_y_esperar(&mut child);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn terminar_hijo_confirmado_espera_salida_real() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        assert!(terminar_hijo_confirmado(&mut child, pid));
+        assert!(child.try_wait().unwrap().is_some());
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[test]
+    fn yaml_activo_no_se_elimina_hasta_confirmar_terminacion() {
+        let base = dir_temporal_u1a2("yaml-activo");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(5353, 1, 0);
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
+                .unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+        let ruta_str = ruta.to_string_lossy().into_owned();
+
+        let mut child = spawn_shell_vivo(&["--config".to_string(), ruta_str]);
+        let pid = child.id() as i32;
+        let ticks = proc_start_ticks(pid).unwrap();
+        let pidfile = base.join("proxy-toggle.pid");
+        fs::write(
+            &pidfile,
+            format!("{} {} config={}\n", pid, ticks, nombre),
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.tun2socks = "/bin/sh".to_string();
+
+        assert!(pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        assert!(proceso_usa_config_en(&nombre, &runtime));
+        assert!(!limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
+            proceso_usa_config_en(n, &runtime)
+        }));
+        assert!(ruta.exists(), "no se borra el YAML de un proceso activo");
+
+        let detenido = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap();
+        assert_eq!(detenido.as_deref(), Some(nombre.as_str()));
+        let _ = child.wait();
+        assert!(ruta.exists(), "detener no borra el YAML por si mismo");
+        assert!(!proceso_usa_config_en(&nombre, &runtime));
+
+        assert!(limpiar_yaml_en_con(&dir, &nombre, uid, |n| {
+            proceso_usa_config_en(n, &runtime)
+        }));
+        assert!(!ruta.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pidfile_reconoce_proceso_nuevo_y_legacy_proxy() {
+        let base = dir_temporal_u1a2("reconocer-proceso");
+        let runtime = base.join("runtime");
+        let uid = uid_prueba();
+        let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
+        let nombre = nombre_yaml_sesion(5454, 1, 0);
+        let archivo =
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
+                .unwrap();
+        drop(archivo);
+        let ruta = runtime.join(&nombre);
+        let pidfile = base.join("proxy-toggle.pid");
+        let mut cfg = Config::default();
+        cfg.tun2socks = "/bin/sh".to_string();
+
+        let mut nuevo = spawn_shell_vivo(&[
+            "--config".to_string(),
+            ruta.to_string_lossy().into_owned(),
+        ]);
+        let pid = nuevo.id() as i32;
+        let ticks = proc_start_ticks(pid).unwrap();
+        fs::write(
+            &pidfile,
+            format!("{} {} config={}\n", pid, ticks, nombre),
+        )
+        .unwrap();
+        assert!(pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        assert!(!pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &base,
+            "tun0"
+        ));
+        matar_y_esperar(&mut nuevo);
+
+        let mut legacy = spawn_shell_vivo(&[
+            "--device".to_string(),
+            "tun0".to_string(),
+            "--proxy".to_string(),
+            "socks5://127.0.0.1:1080".to_string(),
+        ]);
+        let pid = legacy.id() as i32;
+        let ticks = proc_start_ticks(pid).unwrap();
+        fs::write(&pidfile, format!("{} {}\n", pid, ticks)).unwrap();
+        assert!(pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        assert!(!pidfile_matches_process_en(
+            &cfg,
+            &pidfile,
+            &runtime,
+            "tun9"
+        ));
+        let mut otro_exe = cfg.clone();
+        otro_exe.tun2socks = "/bin/cat".to_string();
+        assert!(!pidfile_matches_process_en(
+            &otro_exe,
+            &pidfile,
+            &runtime,
+            "tun0"
+        ));
+        matar_y_esperar(&mut legacy);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

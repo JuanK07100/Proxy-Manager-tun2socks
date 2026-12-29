@@ -99,6 +99,18 @@ credenciales reales.
 > validados. Las referencias a `/tmp/proxy-toggle.log` de este informe
 > describen el estado auditado en Fase 0.
 
+> Nota posterior (Fase 1A): U1A-3 sustituyó el argumento `--proxy` de
+> `tun2socks` por `--config` con un YAML tipado de lista blanca cerrada
+> (`device`, `proxy`, `interface`, `loglevel: warn`, `udp-timeout: 60s`; sin
+> `tun-pre-up` ni `tun-post-up`). El YAML se crea de forma exclusiva con
+> propietario root y permisos `0600` en `/run/proxy-manager/` (`0700`), contiene
+> credenciales SOCKS5 recuperables mientras el proceso está activo (no es
+> cifrado) y se elimina únicamente tras confirmar la terminación y que ningún
+> proceso lo usa. La prueba con el binario instalado alcanzó el paso de creación
+> de TUN, pero no completó un túnel funcional por falta de permisos
+> (`operation not permitted`). Las referencias a `--proxy` de este informe
+> describen el estado auditado en Fase 0.
+
 ## 4. Hallazgos de nftables e `input_guard` (análisis estático)
 
 - `instalar_killswitch()` comprueba si existe la tabla configurada y, si existe,

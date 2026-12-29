@@ -197,20 +197,25 @@ Ningún secreto debe aparecer innecesariamente en argumentos de procesos, logs, 
 
 ### 5.1. Credenciales SOCKS5
 
-El código actual construye una URI con usuario y contraseña y la pasa a tun2socks mediante `--proxy`.
+U1A-3 sustituyó el argumento `--proxy` por un archivo YAML tipado pasado mediante `--config`. La URI SOCKS5 con usuario y contraseña (percent-encoded) ya no se pasa por argv.
 
-Esto expone el secreto en los argumentos del proceso.
+Comportamiento implementado:
+- `Tun2socksYaml` se construye desde campos tipados y serializa únicamente `device`, `proxy`, `interface`, `loglevel` (`warn`) y `udp-timeout` (`60s`). Escapa escalares YAML entre comillas dobles y rechaza caracteres de control; excluye `tun-pre-up` y `tun-post-up`.
+- El YAML se crea de forma exclusiva con propietario root y permisos `0600` dentro de `/run/proxy-manager/` (`0700`), sin usar `/tmp`.
+- `tun2socks` se lanza únicamente con `--config <ruta_yaml>`; stdout/stderr siguen redirigidos al log privado.
+- El YAML contiene credenciales SOCKS5 recuperables mientras el proceso está activo. Esto no equivale a cifrado: la protección es el propietario root y los permisos `0600` del directorio y archivo.
+- El PIDFILE registra opcionalmente `config=<basename>`; se conserva compatibilidad con el formato legacy y con la identificación de procesos antiguos lanzados con `--device`/`--proxy`.
+- El YAML permanece mientras `tun2socks` sigue activo, aunque se cierre la GUI o la CLI. Se elimina únicamente tras confirmar la terminación del proceso y comprobar que ningún otro proceso usa esa ruta `--config`. Si la terminación no se confirma o la identidad es dudosa, se conservan YAML, estado y protección, y no se declara la desactivación completada.
 
-Requisito:
-- Utilizar el archivo YAML admitido por tun2socks v2.7.0 mediante `--config`.
-- Generar la configuración a partir de una estructura tipada.
-- Evitar concatenaciones inseguras.
-- Codificar correctamente credenciales y caracteres especiales.
-- No exponer la contraseña en argv.
-- No registrar la URI completa.
-- No mostrar secretos en diagnóstico ni mensajes de error.
+Requisitos que deben seguir preservándose:
+- Generar la configuración a partir de una estructura tipada y lista blanca cerrada.
+- Evitar concatenaciones inseguras y no re-codificar credenciales ya percent-encoded.
+- No exponer credenciales en argv, diagnóstico, mensajes de error ni estado.
+- No registrar el contenido del YAML ni la URI completa.
 
 El uso de percent-encoding no es cifrado ni protección de almacenamiento.
+
+La prueba con el binario `tun2socks` v2.7.0 instalado validó el parseo del YAML y alcanzó el paso de creación de TUN, pero no completó un túnel funcional porque esa operación falló por falta de permisos (`operation not permitted`).
 
 ### 5.2. Credenciales en logs de tun2socks
 
@@ -223,13 +228,12 @@ log.Infof("[STACK] %s <-> %s", k.Device, k.Proxy)
 La URI del proxy puede contener usuario y contraseña.
 
 Por tanto:
-- El nivel `info` actual puede registrar secretos.
-- Utilizar `warn` o `error` es una mitigación inicial.
+- El nivel `info` puede registrar secretos.
+- U1A-3 configura `loglevel: warn` en el YAML como mitigación inicial; no asumir que cambiar el nivel elimina todas las filtraciones.
 - Revisar también los demás caminos de logging.
-- No asumir que cambiar el nivel elimina todas las filtraciones.
 - No registrar el contenido del YAML ni la URI completa.
 
-Cada corrección de este problema debe probarse con credenciales ficticias identificables.
+Cada corrección o cambio de este flujo debe probarse con credenciales ficticias identificables (`SOCKS_USER_MARKER` / `SOCKS_PASSWORD_MARKER`), verificando argv, stdout/stderr, log, diagnóstico y mensajes de error.
 
 ### 5.3. Credenciales de curl
 
@@ -356,9 +360,11 @@ Por tanto:
 - No habilitar automáticamente campos nuevos en futuras versiones.
 - Validar todos los valores antes de serializar.
 
+Implementación actual (U1A-3): el YAML se genera desde `Tun2socksYaml` con exactamente las cinco claves permitidas (`device`, `proxy`, `interface`, `loglevel: warn`, `udp-timeout: 60s`), se crea exclusivamente como root `0600` en `/run/proxy-manager/` (`0700`) y se pasa con `--config`. El archivo contiene credenciales SOCKS5 recuperables mientras `tun2socks` está activo (protección por permisos root, no cifrado), permanece al cerrar la GUI/CLI y solo se elimina tras confirmación de terminación y comprobación de que ningún proceso usa esa configuración. La prueba aislada con el binario v2.7.0 instalado alcanzó la creación de TUN, que falló por permisos (`operation not permitted`); no se completó un túnel funcional.
+
 ### 7.3. Proceso no privilegiado
 
-El objetivo arquitectónico es ejecutar tun2socks como usuario normal siempre que sea viable, manteniendo el helper para preparar recursos que necesiten privilegios.
+El objetivo arquitectónico es ejecutar tun2socks como usuario normal siempre que sea viable, manteniendo el helper para preparar recursos que necesiten privilegios. Actualmente tun2socks sigue ejecutándose como root.
 
 Fase 0 demostró viabilidad técnica en namespaces aislados de dos alternativas:
 - **A:** el helper crea el TUN y pasa el descriptor a `tun2socks` con `--device fd://N`; el dispositivo desaparece cuando se cierra el último descriptor.
