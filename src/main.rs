@@ -20,8 +20,10 @@ use zip::ZipArchive;
 
 mod curl_config;
 mod gui;
+mod tun2socks_yaml;
 
 use curl_config::{serializar_curl_config, CurlConfigOption};
+use tun2socks_yaml::Tun2socksYaml;
 
 // ========================= CONFIGURACION =========================
 const DEFAULT_PROXY_IP: &str = "10.221.171.82";
@@ -61,8 +63,6 @@ const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
 const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
 const TUN2SOCKS_YAML_SUFFIX: &str = ".yaml";
-const TUN2SOCKS_YAML_LOGLEVEL: &str = "warn";
-const TUN2SOCKS_YAML_UDP_TIMEOUT: &str = "60s";
 
 const TUN2SOCKS_VERSION: &str = "v2.7.0";
 const TUN2SOCKS_ASSET: &str = "tun2socks-linux-amd64.zip";
@@ -822,114 +822,31 @@ fn actualizar_proxy(cfg: &mut Config) {
     cfg.socks = construir_proxy_socks5(cfg);
 }
 
-// Configuracion YAML tipada y de lista blanca cerrada para tun2socks v2.7.0.
-// Ver engine/key.go (yaml tags) y main.go: los campos desconocidos se rechazan
-// en Rust; nunca se serializa texto YAML arbitrario ni se habilitan hooks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Tun2socksYaml {
-    device: String,
-    proxy: String,
-    interface: String,
-    loglevel: String,
-    udp_timeout: String,
-}
-
-fn escalar_yaml(s: &str) -> io::Result<String> {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\0' | '\r' | '\n' => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Caracter de control no admitido en YAML de tun2socks.",
-                ));
-            }
-            c if c.is_control() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Caracter de control no admitido en YAML de tun2socks.",
-                ));
-            }
-            _ => out.push(c),
-        }
+fn crear_tun2socks_yaml(
+    cfg: &Config,
+    device: &str,
+    interface: &str,
+) -> io::Result<Tun2socksYaml> {
+    if !valid_iface(device) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Interfaz del tunel no valida para YAML.",
+        ));
     }
-    out.push('"');
-    Ok(out)
-}
-
-impl Tun2socksYaml {
-    fn desde_config(cfg: &Config, device: &str, interface: &str) -> io::Result<Self> {
-        if !valid_iface(device) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Interfaz del tunel no valida para YAML.",
-            ));
-        }
-        if !valid_iface(interface) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Interfaz fisica no valida para YAML.",
-            ));
-        }
-        if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Proxy SOCKS5 no valido para YAML.",
-            ));
-        }
-        Ok(Self {
-            device: device.to_string(),
-            proxy: construir_proxy_socks5(cfg),
-            interface: interface.to_string(),
-            loglevel: TUN2SOCKS_YAML_LOGLEVEL.to_string(),
-            udp_timeout: TUN2SOCKS_YAML_UDP_TIMEOUT.to_string(),
-        })
+    if !valid_iface(interface) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Interfaz fisica no valida para YAML.",
+        ));
     }
-
-    fn serializar(&self) -> io::Result<String> {
-        if !valid_iface(&self.device) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Interfaz del tunel no valida para YAML.",
-            ));
-        }
-        if !valid_iface(&self.interface) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Interfaz fisica no valida para YAML.",
-            ));
-        }
-        if !self.proxy.starts_with("socks5://") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Proxy SOCKS5 no valido para YAML.",
-            ));
-        }
-        if self.loglevel != TUN2SOCKS_YAML_LOGLEVEL {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Nivel de log no permitido para YAML.",
-            ));
-        }
-        if self.udp_timeout != TUN2SOCKS_YAML_UDP_TIMEOUT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Timeout UDP no permitido para YAML.",
-            ));
-        }
-        let device = escalar_yaml(&self.device)?;
-        let proxy = escalar_yaml(&self.proxy)?;
-        let interface = escalar_yaml(&self.interface)?;
-        let loglevel = escalar_yaml(&self.loglevel)?;
-        let udp_timeout = escalar_yaml(&self.udp_timeout)?;
-        Ok(format!(
-            "device: {}\nproxy: {}\ninterface: {}\nloglevel: {}\nudp-timeout: {}\n",
-            device, proxy, interface, loglevel, udp_timeout
-        ))
+    if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Proxy SOCKS5 no valido para YAML.",
+        ));
     }
+    let proxy = construir_proxy_socks5(cfg);
+    Tun2socksYaml::nuevo(device, &proxy, interface)
 }
 
 fn validar_basename_yaml(nombre: &str) -> bool {
@@ -4507,7 +4424,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
             return false;
         }
     };
-    let yaml = match Tun2socksYaml::desde_config(cfg, &tun_dev, &iface)
+    let yaml = match crear_tun2socks_yaml(cfg, &tun_dev, &iface)
         .and_then(|y| y.serializar())
     {
         Ok(y) => y,
@@ -8799,8 +8716,7 @@ mod tests {
         let proxy_esperado = "socks5://us%20er%40x:p%3Aa%2Fss@10.0.0.2:1080";
         assert_eq!(cfg.socks, proxy_esperado);
 
-        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0").unwrap();
-        assert_eq!(yaml.proxy, proxy_esperado);
+        let yaml = crear_tun2socks_yaml(&cfg, "tun0", "wlp4s0").unwrap();
         let texto = yaml.serializar().unwrap();
         assert_eq!(
             texto,
@@ -8823,49 +8739,42 @@ mod tests {
     }
 
     #[test]
-    fn yaml_tun2socks_escapa_escalares_y_rechaza_controles() {
-        assert_eq!(
-            escalar_yaml(r#"a\b"c"#).unwrap(),
-            r#""a\\b\"c""#
-        );
-        for malo in ["a\0b", "a\nb", "a\rb", "a\tb", "a\u{7f}b", "a\u{85}b"] {
-            assert!(escalar_yaml(malo).is_err(), "no rechazo {:?}", malo);
+    fn valid_iface_yaml_equivalente_a_valid_iface_global() {
+        for caso in [
+            "",
+            "eth0",
+            "tun0",
+            "a_b.c:d-e",
+            "123456789012345",
+            "1234567890123456",
+            "eth 0",
+            "tun/0",
+            "eth\t0",
+            "ñandu",
+            "eth\n0",
+        ] {
+            assert_eq!(
+                valid_iface(caso),
+                tun2socks_yaml::valid_iface_yaml(caso),
+                "divergencia para {:?}",
+                caso
+            );
         }
-        let yaml = Tun2socksYaml {
-            device: "tun0".to_string(),
-            proxy: r#"socks5://u\"x@h:1"#.to_string(),
-            interface: "eth0".to_string(),
-            loglevel: "warn".to_string(),
-            udp_timeout: "60s".to_string(),
-        };
-        let texto = yaml.serializar().unwrap();
-        assert_eq!(texto.lines().count(), 5);
-        assert!(texto.contains(
-            r##"proxy: "socks5://u\\\"x@h:1""##
-        ));
     }
 
     #[test]
-    fn yaml_tun2socks_valida_device_interface_y_valores_cerrados() {
+    fn crear_tun2socks_yaml_valida_proxy_e_interfaces() {
         let mut cfg = Config::default();
         cfg.proxy_port = 1080;
-        assert!(Tun2socksYaml::desde_config(&cfg, "tun/0", "eth0").is_err());
-        assert!(Tun2socksYaml::desde_config(&cfg, "tun0", "eth 0").is_err());
-
-        let mut yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "eth0").unwrap();
-        yaml.device = "tun/0".to_string();
-        assert!(yaml.serializar().is_err());
-        yaml.device = "tun0".to_string();
-        yaml.interface = "eth 0".to_string();
-        assert!(yaml.serializar().is_err());
-        yaml.interface = "eth0".to_string();
-        yaml.loglevel = "info".to_string();
-        assert!(yaml.serializar().is_err());
-        yaml.loglevel = "warn".to_string();
-        yaml.udp_timeout = "10s".to_string();
-        assert!(yaml.serializar().is_err());
-        yaml.udp_timeout = "60s".to_string();
-        assert!(yaml.serializar().is_ok());
+        assert!(crear_tun2socks_yaml(&cfg, "tun/0", "eth0").is_err());
+        assert!(crear_tun2socks_yaml(&cfg, "tun0", "eth 0").is_err());
+        cfg.proxy_ip = "no-es-ip".to_string();
+        assert!(crear_tun2socks_yaml(&cfg, "tun0", "eth0").is_err());
+        cfg.proxy_ip = "127.0.0.1".to_string();
+        cfg.proxy_port = 0;
+        assert!(crear_tun2socks_yaml(&cfg, "tun0", "eth0").is_err());
+        cfg.proxy_port = 1080;
+        assert!(crear_tun2socks_yaml(&cfg, "tun0", "eth0").is_ok());
     }
 
     #[test]
@@ -8876,7 +8785,7 @@ mod tests {
         cfg.proxy_user = "SOCKS_USER_MARKER".to_string();
         cfg.proxy_pass = "SOCKS_PASSWORD_MARKER".to_string();
         cfg.tun2socks = "/usr/local/bin/tun2socks".to_string();
-        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0").unwrap();
+        let yaml = crear_tun2socks_yaml(&cfg, "tun0", "wlp4s0").unwrap();
         let texto = yaml.serializar().unwrap();
         assert!(texto.contains("SOCKS_USER_MARKER"));
         assert!(texto.contains("SOCKS_PASSWORD_MARKER"));
@@ -8895,7 +8804,7 @@ mod tests {
             assert!(!a.contains("--proxy"));
             assert!(!a.contains("socks5://"));
         }
-        let err = Tun2socksYaml::desde_config(&cfg, "tun/bad", "wlp4s0").unwrap_err();
+        let err = crear_tun2socks_yaml(&cfg, "tun/bad", "wlp4s0").unwrap_err();
         let msg = format!("{}", err);
         assert!(!msg.contains("SOCKS_USER_MARKER"));
         assert!(!msg.contains("SOCKS_PASSWORD_MARKER"));
@@ -9019,7 +8928,7 @@ mod tests {
         cfg.proxy_user = "SOCKS_USER_MARKER".to_string();
         cfg.proxy_pass = "SOCKS_PASSWORD_MARKER".to_string();
         actualizar_proxy(&mut cfg);
-        let yaml = Tun2socksYaml::desde_config(&cfg, "tun0", "wlp4s0")
+        let yaml = crear_tun2socks_yaml(&cfg, "tun0", "wlp4s0")
             .unwrap()
             .serializar()
             .unwrap();
