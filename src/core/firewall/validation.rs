@@ -53,11 +53,9 @@ fn linea_coincide_patron(line: &str, patron: &[String]) -> bool {
     }
     let tokens = nft_tokens_sin_contadores(line);
     tokens.len() >= patron.len()
-        && tokens.windows(patron.len()).any(|w| {
-            w.iter()
-                .zip(patron.iter())
-                .all(|(a, b)| *a == b.as_str())
-        })
+        && tokens
+            .windows(patron.len())
+            .any(|w| w.iter().zip(patron.iter()).all(|(a, b)| *a == b.as_str()))
 }
 
 fn dev_de_campo(line: &str, campo: &str) -> Option<String> {
@@ -124,6 +122,10 @@ fn patrones_forward_cliente(c: &ClienteNft, tun_dev: &str) -> Vec<Vec<String>> {
             c.iface, tun_dev
         )),
         patron_nft(&format!("iifname \"{}\" counter drop", c.iface)),
+        patron_nft(&format!(
+            "iifname \"{}\" oifname \"{}\" ct state established,related ip daddr {} counter accept",
+            tun_dev, c.iface, c.network
+        )),
     ]
 }
 
@@ -132,9 +134,34 @@ fn validar_cadena_clientes(
     spec: &KillswitchSpec,
     es_input: bool,
 ) -> Result<(), String> {
-    let nombre = if es_input { "input_guard" } else { "forward_guard" };
+    let nombre = if es_input {
+        "input_guard"
+    } else {
+        "forward_guard"
+    };
+    if !es_input {
+        let cabeceras: Vec<&str> = cadena
+            .iter()
+            .copied()
+            .filter(|l| l.trim_start().starts_with("type "))
+            .collect();
+        if cabeceras.len() != 1 {
+            return Err(
+                "forward_guard debe tener exactamente una cabecera type/hook/policy".to_string(),
+            );
+        }
+        if cabeceras[0].trim() != "type filter hook forward priority -5; policy drop;" {
+            return Err(
+                "forward_guard debe usar type filter hook forward priority -5; policy drop;"
+                    .to_string(),
+            );
+        }
+    }
     for line in cadena {
         if let Some(dev) = dev_de_campo(line, "iifname") {
+            if !es_input && dev == spec.tun {
+                continue;
+            }
             if !spec.clientes.iter().any(|c| c.iface == dev) {
                 return Err(format!(
                     "{} contiene reglas de cliente para la interfaz no cliente '{}'",
@@ -282,9 +309,7 @@ pub fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> Result<(
 pub fn nombre_cadena_nft_valido(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub fn parse_list_tables(salida: &str) -> Result<Vec<(String, String)>, String> {
@@ -295,7 +320,8 @@ pub fn parse_list_tables(salida: &str) -> Result<Vec<(String, String)>, String> 
             continue;
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() != 3 || tokens[0] != "table" || tokens[1].is_empty() || tokens[2].is_empty() {
+        if tokens.len() != 3 || tokens[0] != "table" || tokens[1].is_empty() || tokens[2].is_empty()
+        {
             return Err(format!("salida inesperada de nft list tables: '{}'", line));
         }
         out.push((tokens[1].to_string(), tokens[2].to_string()));
@@ -359,7 +385,10 @@ pub fn interpretar_tabla_nft(
             }
             current = Some((name.to_string(), Vec::new()));
         } else {
-            return Err(format!("contenido nft no interpretable a nivel de tabla: '{}'", line));
+            return Err(format!(
+                "contenido nft no interpretable a nivel de tabla: '{}'",
+                line
+            ));
         }
     }
     if !cerrada || current.is_some() {
@@ -370,8 +399,8 @@ pub fn interpretar_tabla_nft(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::rules::generar_reglas_nft;
+    use super::*;
 
     fn spec_prueba(upstream: &str, hot: &str, eth: &str) -> KillswitchSpec {
         let mut clientes = Vec::new();
@@ -469,7 +498,10 @@ mod tests {
         assert!(!forward.contains("wlan0"));
 
         let mut lineas: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
-        let idx = lineas.iter().position(|l| l.trim() == "chain input_guard {").unwrap();
+        let idx = lineas
+            .iter()
+            .position(|l| l.trim() == "chain input_guard {")
+            .unwrap();
         lineas.insert(
             idx + 2,
             "        iifname \"wlan0\" counter drop".to_string(),
@@ -477,7 +509,10 @@ mod tests {
         assert!(validar_reglas_killswitch(&lineas.join("\n"), &spec).is_err());
 
         let mut lineas2: Vec<String> = rules.lines().map(|l| l.to_string()).collect();
-        let idx2 = lineas2.iter().position(|l| l.trim() == "chain output_guard {").unwrap();
+        let idx2 = lineas2
+            .iter()
+            .position(|l| l.trim() == "chain output_guard {")
+            .unwrap();
         lineas2.insert(
             idx2 + 2,
             "        oifname \"wlan0\" ip daddr 10.42.0.0/24 counter accept".to_string(),
@@ -558,6 +593,101 @@ mod tests {
     }
 
     #[test]
+    fn forward_guard_exige_policy_drop_y_cabecera_valida() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+
+        let accept = rules.replace(
+            "type filter hook forward priority -5; policy drop;",
+            "type filter hook forward priority -5; policy accept;",
+        );
+        assert!(validar_reglas_killswitch(&accept, &spec)
+            .unwrap_err()
+            .contains("policy drop"));
+
+        let sin_cabecera = rules.replace(
+            "        type filter hook forward priority -5; policy drop;\n",
+            "",
+        );
+        assert!(validar_reglas_killswitch(&sin_cabecera, &spec)
+            .unwrap_err()
+            .contains("exactamente una cabecera"));
+
+        let duplicada = rules.replace(
+            "        type filter hook forward priority -5; policy drop;\n",
+            "        type filter hook forward priority -5; policy drop;\n        type filter hook forward priority -5; policy drop;\n",
+        );
+        assert!(validar_reglas_killswitch(&duplicada, &spec)
+            .unwrap_err()
+            .contains("exactamente una cabecera"));
+
+        let prioridad_mala = rules.replace(
+            "type filter hook forward priority -5; policy drop;",
+            "type filter hook forward priority 0; policy drop;",
+        );
+        assert!(validar_reglas_killswitch(&prioridad_mala, &spec).is_err());
+    }
+
+    #[test]
+    fn forward_guard_rechaza_reglas_incompletas_duplicadas_o_bypass() {
+        let spec = spec_prueba("wwan0", "wlan0", "eth0");
+        let rules = generar_reglas_nft(&spec);
+        validar_reglas_killswitch(&rules, &spec).unwrap();
+
+        let retorno_wlan = "iifname \"tun0\" oifname \"wlan0\" ct state established,related ip daddr 10.42.0.0/24 counter accept";
+        assert!(rules.contains(retorno_wlan));
+
+        let sin_retorno = rules.replace(&format!("        {}\n", retorno_wlan), "");
+        assert!(validar_reglas_killswitch(&sin_retorno, &spec)
+            .unwrap_err()
+            .contains("adicionales, faltantes o duplicadas"));
+
+        let retorno_duplicado = rules.replace(
+            &format!("        {}\n", retorno_wlan),
+            &format!("        {}\n        {}\n", retorno_wlan, retorno_wlan),
+        );
+        assert!(validar_reglas_killswitch(&retorno_duplicado, &spec)
+            .unwrap_err()
+            .contains("adicionales, faltantes o duplicadas"));
+
+        let retorno_sin_ct = rules.replace(
+            retorno_wlan,
+            "iifname \"tun0\" oifname \"wlan0\" ip daddr 10.42.0.0/24 counter accept",
+        );
+        assert!(validar_reglas_killswitch(&retorno_sin_ct, &spec).is_err());
+
+        let retorno_a_upstream = rules.replace(
+            retorno_wlan,
+            "iifname \"tun0\" oifname \"wwan0\" ct state established,related ip daddr 10.42.0.0/24 counter accept",
+        );
+        assert!(validar_reglas_killswitch(&retorno_a_upstream, &spec).is_err());
+
+        for iface in ["veth1234", "docker0", "virbr0", "br-desconocida"] {
+            let bypass = rules.replace(
+                "        iifname \"wlan0\" counter drop\n",
+                &format!(
+                    "        iifname \"wlan0\" counter drop\n        iifname \"{}\" oifname \"wwan0\" counter accept\n",
+                    iface
+                ),
+            );
+            let err = validar_reglas_killswitch(&bypass, &spec).unwrap_err();
+            assert!(
+                err.contains("interfaz no cliente") || err.contains("adicionales"),
+                "bypass por {} no fue rechazado: {}",
+                iface,
+                err
+            );
+        }
+
+        let cliente_a_upstream = rules.replace(
+            "iifname \"wlan0\" oifname \"tun0\" counter accept",
+            "iifname \"wlan0\" oifname \"wwan0\" counter accept",
+        );
+        assert!(validar_reglas_killswitch(&cliente_a_upstream, &spec).is_err());
+    }
+
+    #[test]
     fn interpretar_tabla_nft_acepta_formato_actual_y_rechaza_malformados() {
         let spec = spec_prueba("wwan0", "wlan0", "eth0");
         let owner = "pm_owner_0123456789abcdef0123456789abcdef";
@@ -581,7 +711,8 @@ mod tests {
         assert!(interpretar_tabla_nft(cadena_incompleta, "p51_proxy_guard").is_err());
         let cadena_invalida = "table inet p51_proxy_guard {\n    chain in/put {\n    }\n}\n";
         assert!(interpretar_tabla_nft(cadena_invalida, "p51_proxy_guard").is_err());
-        let duplicada = "table inet p51_proxy_guard {\n    chain a {\n    }\n    chain a {\n    }\n}\n";
+        let duplicada =
+            "table inet p51_proxy_guard {\n    chain a {\n    }\n    chain a {\n    }\n}\n";
         assert!(interpretar_tabla_nft(duplicada, "p51_proxy_guard").is_err());
         let llave_en_cuerpo =
             "table inet p51_proxy_guard {\n    chain a {\n        counter { x }\n    }\n}\n";

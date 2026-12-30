@@ -10310,6 +10310,47 @@ mod tests {
     }
 
     #[test]
+    fn actualizacion_f3_00_conserva_forward_policy_drop_y_propiedad() {
+        let (base, dir) = dir_propiedad_test("f3-02-actualizacion-propiedad");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, '5');
+        let mock = MockNft::new();
+        preparar_propiedad(&dir, uid, &mock, &rec);
+        let spec_nuevo = construir_spec_killswitch(&roles, "wwan0", "10.221.171.99").unwrap();
+        let nuevo = actualizar_killswitch_con(&mock, &spec_nuevo, &roles, &dir, uid).unwrap();
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.batches().len(), 1);
+        assert!(!mock.batches()[0].contains("delete table"));
+        let reglas = mock.tabla("p51_proxy_guard").unwrap();
+        validar_reglas_killswitch(&reglas, &spec_nuevo).unwrap();
+        let forward = cadena_de(&reglas, "forward_guard");
+        assert!(forward.contains("type filter hook forward priority -5; policy drop;"));
+        assert!(forward.contains(
+            "iifname \"tun0\" oifname \"wlan0\" ct state established,related ip daddr 10.42.0.0/24 counter accept"
+        ));
+        assert!(!forward.contains("veth"));
+        assert!(!forward.contains("docker0"));
+        assert!(!forward.contains("virbr0"));
+        assert_eq!(nuevo.owner_chain, rec.owner_chain);
+        assert_eq!(nuevo.installation_id, rec.installation_id);
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(nuevo.clone())
+        );
+        assert!(matches!(
+            evaluar_propiedad_tabla(
+                "p51_proxy_guard",
+                &ExistenciaTabla::Existe { reglas },
+                Ok(Some(nuevo))
+            )
+            .unwrap(),
+            PropiedadTabla::Propia(_)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn desactivacion_explicita_retira_solo_con_propiedad_verificada() {
         let (base, dir) = dir_propiedad_test("f3-desactivacion-explicita");
         let uid = uid_prueba();

@@ -57,7 +57,7 @@ El diseño es **fail-closed**: si algo falla durante la activación, el sistema 
   - Si no soporta UDP → DNS over TLS (TCP/853) para evitar los timeouts de 5 s del fallback TCP/53 de `systemd-resolved`.
 - **Kill switch nftables fail-closed** con tres cadenas:
   - `output_guard`: filtra la salida del host.
-  - `forward_guard`: filtra el tráfico de los clientes LAN hacia internet.
+  - `forward_guard`: política `drop` por defecto; solo permite IPv4 de las redes de clientes configuradas hacia el túnel y el retorno establecido/relacionado desde el túnel hacia esas mismas redes.
   - `input_guard`: aísla los servicios del host de los clientes LAN (con excepciones para DHCP, DNS, ICMP y conexiones establecidas). Las reglas de clientes se generan para todas las interfaces configuradas de hotspot/Ethernet deduplicadas, excluyendo siempre la interfaz upstream.
 - **GUI con eframe/egui 0.37**: 8 pestañas (Panel, Proxy, Hotspot, Ethernet, Herramientas, Registro, Ajustes, Ayuda).
 - **CLI clásico** con menú numerado.
@@ -352,9 +352,12 @@ Tabla `p51_proxy_guard` (nombre configurable) en `inet`. Tres cadenas con `polic
 - SOCKS5 TCP+UDP al `proxy_ip:proxy_port` desde la iface upstream
 - `counter drop` (todo lo demás)
 
-**`forward_guard`** — tráfico enrutado de clientes:
-- Hotspot: drop IPv6, drop si `saddr != 10.42.0.0/24`, accept si `oifname tun0`, drop resto
-- Ethernet: ídem con `192.168.1.0/24`
+**`forward_guard`** — tráfico enrutado (hook `forward`, prioridad `-5`, **`policy drop`**):
+- Por defecto se descarta todo el forwarding no contemplado. No se usa `policy accept`.
+- Hotspot (`wlan0` en el ejemplo): drop IPv6, drop si `saddr != 10.42.0.0/24`, accept solo si `oifname tun0`, drop del resto.
+- Ethernet (`eth0` en el ejemplo): ídem con `192.168.1.0/24`.
+- Retorno desde el túnel: para cada interfaz cliente se acepta únicamente `iifname tun0 oifname <cliente> ct state established,related ip daddr <red-cliente>`.
+- Cualquier tráfico reenviado desde `veth*`, `docker0`, `virbr0`, otra interfaz no configurada, el upstream o el propio túnel hacia una salida no autorizada no coincide con ninguna regla y cae en la política `drop`.
 
 **`input_guard`** — tráfico entrante al host:
 - Para cada interfaz compartida (`@HOTSPOT_DEV@`, `@ETHERNET_DEV@`):
@@ -366,8 +369,9 @@ Tabla `p51_proxy_guard` (nombre configurable) en `inet`. Tres cadenas con `polic
   6. `ip saddr != @NETWORK@` drop (solo conexiones nuevas no autorizadas)
   7. DNS UDP/TCP 53 desde la subred accept (siempre que el host preste DNS)
   8. `counter drop` final
-- La cadena tiene `policy accept`; las reglas de clientes se generan para las interfaces configuradas de hotspot/Ethernet que no sean el upstream. Si una interfaz configurada coincide con el upstream, se excluye de `input_guard`, `forward_guard` y de las excepciones LAN de `output_guard`; el upstream conserva solo las excepciones SOCKS5 TCP/UDP y DHCPv4. Las interfaces no incluidas explícitamente no se filtran.
-- La validación comprueba el orden de las reglas por interfaz (incluido `ct state established,related` antes del descarte por origen), la ausencia de reglas de clientes sobre el upstream y la coincidencia entre el upstream registrado en el estado y el obtenido con `ip -4 route get <proxy_ip>`. Una discrepancia o incertidumbre deja el estado como degradado/indeterminado sin retirar ni reemplazar la tabla. La compatibilidad del formato de salida de `nft list table` entre Arch/CachyOS y Fedora queda pendiente de validación real en ambas distribuciones.
+- `forward_guard` exige cabecera exacta `type filter hook forward priority -5; policy drop;` y el conjunto exacto y ordenado de reglas por cliente y retorno. Una regla adicional, duplicada, faltante, un `policy accept`, una excepción para una interfaz no configurada o una salida directa a upstream provoca rechazo de la validación. Las reglas de clientes se generan para las interfaces configuradas de hotspot/Ethernet que no sean el upstream. Si una interfaz configurada coincide con el upstream, se excluye de `input_guard`, `forward_guard` y de las excepciones LAN de `output_guard`; el upstream conserva solo las excepciones SOCKS5 TCP/UDP y DHCPv4.
+- `input_guard` mantiene `policy accept` con las reglas explícitas de aislamiento para las interfaces compartidas; no pretende filtrar tráfico entrante desde `lo` ni desde interfaces no compartidas.
+- La validación comprueba el orden de las reglas por interfaz (incluido `ct state established,related` antes del descarte por origen en `input_guard`), la política `drop` y las reglas de retorno de `forward_guard`, la ausencia de reglas de clientes sobre el upstream y la coincidencia entre el upstream registrado en el estado y el obtenido con `ip -4 route get <proxy_ip>`. Una discrepancia o incertidumbre deja el estado como degradado/indeterminado sin retirar ni reemplazar la tabla. La compatibilidad del formato de salida de `nft list table` entre Arch/CachyOS y Fedora queda pendiente de validación real en ambas distribuciones; las pruebas de forwarding usan reglas generadas, un evaluador de pruebas y mocks, no nftables real.
 
 ### Estrategia DNS
 
@@ -570,6 +574,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 - El kill switch `nftables` se instala **antes** de cambiar la ruta por defecto.
 - Si `tun2socks` muere, `tun0` desaparece pero el kill switch sigue bloqueando la salida → el host queda sin red (no hay fuga).
 - Al desactivar, el kill switch se quita **al final**, después de retirar `tun0` y sus rutas.
+- Mientras el kill switch está activo, `forward_guard` usa `policy drop`: ningún tráfico reenviado desde interfaces no contempladas (`veth*`, `docker0`, `virbr0`, desconocidas) puede salir directamente por una interfaz física ni acceder por omisión al túnel.
 
 ### Aislamiento de clientes LAN
 
@@ -595,6 +600,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 ### Lo que **no** hace
 
 - No pretende filtrar tráfico entrante desde `lo` ni desde interfaces no compartidas; las reglas de `input_guard` se aplican a las interfaces configuradas como hotspot/Ethernet que no sean el upstream. No existe actualmente una opción de configuración para desactivar `input_guard`.
+- En forwarding sí se aplica denegación por defecto: `forward_guard` usa `policy drop` y bloquea tráfico reenviado por interfaces no configuradas, incluidos puentes o `veth` ajenos al hotspot/Ethernet gestionados.
 - No permite iniciar conexiones nuevas desde clientes LAN al host (excepto los casos documentados arriba).
 - No termina sesiones ya establecidas al activar el aislamiento (`ct state established,related` las mantiene).
 - No soporta IPv6 tunelizado (bloqueado globalmente fuera de loopback).
