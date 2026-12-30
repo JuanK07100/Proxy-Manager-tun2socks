@@ -30,6 +30,8 @@ use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption}
 use proxy_manager::core::dns::{
     evaluar_estado_resolved, planificar_dns_tunel, transporte_dns_efectivo,
 };
+use proxy_manager::core::ethernet::EthernetProfile;
+use proxy_manager::core::hotspot::HotspotProfile;
 use proxy_manager::core::firewall::{
     cabecera_tabla_coincide, construir_spec_killswitch, generar_reglas_nft_con_marca,
     interpretar_tabla_nft, parse_list_tables, serializar_registro_propietario,
@@ -3081,30 +3083,14 @@ fn check_perfil_hotspot() -> Result<(), String> {
     if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
         return Err(format!("No existe el perfil NetworkManager '{}'.", conn));
     }
-    let iface = nmcli_get(&conn, "connection.interface-name");
-    let mode = nmcli_get(&conn, "802-11-wireless.mode");
-    let ipv4 = nmcli_get(&conn, "ipv4.method");
-    let ipv6 = nmcli_get(&conn, "ipv6.method");
+    let perfil = HotspotProfile {
+        interface: nmcli_get(&conn, "connection.interface-name"),
+        mode: nmcli_get(&conn, "802-11-wireless.mode"),
+        ipv4_method: nmcli_get(&conn, "ipv4.method"),
+        ipv6_method: nmcli_get(&conn, "ipv6.method"),
+    };
     let hot = hotspot_iface();
-    if !iface.is_empty() && iface != hot {
-        return Err(format!(
-            "El perfil usa '{}', pero la interfaz hotspot configurada es '{}'.",
-            iface, hot
-        ));
-    }
-    if mode != "ap" {
-        return Err("El perfil no esta configurado en modo AP.".to_string());
-    }
-    if ipv4 != "shared" {
-        return Err("El perfil debe utilizar ipv4.method shared.".to_string());
-    }
-    if ipv6 != "disabled" {
-        return Err(format!(
-            "El perfil debe tener ipv6.method disabled. Corrigelo con: sudo nmcli connection modify '{}' ipv6.method disabled",
-            conn
-        ));
-    }
-    Ok(())
+    proxy_manager::core::hotspot::validar_perfil_hotspot(&perfil, &hot, &conn)
 }
 
 fn validar_perfil_hotspot() -> bool {
@@ -3117,13 +3103,6 @@ fn validar_perfil_hotspot() -> bool {
     }
 }
 
-fn normalize_dhcp_range(s: &str) -> String {
-    s.split(',')
-        .map(|p| p.trim())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 fn check_perfil_ethernet() -> Result<(), String> {
     let conn = ethernet_conn();
     if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
@@ -3132,48 +3111,25 @@ fn check_perfil_ethernet() -> Result<(), String> {
             conn
         ));
     }
-    let iface = nmcli_get(&conn, "connection.interface-name");
-    let method = nmcli_get(&conn, "ipv4.method");
-    let addresses = nmcli_get(&conn, "ipv4.addresses");
-    let dhcp_range = nmcli_get(&conn, "ipv4.shared-dhcp-range");
-    let ipv6 = nmcli_get(&conn, "ipv6.method");
-    let never_default = nmcli_get(&conn, "ipv4.never-default");
-    let autoconnect = nmcli_get(&conn, "connection.autoconnect");
-
+    let perfil = EthernetProfile {
+        interface: nmcli_get(&conn, "connection.interface-name"),
+        ipv4_method: nmcli_get(&conn, "ipv4.method"),
+        ipv4_addresses: nmcli_get(&conn, "ipv4.addresses"),
+        ipv4_shared_dhcp_range: nmcli_get(&conn, "ipv4.shared-dhcp-range"),
+        ipv6_method: nmcli_get(&conn, "ipv6.method"),
+        ipv4_never_default: nmcli_get(&conn, "ipv4.never-default"),
+        autoconnect: nmcli_get(&conn, "connection.autoconnect"),
+    };
     let eth = ethernet_iface();
-    if !iface.is_empty() && iface != eth {
-        return Err(format!(
-            "El perfil '{}' esta ligado a '{}', no a '{}'.",
-            conn, iface, eth
-        ));
-    }
-    if method != "shared" {
-        return Err("El perfil Ethernet debe usar ipv4.method shared.".to_string());
-    }
     let eth_addr = ethernet_address();
-    if addresses != eth_addr {
-        return Err(format!(
-            "Direccion incorrecta en {}: '{}' (esperada: {}).",
-            conn, addresses, eth_addr
-        ));
-    }
     let expected_range = ethernet_dhcp_range();
-    if normalize_dhcp_range(&dhcp_range) != normalize_dhcp_range(&expected_range) {
-        return Err(format!(
-            "Rango DHCP incorrecto: '{}' (esperado: {}).",
-            dhcp_range, expected_range
-        ));
-    }
-    if ipv6 != "disabled" {
-        return Err("El perfil Ethernet debe tener IPv6 desactivado.".to_string());
-    }
-    if autoconnect != "no" {
-        return Err("El perfil debe mantener connection.autoconnect=no para evitar compartir sin el kill switch.".to_string());
-    }
-    match never_default.as_str() {
-        "yes" | "si" | "sí" | "true" | "1" => Ok(()),
-        _ => Err("El perfil debe tener ipv4.never-default=yes.".to_string()),
-    }
+    proxy_manager::core::ethernet::validar_perfil_ethernet(
+        &perfil,
+        &eth,
+        &conn,
+        &eth_addr,
+        &expected_range,
+    )
 }
 
 fn validar_perfil_ethernet() -> bool {
