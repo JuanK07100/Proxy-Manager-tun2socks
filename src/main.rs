@@ -21,10 +21,14 @@ use zip::ZipArchive;
 mod curl_config;
 mod gui;
 mod pidfile;
+mod process_identity;
 mod tun2socks_yaml;
 
 use curl_config::{serializar_curl_config, CurlConfigOption};
 use pidfile::{parse_pidfile, PidFileInfo};
+use process_identity::{
+    cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks,
+};
 use tun2socks_yaml::Tun2socksYaml;
 
 // ========================= CONFIGURACION =========================
@@ -1183,19 +1187,6 @@ fn eliminar_archivo_yaml_en(dir: &File, nombre: &str, uid_esperado: u32) -> io::
     Ok(())
 }
 
-fn cmdline_usa_config(args: &[String], ruta: &str) -> bool {
-    args.windows(2)
-        .any(|w| w[0] == "--config" && w[1] == ruta)
-        || args.iter().any(|a| a == &format!("--config={}", ruta))
-}
-
-fn cmdline_usa_legacy(args: &[String], tun_actual: &str) -> bool {
-    args.iter().any(|a| a == "--proxy")
-        && args
-            .windows(2)
-            .any(|w| w[0] == "--device" && w[1] == tun_actual)
-}
-
 fn args_config_en_runtime(args: &[String], runtime_dir: &Path) -> bool {
     let mut i = 0usize;
     while i < args.len() {
@@ -1294,13 +1285,6 @@ fn error_desaparicion(err: &io::Error) -> bool {
 
 fn proceso_desaparecido<F: FuenteProcesos>(fuente: &F, pid: i32, err: &io::Error) -> bool {
     error_desaparicion(err) && !fuente.existe(pid)
-}
-
-fn parse_cmdline(raw: &[u8]) -> Vec<String> {
-    raw.split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect()
 }
 
 fn estado_uso_yaml_con<F: FuenteProcesos>(
@@ -1501,13 +1485,7 @@ fn proxy_state_read() -> Option<ProxyState> {
 
 fn proc_start_ticks(pid: i32) -> Option<String> {
     let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
-    let idx = stat.rfind(") ")?;
-    let tail = &stat[idx + 2..];
-    let fields: Vec<&str> = tail.split_whitespace().collect();
-    if fields.len() <= 19 {
-        return None;
-    }
-    Some(fields[19].to_string())
+    parse_start_ticks(&stat)
 }
 
 fn leer_pidfile_en(path: &Path) -> Option<PidFileInfo> {
@@ -8863,31 +8841,6 @@ mod tests {
             validar_basename_yaml(&largo),
             pidfile::validar_basename_yaml_pidfile(&largo)
         );
-    }
-
-    #[test]
-    fn cmdline_reconoce_config_yaml_y_rechaza_rutas_distintas() {
-        let ruta = "/run/proxy-manager/proxy-manager-123-1-0.yaml";
-        let args = vec![
-            "/usr/local/bin/tun2socks".to_string(),
-            "--config".to_string(),
-            ruta.to_string(),
-        ];
-        assert!(cmdline_usa_config(&args, ruta));
-        assert!(!cmdline_usa_config(
-            &args,
-            "/run/proxy-manager/proxy-manager-123-1-1.yaml"
-        ));
-        let eq = vec![format!("--config={}", ruta)];
-        assert!(cmdline_usa_config(&eq, ruta));
-        let legacy = vec![
-            "tun2socks".to_string(),
-            "--device".to_string(),
-            "tun0".to_string(),
-            "--proxy".to_string(),
-            "socks5://127.0.0.1:1080".to_string(),
-        ];
-        assert!(!cmdline_usa_config(&legacy, ruta));
     }
 
     #[test]
