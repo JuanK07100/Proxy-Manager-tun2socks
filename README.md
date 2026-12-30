@@ -737,11 +737,22 @@ proxy-manager-rust/
 │   └── prototypes/        # prototipos aislados saneados de Fase 0
 ├── graphify-out/          # grafo y reporte de Graphify (cachés ignoradas)
 └── src/
-    ├── main.rs            # lógica principal + CLI + acciones internas
-    └── gui.rs             # GUI (eframe/egui)
+    ├── main.rs            # ejecutable principal: coordinación de la aplicación, CLI, acciones internas y persistencia segura
+    ├── lib.rs             # raíz de la biblioteca compartida
+    ├── gui.rs             # GUI (eframe/egui)
+    ├── core/
+    │   ├── mod.rs
+    │   ├── config.rs      # modelo Config, defaults, parseo, validación y serialización
+    │   └── curl_config.rs # serialización y escapado puro de configuración para curl
+    ├── tun2socks_yaml.rs  # configuración YAML tipada de tun2socks
+    ├── pidfile.rs         # formato y parseo del PIDFILE
+    ├── process_identity.rs # interpretación pura de identidad de procesos
+    ├── nft_rules.rs       # generación pura de reglas nftables
+    ├── nft_validation.rs  # validación estructural de reglas y tablas nftables
+    └── nft_ownership.rs   # modelo y formato del registro de propiedad nftables
 ```
 
-`main.rs` y `gui.rs` están en proceso de modularización (pendiente).
+La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config` y `curl_config`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada y la GUI siguen concentradas en `main.rs` y `gui.rs`, y los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
 
 ---
 

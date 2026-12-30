@@ -7,7 +7,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -26,6 +26,14 @@ mod pidfile;
 mod process_identity;
 mod tun2socks_yaml;
 
+use proxy_manager::core::config::{
+    aplicar_config_texto, percent_encode, serializar_config, valid_iface,
+    validar_cidr, validar_cidr_v4, validar_dhcp_range, validar_ip, validar_nft_table,
+    validar_perfil_nm, validar_ssid, Config, DEFAULT_ETHERNET_ADDRESS, DEFAULT_ETHERNET_CONN,
+    DEFAULT_ETHERNET_DHCP_RANGE, DEFAULT_ETHERNET_NETWORK, DEFAULT_HOTSPOT_CONN,
+    DEFAULT_HOTSPOT_NETWORK, DEFAULT_HOTSPOT_SSID, DEFAULT_KILLSWITCH_TABLE, DEFAULT_METRIC,
+    DEFAULT_PROXY_IP, DEFAULT_TUN, DEFAULT_TUN_ADDRESS, PROXY_PORT, TUN2SOCKS_DEFAULT,
+};
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
 use nft_ownership::{
     cadena_propietario_valida, es_hex_minusculas, serializar_registro_propietario,
@@ -40,24 +48,10 @@ use process_identity::{
 use tun2socks_yaml::Tun2socksYaml;
 
 // ========================= CONFIGURACION =========================
-const DEFAULT_PROXY_IP: &str = "10.221.171.82";
-const PROXY_PORT: u16 = 1080;
-
-const DEFAULT_TUN: &str = "tun0";
-const DEFAULT_METRIC: u32 = 1;
-const DEFAULT_TUN_ADDRESS: &str = "198.18.0.1/15";
-
-const DEFAULT_HOTSPOT_CONN: &str = "Proxy-Hotspot";
 const HOTSPOT_IFACE: &str = "wlp4s0";
-const DEFAULT_HOTSPOT_SSID: &str = "P51-Proxy";
-const DEFAULT_HOTSPOT_NETWORK: &str = "10.42.0.0/24";
 const DEFAULT_HOTSPOT_GATEWAY_CIDR: &str = "10.42.0.1/24";
 
-const DEFAULT_ETHERNET_CONN: &str = "Proxy-Ethernet";
 const ETHERNET_IFACE: &str = "enp0s25";
-const DEFAULT_ETHERNET_ADDRESS: &str = "192.168.1.2/24";
-const DEFAULT_ETHERNET_NETWORK: &str = "192.168.1.0/24";
-const DEFAULT_ETHERNET_DHCP_RANGE: &str = "192.168.1.117,192.168.1.254";
 
 const STATE: &str = "/run/proxy-toggle.state";
 const PIDFILE: &str = "/run/proxy-toggle.pid";
@@ -68,11 +62,9 @@ const UID_ROOT: u32 = 0;
 const SAVED_IP: &str = "/etc/proxy-toggle-ip";
 const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
 const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
-const DEFAULT_KILLSWITCH_TABLE: &str = "p51_proxy_guard";
 const NFT_OWNER_DIR: &str = "/etc/proxy-manager";
 const NFT_OWNER_FILE: &str = "nft-ownership";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
-const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
 const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
 const TUN2SOCKS_YAML_SUFFIX: &str = ".yaml";
 
@@ -366,56 +358,11 @@ fn ipv4_sin_prefijo(cidr: &str) -> String {
     cidr.split('/').next().unwrap_or(cidr).to_string()
 }
 
-#[derive(Clone)]
-struct Config {
-    proxy_ip: String,
-    proxy_port: u16,
-    proxy_user: String,
-    proxy_pass: String,
-    tun2socks: String,
-    socks: String,
-    ethernet_iface: String,
-    hotspot_iface: String,
-    tun: String,
-    tun_address: String,
-    metric: u32,
-    hotspot_ssid: String,
-    hotspot_network: String,
-    hotspot_conn: String,
-    ethernet_conn: String,
-    ethernet_address: String,
-    ethernet_network: String,
-    ethernet_dhcp_range: String,
-    killswitch_table: String,
+trait ConfigRuntime {
+    fn apply_runtime(&self);
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            proxy_ip: DEFAULT_PROXY_IP.to_string(),
-            proxy_port: PROXY_PORT,
-            proxy_user: String::new(),
-            proxy_pass: String::new(),
-            tun2socks: TUN2SOCKS_DEFAULT.to_string(),
-            socks: String::new(),
-            ethernet_iface: String::new(),
-            hotspot_iface: String::new(),
-            tun: DEFAULT_TUN.to_string(),
-            tun_address: DEFAULT_TUN_ADDRESS.to_string(),
-            metric: DEFAULT_METRIC,
-            hotspot_ssid: DEFAULT_HOTSPOT_SSID.to_string(),
-            hotspot_network: DEFAULT_HOTSPOT_NETWORK.to_string(),
-            hotspot_conn: DEFAULT_HOTSPOT_CONN.to_string(),
-            ethernet_conn: DEFAULT_ETHERNET_CONN.to_string(),
-            ethernet_address: DEFAULT_ETHERNET_ADDRESS.to_string(),
-            ethernet_network: DEFAULT_ETHERNET_NETWORK.to_string(),
-            ethernet_dhcp_range: DEFAULT_ETHERNET_DHCP_RANGE.to_string(),
-            killswitch_table: DEFAULT_KILLSWITCH_TABLE.to_string(),
-        }
-    }
-}
-
-impl Config {
+impl ConfigRuntime for Config {
     fn apply_runtime(&self) {
         if self.ethernet_iface.is_empty() {
             reset_ethernet_iface();
@@ -567,252 +514,21 @@ fn pausa() {
     let _ = read_line("Presiona Enter para continuar...");
 }
 
-fn validar_ip(s: &str) -> bool {
-    Ipv4Addr::from_str(s).is_ok()
-}
-
-fn valid_iface(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 15
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
-}
-
-fn validar_cidr_v4(s: &str) -> bool {
-    let (ip, prefix) = match s.split_once('/') {
-        Some(p) => p,
-        None => return false,
-    };
-    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    match prefix.parse::<u8>() {
-        Ok(p) if p <= 32 => {}
-        _ => return false,
-    }
-    validar_ip(ip)
-}
-
-fn validar_cidr(s: &str) -> bool {
-    let (ip_s, prefix_s) = match s.split_once('/') {
-        Some(p) => p,
-        None => return false,
-    };
-    if prefix_s.is_empty() || !prefix_s.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let ip = match IpAddr::from_str(ip_s) {
-        Ok(ip) => ip,
-        Err(_) => return false,
-    };
-    let prefix: u8 = match prefix_s.parse() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    match ip {
-        IpAddr::V4(_) => prefix <= 32,
-        IpAddr::V6(_) => prefix <= 128,
-    }
-}
-
-fn validar_ssid(s: &str) -> bool {
-    !s.trim().is_empty() && s.len() <= 32 && !s.chars().any(|c| c.is_control())
-}
-
-fn validar_perfil_nm(s: &str) -> bool {
-    !s.trim().is_empty() && !s.chars().any(|c| c.is_control())
-}
-
-fn validar_dhcp_range(s: &str) -> bool {
-    let parts: Vec<&str> = s.split(',').collect();
-    parts.len() == 2 && validar_ip(parts[0].trim()) && validar_ip(parts[1].trim())
-}
-
-fn validar_nft_table(s: &str) -> bool {
-    if s.is_empty() || s.len() > 64 {
-        return false;
-    }
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn load_config(cfg: &mut Config) {
     let content = match fs::read_to_string(CONFIG_FILE) {
         Ok(c) => c,
         Err(_) => return,
     };
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = match line.split_once('=') {
-            Some(kv) => kv,
-            None => continue,
-        };
-        let v = v.trim();
-        match k.trim() {
-            "proxy_ip" => {
-                if validar_ip(v) {
-                    cfg.proxy_ip = v.to_string();
-                }
-            }
-            "proxy_port" => {
-                if let Ok(p) = v.parse::<u16>() {
-                    if p >= 1 {
-                        cfg.proxy_port = p;
-                    }
-                }
-            }
-            "proxy_user" => cfg.proxy_user = percent_decode(v),
-            "proxy_pass" => cfg.proxy_pass = percent_decode(v),
-            "ethernet_iface" => {
-                if valid_iface(v) {
-                    cfg.ethernet_iface = v.to_string();
-                }
-            }
-            "hotspot_iface" => {
-                if valid_iface(v) {
-                    cfg.hotspot_iface = v.to_string();
-                }
-            }
-            "tun" => {
-                if valid_iface(v) {
-                    cfg.tun = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'tun' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "tun_address" => {
-                if validar_cidr(v) {
-                    cfg.tun_address = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'tun_address' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "metric" => {
-                if let Ok(m) = v.parse::<u32>() {
-                    cfg.metric = m;
-                } else {
-                    eprintln!("Aviso: valor invalido para 'metric' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "hotspot_ssid" => {
-                if validar_ssid(v) {
-                    cfg.hotspot_ssid = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'hotspot_ssid' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "hotspot_network" => {
-                if validar_cidr_v4(v) {
-                    cfg.hotspot_network = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'hotspot_network' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "hotspot_conn" => {
-                if validar_perfil_nm(v) {
-                    cfg.hotspot_conn = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'hotspot_conn' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "ethernet_conn" => {
-                if validar_perfil_nm(v) {
-                    cfg.ethernet_conn = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'ethernet_conn' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "ethernet_address" => {
-                if validar_cidr_v4(v) {
-                    cfg.ethernet_address = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'ethernet_address' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "ethernet_network" => {
-                if validar_cidr_v4(v) {
-                    cfg.ethernet_network = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'ethernet_network' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "ethernet_dhcp_range" => {
-                if validar_dhcp_range(v) {
-                    cfg.ethernet_dhcp_range = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'ethernet_dhcp_range' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            "killswitch_table" => {
-                if validar_nft_table(v) {
-                    cfg.killswitch_table = v.to_string();
-                } else {
-                    eprintln!("Aviso: valor invalido para 'killswitch_table' en {}; se conserva el valor por defecto.", CONFIG_FILE);
-                }
-            }
-            _ => {}
-        }
+    for clave in aplicar_config_texto(cfg, &content) {
+        eprintln!(
+            "Aviso: valor invalido para '{}' en {}; se conserva el valor por defecto.",
+            clave, CONFIG_FILE
+        );
     }
 }
 
 fn save_config(cfg: &Config) -> io::Result<()> {
-    let content = format!(
-        "proxy_ip={}\nproxy_port={}\nproxy_user={}\nproxy_pass={}\nethernet_iface={}\nhotspot_iface={}\ntun={}\ntun_address={}\nmetric={}\nhotspot_ssid={}\nhotspot_network={}\nhotspot_conn={}\nethernet_conn={}\nethernet_address={}\nethernet_network={}\nethernet_dhcp_range={}\nkillswitch_table={}\n",
-        cfg.proxy_ip,
-        cfg.proxy_port,
-        percent_encode(&cfg.proxy_user),
-        percent_encode(&cfg.proxy_pass),
-        cfg.ethernet_iface,
-        cfg.hotspot_iface,
-        cfg.tun,
-        cfg.tun_address,
-        cfg.metric,
-        cfg.hotspot_ssid,
-        cfg.hotspot_network,
-        cfg.hotspot_conn,
-        cfg.ethernet_conn,
-        cfg.ethernet_address,
-        cfg.ethernet_network,
-        cfg.ethernet_dhcp_range,
-        cfg.killswitch_table,
-    );
+    let content = serializar_config(cfg);
     write_private(CONFIG_FILE, &content)
 }
 
