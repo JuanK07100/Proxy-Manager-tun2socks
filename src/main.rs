@@ -14,7 +14,6 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
-use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
@@ -29,12 +28,23 @@ mod tun2socks_yaml;
 use proxy_manager::core::config::{
     aplicar_config_texto, percent_encode, serializar_config, valid_iface,
     validar_cidr, validar_cidr_v4, validar_dhcp_range, validar_ip, validar_nft_table,
-    validar_perfil_nm, validar_ssid, Config, DEFAULT_ETHERNET_ADDRESS, DEFAULT_ETHERNET_CONN,
-    DEFAULT_ETHERNET_DHCP_RANGE, DEFAULT_ETHERNET_NETWORK, DEFAULT_HOTSPOT_CONN,
-    DEFAULT_HOTSPOT_NETWORK, DEFAULT_HOTSPOT_SSID, DEFAULT_KILLSWITCH_TABLE, DEFAULT_METRIC,
-    DEFAULT_PROXY_IP, DEFAULT_TUN, DEFAULT_TUN_ADDRESS, PROXY_PORT, TUN2SOCKS_DEFAULT,
+    validar_perfil_nm, validar_ssid, Config, DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT,
+    TUN2SOCKS_DEFAULT,
 };
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
+use proxy_manager::core::state::{
+    ethernet_address, ethernet_conn, ethernet_dhcp_range, ethernet_iface_con_autodeteccion,
+    ethernet_network, hotspot_conn, hotspot_iface_con_autodeteccion, hotspot_network,
+    hotspot_ssid, killswitch_table, metric, parse_proxy_state, proxy_port_runtime,
+    reset_ethernet_address, reset_ethernet_conn, reset_ethernet_dhcp_range,
+    reset_ethernet_iface, reset_ethernet_network, reset_hotspot_conn, reset_hotspot_iface,
+    reset_hotspot_network, reset_hotspot_ssid, reset_killswitch_table, reset_metric, reset_tun,
+    reset_tun_address, serializar_proxy_state, set_ethernet_address, set_ethernet_conn,
+    set_ethernet_dhcp_range, set_ethernet_iface, set_ethernet_network, set_hotspot_conn,
+    set_hotspot_iface, set_hotspot_network, set_hotspot_ssid, set_killswitch_table, set_metric,
+    set_proxy_port_runtime, set_tun, set_tun_address, tun, tun_address, validar_estado_proxy,
+    ProxyState,
+};
 use nft_ownership::{
     cadena_propietario_valida, es_hex_minusculas, serializar_registro_propietario,
     EstadoInstalacionNft, NftOwnership, NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
@@ -77,9 +87,6 @@ const CONFIG_FILE: &str = "/etc/proxy-manager.conf";
 // =================================================================
 
 // ------------------------- Interfaces de red -------------------------
-static ETH_IFACE_RT: RwLock<String> = RwLock::new(String::new());
-static HOT_IFACE_RT: RwLock<String> = RwLock::new(String::new());
-
 fn _iface_prio(name: &str) -> u8 {
     let p = Path::new("/sys/class/net").join(name);
     let up = fs::read_to_string(p.join("operstate"))
@@ -152,184 +159,18 @@ fn detect_hotspot_iface() -> Option<String> {
 }
 
 fn ethernet_iface() -> String {
-    let mut g = ETH_IFACE_RT.write().unwrap();
-
-    if g.is_empty() {
-        *g = detect_ethernet_iface().unwrap_or_else(|| ETHERNET_IFACE.to_string());
-    }
-
-    g.clone()
+    ethernet_iface_con_autodeteccion(|| {
+        detect_ethernet_iface().unwrap_or_else(|| ETHERNET_IFACE.to_string())
+    })
 }
 
 fn hotspot_iface() -> String {
-    let mut g = HOT_IFACE_RT.write().unwrap();
-
-    if g.is_empty() {
-        *g = detect_hotspot_iface().unwrap_or_else(|| HOTSPOT_IFACE.to_string());
-    }
-
-    g.clone()
-}
-
-fn set_ethernet_iface(name: &str) {
-    *ETH_IFACE_RT.write().unwrap() = name.to_string();
-}
-
-fn set_hotspot_iface(name: &str) {
-    *HOT_IFACE_RT.write().unwrap() = name.to_string();
-}
-
-fn reset_ethernet_iface() {
-    *ETH_IFACE_RT.write().unwrap() = String::new();
-}
-
-fn reset_hotspot_iface() {
-    *HOT_IFACE_RT.write().unwrap() = String::new();
+    hotspot_iface_con_autodeteccion(|| {
+        detect_hotspot_iface().unwrap_or_else(|| HOTSPOT_IFACE.to_string())
+    })
 }
 
 // ------------------------- Parametros de red -------------------------
-static TUN_RT: RwLock<String> = RwLock::new(String::new());
-static TUN_ADDRESS_RT: RwLock<String> = RwLock::new(String::new());
-static METRIC_RT: RwLock<u32> = RwLock::new(DEFAULT_METRIC);
-static HOTSPOT_SSID_RT: RwLock<String> = RwLock::new(String::new());
-static HOTSPOT_NETWORK_RT: RwLock<String> = RwLock::new(String::new());
-static HOTSPOT_CONN_RT: RwLock<String> = RwLock::new(String::new());
-static ETHERNET_CONN_RT: RwLock<String> = RwLock::new(String::new());
-static ETHERNET_ADDRESS_RT: RwLock<String> = RwLock::new(String::new());
-static ETHERNET_NETWORK_RT: RwLock<String> = RwLock::new(String::new());
-static ETHERNET_DHCP_RANGE_RT: RwLock<String> = RwLock::new(String::new());
-static KILLSWITCH_TABLE_RT: RwLock<String> = RwLock::new(String::new());
-static PROXY_PORT_RT: RwLock<u16> = RwLock::new(PROXY_PORT);
-
-fn tun() -> String {
-    let g = TUN_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_TUN.to_string() } else { g.clone() }
-}
-fn set_tun(name: &str) {
-    *TUN_RT.write().unwrap() = name.to_string();
-}
-fn reset_tun() {
-    *TUN_RT.write().unwrap() = DEFAULT_TUN.to_string();
-}
-
-fn tun_address() -> String {
-    let g = TUN_ADDRESS_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_TUN_ADDRESS.to_string() } else { g.clone() }
-}
-fn set_tun_address(value: &str) {
-    *TUN_ADDRESS_RT.write().unwrap() = value.to_string();
-}
-fn reset_tun_address() {
-    *TUN_ADDRESS_RT.write().unwrap() = DEFAULT_TUN_ADDRESS.to_string();
-}
-
-fn metric() -> u32 {
-    *METRIC_RT.read().unwrap()
-}
-fn set_metric(value: u32) {
-    *METRIC_RT.write().unwrap() = value;
-}
-fn reset_metric() {
-    *METRIC_RT.write().unwrap() = DEFAULT_METRIC;
-}
-
-fn hotspot_ssid() -> String {
-    let g = HOTSPOT_SSID_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_HOTSPOT_SSID.to_string() } else { g.clone() }
-}
-fn set_hotspot_ssid(value: &str) {
-    *HOTSPOT_SSID_RT.write().unwrap() = value.to_string();
-}
-fn reset_hotspot_ssid() {
-    *HOTSPOT_SSID_RT.write().unwrap() = DEFAULT_HOTSPOT_SSID.to_string();
-}
-
-fn hotspot_network() -> String {
-    let g = HOTSPOT_NETWORK_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_HOTSPOT_NETWORK.to_string() } else { g.clone() }
-}
-fn set_hotspot_network(value: &str) {
-    *HOTSPOT_NETWORK_RT.write().unwrap() = value.to_string();
-}
-fn reset_hotspot_network() {
-    *HOTSPOT_NETWORK_RT.write().unwrap() = DEFAULT_HOTSPOT_NETWORK.to_string();
-}
-
-fn hotspot_conn() -> String {
-    let g = HOTSPOT_CONN_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_HOTSPOT_CONN.to_string() } else { g.clone() }
-}
-fn set_hotspot_conn(value: &str) {
-    *HOTSPOT_CONN_RT.write().unwrap() = value.to_string();
-}
-fn reset_hotspot_conn() {
-    *HOTSPOT_CONN_RT.write().unwrap() = DEFAULT_HOTSPOT_CONN.to_string();
-}
-
-fn ethernet_conn() -> String {
-    let g = ETHERNET_CONN_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_ETHERNET_CONN.to_string() } else { g.clone() }
-}
-fn set_ethernet_conn(value: &str) {
-    *ETHERNET_CONN_RT.write().unwrap() = value.to_string();
-}
-fn reset_ethernet_conn() {
-    *ETHERNET_CONN_RT.write().unwrap() = DEFAULT_ETHERNET_CONN.to_string();
-}
-
-fn ethernet_address() -> String {
-    let g = ETHERNET_ADDRESS_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_ETHERNET_ADDRESS.to_string() } else { g.clone() }
-}
-fn set_ethernet_address(value: &str) {
-    *ETHERNET_ADDRESS_RT.write().unwrap() = value.to_string();
-}
-fn reset_ethernet_address() {
-    *ETHERNET_ADDRESS_RT.write().unwrap() = DEFAULT_ETHERNET_ADDRESS.to_string();
-}
-
-fn ethernet_network() -> String {
-    let g = ETHERNET_NETWORK_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_ETHERNET_NETWORK.to_string() } else { g.clone() }
-}
-fn set_ethernet_network(value: &str) {
-    *ETHERNET_NETWORK_RT.write().unwrap() = value.to_string();
-}
-fn reset_ethernet_network() {
-    *ETHERNET_NETWORK_RT.write().unwrap() = DEFAULT_ETHERNET_NETWORK.to_string();
-}
-
-fn ethernet_dhcp_range() -> String {
-    let g = ETHERNET_DHCP_RANGE_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_ETHERNET_DHCP_RANGE.to_string() } else { g.clone() }
-}
-fn set_ethernet_dhcp_range(value: &str) {
-    *ETHERNET_DHCP_RANGE_RT.write().unwrap() = value.to_string();
-}
-fn reset_ethernet_dhcp_range() {
-    *ETHERNET_DHCP_RANGE_RT.write().unwrap() = DEFAULT_ETHERNET_DHCP_RANGE.to_string();
-}
-
-fn killswitch_table() -> String {
-    let g = KILLSWITCH_TABLE_RT.read().unwrap();
-    if g.is_empty() { DEFAULT_KILLSWITCH_TABLE.to_string() } else { g.clone() }
-}
-fn set_killswitch_table(value: &str) {
-    *KILLSWITCH_TABLE_RT.write().unwrap() = value.to_string();
-}
-fn reset_killswitch_table() {
-    *KILLSWITCH_TABLE_RT.write().unwrap() = DEFAULT_KILLSWITCH_TABLE.to_string();
-}
-
-fn proxy_port_runtime() -> u16 {
-    *PROXY_PORT_RT.read().unwrap()
-}
-fn set_proxy_port_runtime(value: u16) {
-    if value > 0 {
-        *PROXY_PORT_RT.write().unwrap() = value;
-    }
-}
-
 // Gateway IPv4 (con prefijo) derivado de una red CIDR.
 fn gateway_cidr_de_red(net: &str) -> Option<String> {
     let (ip_s, prefix_s) = net.split_once('/')?;
@@ -435,15 +276,6 @@ impl ConfigRuntime for Config {
             set_proxy_port_runtime(self.proxy_port);
         }
     }
-}
-
-struct ProxyState {
-    ip: String,
-    upstream_iface: String,
-    upstream_gw: String,
-    ipv6: String,
-    route_added: String,
-    udp_supported: String,
 }
 
 struct TempDir(PathBuf);
@@ -1183,26 +1015,7 @@ fn limpiar_yaml_si_libre(cfg: &Config, nombre: &str) -> bool {
 
 fn proxy_state_read() -> Option<ProxyState> {
     let content = fs::read_to_string(STATE).ok()?;
-    let mut it = content.split_whitespace();
-    let ip = it.next()?.to_string();
-    let iface = it.next()?.to_string();
-    if ip.is_empty() || iface.is_empty() {
-        return None;
-    }
-    let gw_raw = it.next().unwrap_or("-");
-    let gw = if gw_raw == "-" { String::new() } else { gw_raw.to_string() };
-    let ipv6 = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
-    let route_added = it.next().filter(|s| !s.is_empty()).unwrap_or("1").to_string();
-    // Estados antiguos: asumir que UDP no esta soportado.
-    let udp_supported = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
-    Some(ProxyState {
-        ip,
-        upstream_iface: iface,
-        upstream_gw: gw,
-        ipv6,
-        route_added,
-        udp_supported,
-    })
+    parse_proxy_state(&content)
 }
 
 fn proc_start_ticks(pid: i32) -> Option<String> {
@@ -1372,25 +1185,6 @@ fn ip_output(args: &[&str]) -> Result<String, String> {
         return Err(format!("ip {} fallo", args.join(" ")));
     }
     Ok(out_text(o))
-}
-
-fn validar_estado_proxy(st: &ProxyState, tun_dev: &str) -> Result<(), String> {
-    if !validar_ip(&st.ip) {
-        return Err(format!("IP del servidor SOCKS5 invalida en el estado: '{}'", st.ip));
-    }
-    if !valid_iface(&st.upstream_iface) {
-        return Err(format!(
-            "interfaz upstream invalida en el estado: '{}'",
-            st.upstream_iface
-        ));
-    }
-    if st.upstream_iface == tun_dev {
-        return Err(format!(
-            "el upstream registrado coincide con la interfaz del tunel '{}'",
-            tun_dev
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3388,15 +3182,16 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     } else {
         0
     };
-    let gw_state = if gw.is_empty() { "-" } else { gw.as_str() };
     let udp_flag = if udp_ok { "1" } else { "0" };
-    if let Err(e) = write_private(
-        STATE,
-        &format!(
-            "{} {} {} {} {} {}\n",
-            cfg.proxy_ip, iface, gw_state, ipv6, ruta_agregada, udp_flag
-        ),
-    ) {
+    let estado_proxy = ProxyState {
+        ip: cfg.proxy_ip.clone(),
+        upstream_iface: iface.clone(),
+        upstream_gw: gw.clone(),
+        ipv6: ipv6.to_string(),
+        route_added: ruta_agregada.to_string(),
+        udp_supported: udp_flag.to_string(),
+    };
+    if let Err(e) = write_private(STATE, &serializar_proxy_state(&estado_proxy)) {
         println!("No se pudo escribir el estado: {}", e);
         let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
         if ruta_agregada == 1 {

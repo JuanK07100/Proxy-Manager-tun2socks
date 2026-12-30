@@ -737,13 +737,14 @@ proxy-manager-rust/
 │   └── prototypes/        # prototipos aislados saneados de Fase 0
 ├── graphify-out/          # grafo y reporte de Graphify (cachés ignoradas)
 └── src/
-    ├── main.rs            # ejecutable principal: coordinación de la aplicación, CLI, acciones internas y persistencia segura
+    ├── main.rs            # ejecutable principal: coordinación de la aplicación, CLI, acciones internas, persistencia y operaciones del sistema
     ├── lib.rs             # raíz de la biblioteca compartida
-    ├── gui.rs             # GUI (eframe/egui)
+    ├── gui.rs             # GUI (eframe/egui), estado visual y presentación
     ├── core/
     │   ├── mod.rs
     │   ├── config.rs      # modelo Config, defaults, parseo, validación y serialización
-    │   └── curl_config.rs # serialización y escapado puro de configuración para curl
+    │   ├── curl_config.rs # serialización y escapado puro de configuración para curl
+    │   └── state.rs       # estado runtime compartido y modelo/parseo del estado persistente del proxy
     ├── tun2socks_yaml.rs  # configuración YAML tipada de tun2socks
     ├── pidfile.rs         # formato y parseo del PIDFILE
     ├── process_identity.rs # interpretación pura de identidad de procesos
@@ -752,7 +753,7 @@ proxy-manager-rust/
     └── nft_ownership.rs   # modelo y formato del registro de propiedad nftables
 ```
 
-La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config` y `curl_config`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada y la GUI siguen concentradas en `main.rs` y `gui.rs`, y los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
+La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config`, `curl_config` y `state`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada, las operaciones del sistema y la autodetección de interfaces siguen concentradas en `main.rs`; la GUI, su estado visual y la presentación permanecen en `gui.rs`. Los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
 
 ---
 
