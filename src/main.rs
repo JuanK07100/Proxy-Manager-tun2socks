@@ -20,11 +20,13 @@ use zip::ZipArchive;
 
 mod curl_config;
 mod gui;
+mod nft_rules;
 mod pidfile;
 mod process_identity;
 mod tun2socks_yaml;
 
 use curl_config::{serializar_curl_config, CurlConfigOption};
+use nft_rules::{generar_reglas_nft, ClienteNft, KillswitchSpec};
 use pidfile::{parse_pidfile, PidFileInfo};
 use process_identity::{
     cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks,
@@ -1768,13 +1770,6 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ClienteNft {
-    iface: String,
-    network: String,
-    es_ethernet: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct NftRoles {
     table: String,
     tun: String,
@@ -1783,16 +1778,6 @@ struct NftRoles {
     hotspot_network: String,
     ethernet_iface: String,
     ethernet_network: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct KillswitchSpec {
-    table: String,
-    tun: String,
-    upstream: String,
-    proxy_ip: String,
-    proxy_port: u16,
-    clientes: Vec<ClienteNft>,
 }
 
 fn construir_clientes_nft(
@@ -1881,122 +1866,6 @@ fn construir_spec_killswitch(
         proxy_port: roles.proxy_port,
         clientes,
     })
-}
-
-fn generar_reglas_nft(spec: &KillswitchSpec) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("table inet {} {{\n", spec.table));
-
-    out.push_str("    chain output_guard {\n");
-    out.push_str("        type filter hook output priority -5; policy accept;\n");
-    out.push_str("        oifname \"lo\" counter accept\n");
-    out.push_str("        meta nfproto ipv6 counter drop\n");
-    out.push_str(&format!("        oifname \"{}\" counter accept\n", spec.tun));
-    for c in &spec.clientes {
-        out.push_str(&format!(
-            "        # LAN permitida en la interfaz de clientes {}.\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        oifname \"{}\" ip daddr {} counter accept\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!(
-            "        oifname \"{}\" udp sport 67 udp dport 68 counter accept\n",
-            c.iface
-        ));
-        if c.es_ethernet {
-            out.push_str(&format!(
-                "        oifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
-                c.iface
-            ));
-        }
-    }
-    out.push_str(
-        "        # Unico trafico externo permitido al host: SOCKS5 por el upstream y DHCPv4.\n",
-    );
-    out.push_str(&format!(
-        "        oifname \"{}\" ip daddr {} tcp dport {} counter accept\n",
-        spec.upstream, spec.proxy_ip, spec.proxy_port
-    ));
-    out.push_str(&format!(
-        "        oifname \"{}\" ip daddr {} udp dport {} counter accept\n",
-        spec.upstream, spec.proxy_ip, spec.proxy_port
-    ));
-    out.push_str(&format!(
-        "        oifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
-        spec.upstream
-    ));
-    out.push_str("        counter drop\n");
-    out.push_str("    }\n");
-
-    out.push_str("    chain forward_guard {\n");
-    out.push_str("        type filter hook forward priority -5; policy accept;\n");
-    for c in &spec.clientes {
-        out.push_str(&format!(
-            "        # Clientes en {}: solo IPv4 de {} hacia el tunel.\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" meta nfproto ipv6 counter drop\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" ip saddr != {} counter drop\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" oifname \"{}\" counter accept\n",
-            c.iface, spec.tun
-        ));
-        out.push_str(&format!("        iifname \"{}\" counter drop\n", c.iface));
-    }
-    out.push_str("    }\n");
-
-    out.push_str("    chain input_guard {\n");
-    out.push_str("        type filter hook input priority filter - 5; policy accept;\n");
-    for c in &spec.clientes {
-        out.push_str(&format!(
-            "        # Clientes en {}: aislar servicios del host sin romper DHCP/DNS.\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" meta nfproto ipv6 counter drop\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" udp sport 68 udp dport 67 counter accept\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" udp sport 67 udp dport 68 counter accept\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" ct state established,related counter accept\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" icmp type echo-request counter accept\n",
-            c.iface
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" ip saddr != {} counter drop\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" ip saddr {} udp dport 53 counter accept\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!(
-            "        iifname \"{}\" ip saddr {} tcp dport 53 counter accept\n",
-            c.iface, c.network
-        ));
-        out.push_str(&format!("        iifname \"{}\" counter drop\n", c.iface));
-    }
-    out.push_str("    }\n");
-    out.push_str("}\n");
-    out
 }
 
 fn nft_tokens_sin_contadores(line: &str) -> Vec<&str> {
