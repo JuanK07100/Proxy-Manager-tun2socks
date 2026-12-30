@@ -18,7 +18,6 @@ use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
-mod curl_config;
 mod gui;
 mod nft_ownership;
 mod nft_rules;
@@ -27,7 +26,7 @@ mod pidfile;
 mod process_identity;
 mod tun2socks_yaml;
 
-use curl_config::{serializar_curl_config, CurlConfigOption};
+use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
 use nft_ownership::{
     cadena_propietario_valida, es_hex_minusculas, serializar_registro_propietario,
     EstadoInstalacionNft, NftOwnership, NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,

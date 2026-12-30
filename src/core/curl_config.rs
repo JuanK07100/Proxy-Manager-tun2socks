@@ -1,7 +1,7 @@
 // Serializacion y escapado puro de configuracion para curl.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CurlConfigOption {
+pub enum CurlConfigOption {
     Proxy,
     ProxyUser,
 }
@@ -36,7 +36,7 @@ fn escapar_valor_curl_config(valor: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub(crate) fn serializar_curl_config(
+pub fn serializar_curl_config(
     opciones: &[(CurlConfigOption, &str)],
 ) -> Result<String, String> {
     let mut out = String::new();
