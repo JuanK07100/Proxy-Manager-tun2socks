@@ -26,7 +26,7 @@ mod process_identity;
 mod tun2socks_yaml;
 
 use proxy_manager::core::config::{
-    aplicar_config_texto, percent_encode, serializar_config, validar_cidr, validar_cidr_v4,
+    aplicar_config_texto, serializar_config, validar_cidr, validar_cidr_v4,
     validar_dhcp_range, validar_ip, validar_nft_table, validar_perfil_nm, validar_ssid, Config,
     DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
 };
@@ -34,6 +34,7 @@ use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption}
 use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
 };
+use proxy_manager::core::socks5::{construir_proxy_socks5, probar_proxy_tcp, probar_proxy_udp};
 use proxy_manager::core::state::{
     ethernet_address, ethernet_conn, ethernet_dhcp_range, ethernet_iface_con_autodeteccion,
     ethernet_network, hotspot_conn, hotspot_iface_con_autodeteccion, hotspot_network,
@@ -332,20 +333,6 @@ fn load_config(cfg: &mut Config) {
 fn save_config(cfg: &Config) -> io::Result<()> {
     let content = serializar_config(cfg);
     write_private(CONFIG_FILE, &content)
-}
-
-fn construir_proxy_socks5(cfg: &Config) -> String {
-    if !cfg.proxy_user.is_empty() {
-        format!(
-            "socks5://{}:{}@{}:{}",
-            percent_encode(&cfg.proxy_user),
-            percent_encode(&cfg.proxy_pass),
-            cfg.proxy_ip,
-            cfg.proxy_port
-        )
-    } else {
-        format!("socks5://{}:{}", cfg.proxy_ip, cfg.proxy_port)
-    }
 }
 
 fn actualizar_proxy(cfg: &mut Config) {
@@ -2483,175 +2470,6 @@ fn ethernet_activo() -> bool {
 
 fn ethernet_en_interfaz_correcta() -> bool {
     connection_en_interfaz(&ethernet_conn(), &ethernet_iface())
-}
-
-fn probar_proxy_tcp(cfg: &Config) -> bool {
-    let ip = match Ipv4Addr::from_str(&cfg.proxy_ip) {
-        Ok(ip) => ip,
-        Err(_) => return false,
-    };
-    let addr = SocketAddr::from((ip, cfg.proxy_port));
-    TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_ok()
-}
-
-fn probar_proxy_udp(cfg: &Config) -> Result<bool, String> {
-    let ip = Ipv4Addr::from_str(&cfg.proxy_ip)
-        .map_err(|_| format!("IP del proxy no valida: {}", cfg.proxy_ip))?;
-    let addr = SocketAddr::from((ip, cfg.proxy_port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("TCP al proxy fallo: {}", e))?;
-
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    // Method negotiation (SOCKS5, RFC 1928).
-    let methods: Vec<u8> = if !cfg.proxy_user.is_empty() {
-        vec![0x00, 0x02]
-    } else {
-        vec![0x00]
-    };
-
-    let mut req = Vec::with_capacity(2 + methods.len());
-    req.push(0x05);
-    req.push(methods.len() as u8);
-    req.extend_from_slice(&methods);
-
-    stream
-        .write_all(&req)
-        .map_err(|e| format!("method negotiation write: {}", e))?;
-
-    let mut resp = [0u8; 2];
-    stream
-        .read_exact(&mut resp)
-        .map_err(|e| format!("method negotiation read: {}", e))?;
-
-    if resp[0] != 0x05 {
-        return Err(format!("SOCKS version invalida: 0x{:02x}", resp[0]));
-    }
-
-    if resp[1] == 0xFF {
-        return Err("El proxy rechazo todos los metodos de autenticacion".to_string());
-    }
-
-    let chosen_method = resp[1];
-    if !methods.contains(&chosen_method) {
-        return Err(format!(
-            "El proxy eligio un metodo no ofrecido: 0x{:02x}",
-            chosen_method
-        ));
-    }
-
-    // Autenticacion usuario/password si el proxy la solicita.
-    if chosen_method == 0x02 {
-        let user = cfg.proxy_user.as_bytes();
-        let pass = cfg.proxy_pass.as_bytes();
-
-        if user.len() > 255 || pass.len() > 255 {
-            return Err("Credenciales demasiado largas (>255 bytes)".to_string());
-        }
-
-        let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
-        auth.push(0x01);
-        auth.push(user.len() as u8);
-        auth.extend_from_slice(user);
-        auth.push(pass.len() as u8);
-        auth.extend_from_slice(pass);
-
-        stream
-            .write_all(&auth)
-            .map_err(|e| format!("auth write: {}", e))?;
-
-        let mut auth_resp = [0u8; 2];
-        stream
-            .read_exact(&mut auth_resp)
-            .map_err(|e| format!("auth read: {}", e))?;
-
-        if auth_resp[0] != 0x01 {
-            return Err(format!(
-                "SOCKS auth version invalida: 0x{:02x}",
-                auth_resp[0]
-            ));
-        }
-
-        if auth_resp[1] != 0x00 {
-            return Err(format!("Auth rechazada: status=0x{:02x}", auth_resp[1]));
-        }
-    } else if chosen_method != 0x00 {
-        return Err(format!(
-            "Metodo de auth inesperado: 0x{:02x}",
-            chosen_method
-        ));
-    }
-
-    // UDP ASSOCIATE con DST.ADDR=0.0.0.0 y DST.PORT=0.
-    let udp_req: [u8; 10] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-
-    stream
-        .write_all(&udp_req)
-        .map_err(|e| format!("UDP ASSOCIATE write: {}", e))?;
-
-    // Leer VER y REP del reply.
-    let mut reply = [0u8; 2];
-    stream
-        .read_exact(&mut reply)
-        .map_err(|e| format!("UDP ASSOCIATE read: {}", e))?;
-
-    if reply[0] != 0x05 {
-        return Err(format!(
-            "SOCKS version invalida en reply: 0x{:02x}",
-            reply[0]
-        ));
-    }
-
-    match reply[1] {
-        0x00 => {
-            // Validar RSV, ATYP y el resto de BND.ADDR/BND.PORT antes de
-            // considerar que el proxy soporta UDP ASSOCIATE.
-            let mut hdr = [0u8; 2];
-            stream
-                .read_exact(&mut hdr)
-                .map_err(|e| format!("UDP ASSOCIATE reply header read: {}", e))?;
-            if hdr[0] != 0x00 {
-                return Err(format!(
-                    "UDP ASSOCIATE reply con RSV invalido: 0x{:02x}",
-                    hdr[0]
-                ));
-            }
-            match hdr[1] {
-                0x01 => {
-                    let mut rest = [0u8; 6];
-                    stream
-                        .read_exact(&mut rest)
-                        .map_err(|e| format!("UDP ASSOCIATE reply IPv4 incompleto: {}", e))?;
-                }
-                0x03 => {
-                    let mut len = [0u8; 1];
-                    stream
-                        .read_exact(&mut len)
-                        .map_err(|e| format!("UDP ASSOCIATE reply dominio incompleto: {}", e))?;
-                    let mut rest = vec![0u8; len[0] as usize + 2];
-                    stream
-                        .read_exact(&mut rest)
-                        .map_err(|e| format!("UDP ASSOCIATE reply dominio incompleto: {}", e))?;
-                }
-                0x04 => {
-                    let mut rest = [0u8; 18];
-                    stream
-                        .read_exact(&mut rest)
-                        .map_err(|e| format!("UDP ASSOCIATE reply IPv6 incompleto: {}", e))?;
-                }
-                atyp => {
-                    return Err(format!(
-                        "UDP ASSOCIATE reply con ATYP invalido: 0x{:02x}",
-                        atyp
-                    ));
-                }
-            }
-            Ok(true)
-        }
-        0x07 => Ok(false),
-        rep => Err(format!("UDP ASSOCIATE rechazado: REP=0x{:02x}", rep)),
-    }
 }
 
 // ------------------------- IP del proxy -------------------------

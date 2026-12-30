@@ -745,6 +745,7 @@ proxy-manager-rust/
     │   ├── config.rs      # modelo Config, defaults, parseo, validación y serialización
     │   ├── curl_config.rs # serialización y escapado puro de configuración para curl
     │   ├── interfaces.rs  # validación, clasificación y selección pura de interfaces de red
+    │   ├── socks5.rs      # URI SOCKS5, conectividad TCP y negociación UDP ASSOCIATE
     │   └── state.rs       # estado runtime compartido y modelo/parseo del estado persistente del proxy
     ├── tun2socks_yaml.rs  # configuración YAML tipada de tun2socks
     ├── pidfile.rs         # formato y parseo del PIDFILE
@@ -754,7 +755,7 @@ proxy-manager-rust/
     └── nft_ownership.rs   # modelo y formato del registro de propiedad nftables
 ```
 
-La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config`, `curl_config`, `interfaces` y `state`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la GUI, su estado visual y la presentación permanecen en `gui.rs`. Los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
+La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config`, `curl_config`, `interfaces`, `socks5` y `state`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la GUI, su estado visual y la presentación permanecen en `gui.rs`. Los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
 
 ---
 
