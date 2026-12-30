@@ -1,7 +1,7 @@
 // Validacion estructural pura de reglas y tablas nftables.
 // Recibe texto y una especificacion explicita; no consulta ni modifica el sistema.
 
-use crate::nft_rules::{ClienteNft, KillswitchSpec};
+use super::rules::{ClienteNft, KillswitchSpec};
 
 fn nft_tokens_sin_contadores(line: &str) -> Vec<&str> {
     let raw: Vec<&str> = line.split_whitespace().collect();
@@ -266,7 +266,7 @@ fn validar_output_guard(cadena: &[&str], spec: &KillswitchSpec) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> Result<(), String> {
+pub fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> Result<(), String> {
     let output = extraer_cadena(rules, "output_guard")
         .ok_or_else(|| "falta la cadena output_guard".to_string())?;
     let forward = extraer_cadena(rules, "forward_guard")
@@ -279,7 +279,7 @@ pub(super) fn validar_reglas_killswitch(rules: &str, spec: &KillswitchSpec) -> R
     Ok(())
 }
 
-pub(super) fn nombre_cadena_nft_valido(name: &str) -> bool {
+pub fn nombre_cadena_nft_valido(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name
@@ -287,7 +287,23 @@ pub(super) fn nombre_cadena_nft_valido(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub(super) fn cabecera_tabla_coincide(reglas: &str, tabla: &str) -> bool {
+pub fn parse_list_tables(salida: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for raw in salida.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() != 3 || tokens[0] != "table" || tokens[1].is_empty() || tokens[2].is_empty() {
+            return Err(format!("salida inesperada de nft list tables: '{}'", line));
+        }
+        out.push((tokens[1].to_string(), tokens[2].to_string()));
+    }
+    Ok(out)
+}
+
+pub fn cabecera_tabla_coincide(reglas: &str, tabla: &str) -> bool {
     let first = match reglas.lines().map(str::trim).find(|l| !l.is_empty()) {
         Some(l) => l,
         None => return false,
@@ -296,7 +312,7 @@ pub(super) fn cabecera_tabla_coincide(reglas: &str, tabla: &str) -> bool {
     tokens == ["table", "inet", tabla, "{"]
 }
 
-pub(super) fn interpretar_tabla_nft(
+pub fn interpretar_tabla_nft(
     reglas: &str,
     tabla: &str,
 ) -> Result<Vec<(String, Vec<String>)>, String> {
@@ -355,7 +371,7 @@ pub(super) fn interpretar_tabla_nft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nft_rules::generar_reglas_nft;
+    use super::super::rules::generar_reglas_nft;
 
     fn spec_prueba(upstream: &str, hot: &str, eth: &str) -> KillswitchSpec {
         let mut clientes = Vec::new();

@@ -1,12 +1,16 @@
-// Modelo y formato persistente del registro de propiedad nftables (schema 2).
-// No accede a archivos ni al sistema; la validacion semantica y de propiedad
-// permanece en main.rs.
+// Modelo, formato persistente (schema 2) y validacion semantica del registro
+// de propiedad nftables. No accede a archivos ni al sistema; la persistencia y
+// la propiedad verificable de tablas reales permanecen en main.rs.
 
-pub(super) const NFT_OWNER_SCHEMA: u32 = 2;
-pub(super) const NFT_OWNER_CHAIN_PREFIX: &str = "pm_owner_";
+use crate::core::config::{validar_cidr_v4, validar_ip, validar_nft_table};
+use crate::core::interfaces::valid_iface;
+use super::rules::{construir_spec_killswitch, KillswitchSpec, NftRoles};
+
+pub const NFT_OWNER_SCHEMA: u32 = 2;
+pub const NFT_OWNER_CHAIN_PREFIX: &str = "pm_owner_";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EstadoInstalacionNft {
+pub enum EstadoInstalacionNft {
     Preparing,
     Owned,
 }
@@ -29,43 +33,103 @@ impl EstadoInstalacionNft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NftOwnership {
-    pub(super) schema: u32,
-    pub(super) state: EstadoInstalacionNft,
-    pub(super) installation_id: String,
-    pub(super) family: String,
-    pub(super) table: String,
-    pub(super) owner_chain: String,
-    pub(super) tun: String,
-    pub(super) upstream: String,
-    pub(super) proxy_ip: String,
-    pub(super) proxy_port: u16,
-    pub(super) hotspot_iface: String,
-    pub(super) hotspot_network: String,
-    pub(super) ethernet_iface: String,
-    pub(super) ethernet_network: String,
+pub struct NftOwnership {
+    pub schema: u32,
+    pub state: EstadoInstalacionNft,
+    pub installation_id: String,
+    pub family: String,
+    pub table: String,
+    pub owner_chain: String,
+    pub tun: String,
+    pub upstream: String,
+    pub proxy_ip: String,
+    pub proxy_port: u16,
+    pub hotspot_iface: String,
+    pub hotspot_network: String,
+    pub ethernet_iface: String,
+    pub ethernet_network: String,
 }
 
 impl NftOwnership {
-    pub(super) fn con_estado(&self, state: EstadoInstalacionNft) -> Self {
+    pub fn con_estado(&self, state: EstadoInstalacionNft) -> Self {
         let mut rec = self.clone();
         rec.state = state;
         rec
     }
+
+    pub fn spec(&self) -> Result<KillswitchSpec, String> {
+        self.validar_campos_basicos()?;
+        let roles = NftRoles {
+            table: self.table.clone(),
+            tun: self.tun.clone(),
+            proxy_port: self.proxy_port,
+            hotspot_iface: self.hotspot_iface.clone(),
+            hotspot_network: self.hotspot_network.clone(),
+            ethernet_iface: self.ethernet_iface.clone(),
+            ethernet_network: self.ethernet_network.clone(),
+        };
+        construir_spec_killswitch(&roles, &self.upstream, &self.proxy_ip)
+    }
+
+    pub fn validar_campos_basicos(&self) -> Result<(), String> {
+        if self.schema != NFT_OWNER_SCHEMA {
+            return Err(format!("schema de propiedad no soportado: {}", self.schema));
+        }
+        if self.family != "inet" {
+            return Err(format!("familia nftables no soportada: {}", self.family));
+        }
+        if !es_hex_minusculas(&self.installation_id, 32) {
+            return Err("installation_id invalido".to_string());
+        }
+        if !validar_nft_table(&self.table) {
+            return Err("nombre de tabla invalido en registro de propiedad".to_string());
+        }
+        if !cadena_propietario_valida(&self.owner_chain) {
+            return Err("cadena de propiedad invalida".to_string());
+        }
+        if !valid_iface(&self.tun) {
+            return Err("interfaz tun invalida en registro de propiedad".to_string());
+        }
+        if !valid_iface(&self.upstream) {
+            return Err("interfaz upstream invalida en registro de propiedad".to_string());
+        }
+        if self.tun == self.upstream {
+            return Err("la interfaz tun y la interfaz upstream no pueden coincidir".to_string());
+        }
+        if !validar_ip(&self.proxy_ip) {
+            return Err("IP SOCKS5 invalida en registro de propiedad".to_string());
+        }
+        if self.proxy_port == 0 {
+            return Err("puerto SOCKS5 invalido en registro de propiedad".to_string());
+        }
+        if !valid_iface(&self.hotspot_iface) {
+            return Err("interfaz hotspot invalida en registro de propiedad".to_string());
+        }
+        if !validar_cidr_v4(&self.hotspot_network) {
+            return Err("red hotspot invalida en registro de propiedad".to_string());
+        }
+        if !valid_iface(&self.ethernet_iface) {
+            return Err("interfaz Ethernet invalida en registro de propiedad".to_string());
+        }
+        if !validar_cidr_v4(&self.ethernet_network) {
+            return Err("red Ethernet invalida en registro de propiedad".to_string());
+        }
+        Ok(())
+    }
 }
 
-pub(super) fn es_hex_minusculas(s: &str, len: usize) -> bool {
+pub fn es_hex_minusculas(s: &str, len: usize) -> bool {
     s.len() == len && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
-pub(super) fn cadena_propietario_valida(chain: &str) -> bool {
+pub fn cadena_propietario_valida(chain: &str) -> bool {
     match chain.strip_prefix(NFT_OWNER_CHAIN_PREFIX) {
         Some(token) => es_hex_minusculas(token, 32),
         None => false,
     }
 }
 
-pub(super) fn serializar_registro_propietario(rec: &NftOwnership) -> String {
+pub fn serializar_registro_propietario(rec: &NftOwnership) -> String {
     format!(
         "schema={}\nstate={}\ninstallation_id={}\nfamily={}\ntable={}\nowner_chain={}\ntun={}\nupstream={}\nproxy_ip={}\nproxy_port={}\nhotspot_iface={}\nhotspot_network={}\nethernet_iface={}\nethernet_network={}\n",
         rec.schema,
@@ -85,7 +149,7 @@ pub(super) fn serializar_registro_propietario(rec: &NftOwnership) -> String {
     )
 }
 
-pub(super) fn parse_registro_propietario(content: &str) -> Result<NftOwnership, String> {
+pub fn parse_registro_propietario(content: &str) -> Result<NftOwnership, String> {
     let mut schema: Option<u32> = None;
     let mut state: Option<EstadoInstalacionNft> = None;
     let mut installation_id: Option<String> = None;

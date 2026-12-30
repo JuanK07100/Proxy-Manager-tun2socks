@@ -18,9 +18,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 mod gui;
-mod nft_ownership;
-mod nft_rules;
-mod nft_validation;
 mod pidfile;
 mod process_identity;
 
@@ -30,6 +27,12 @@ use proxy_manager::core::config::{
     DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
 };
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
+use proxy_manager::core::firewall::{
+    cabecera_tabla_coincide, construir_spec_killswitch, generar_reglas_nft_con_marca,
+    interpretar_tabla_nft, parse_list_tables, serializar_registro_propietario,
+    validar_reglas_killswitch, EstadoInstalacionNft, KillswitchSpec, NftOwnership, NftRoles,
+    NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
+};
 use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
 };
@@ -47,12 +50,6 @@ use proxy_manager::core::state::{
     set_proxy_port_runtime, set_tun, set_tun_address, tun, tun_address, validar_estado_proxy,
     ProxyState,
 };
-use nft_ownership::{
-    cadena_propietario_valida, es_hex_minusculas, serializar_registro_propietario,
-    EstadoInstalacionNft, NftOwnership, NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
-};
-use nft_rules::{generar_reglas_nft, ClienteNft, KillswitchSpec};
-use nft_validation::{cabecera_tabla_coincide, interpretar_tabla_nft, validar_reglas_killswitch};
 use pidfile::{parse_pidfile, PidFileInfo};
 use process_identity::{
     cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks,
@@ -1239,105 +1236,6 @@ where
     Ok(registrado.to_string())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NftRoles {
-    table: String,
-    tun: String,
-    proxy_port: u16,
-    hotspot_iface: String,
-    hotspot_network: String,
-    ethernet_iface: String,
-    ethernet_network: String,
-}
-
-fn construir_clientes_nft(
-    upstream: &str,
-    hot_iface: &str,
-    hot_net: &str,
-    eth_iface: &str,
-    eth_net: &str,
-) -> Result<Vec<ClienteNft>, String> {
-    if !valid_iface(upstream) {
-        return Err("interfaz upstream no valida".to_string());
-    }
-    if !valid_iface(hot_iface) {
-        return Err(format!("interfaz hotspot no valida: '{}'", hot_iface));
-    }
-    if !valid_iface(eth_iface) {
-        return Err(format!("interfaz Ethernet no valida: '{}'", eth_iface));
-    }
-    if !validar_cidr_v4(hot_net) {
-        return Err(format!("red del hotspot no valida: '{}'", hot_net));
-    }
-    if !validar_cidr_v4(eth_net) {
-        return Err(format!("red Ethernet no valida: '{}'", eth_net));
-    }
-
-    let entradas = [
-        (hot_iface, hot_net, false),
-        (eth_iface, eth_net, true),
-    ];
-    let mut clientes: Vec<ClienteNft> = Vec::new();
-    for (iface, net, es_ethernet) in entradas {
-        if iface == upstream {
-            continue;
-        }
-        if let Some(existente) = clientes.iter_mut().find(|c| c.iface == iface) {
-            if existente.network != net {
-                return Err(format!(
-                    "la interfaz '{}' esta configurada con redes incompatibles: {} y {}",
-                    iface, existente.network, net
-                ));
-            }
-            existente.es_ethernet = existente.es_ethernet || es_ethernet;
-        } else {
-            clientes.push(ClienteNft {
-                iface: iface.to_string(),
-                network: net.to_string(),
-                es_ethernet,
-            });
-        }
-    }
-    Ok(clientes)
-}
-
-fn construir_spec_killswitch(
-    roles: &NftRoles,
-    upstream: &str,
-    proxy_ip: &str,
-) -> Result<KillswitchSpec, String> {
-    if !validar_nft_table(&roles.table) {
-        return Err("tabla nftables no valida para el kill switch".to_string());
-    }
-    if !valid_iface(&roles.tun) {
-        return Err("interfaz del tunel no valida".to_string());
-    }
-    if !valid_iface(upstream) {
-        return Err("interfaz upstream no valida".to_string());
-    }
-    if !validar_ip(proxy_ip) {
-        return Err("IP SOCKS5 no valida para el kill switch".to_string());
-    }
-    if roles.proxy_port == 0 {
-        return Err("puerto SOCKS5 no valido para el kill switch".to_string());
-    }
-    let clientes = construir_clientes_nft(
-        upstream,
-        &roles.hotspot_iface,
-        &roles.hotspot_network,
-        &roles.ethernet_iface,
-        &roles.ethernet_network,
-    )?;
-    Ok(KillswitchSpec {
-        table: roles.table.clone(),
-        tun: roles.tun.clone(),
-        upstream: upstream.to_string(),
-        proxy_ip: proxy_ip.to_string(),
-        proxy_port: roles.proxy_port,
-        clientes,
-    })
-}
-
 // ------------------------- Propiedad verificable de nftables -------------------------
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PropiedadTabla {
@@ -1445,71 +1343,8 @@ fn leer_hex_aleatorio(bytes: usize) -> Result<String, String> {
     Ok(out)
 }
 
-impl NftOwnership {
-    fn spec(&self) -> Result<KillswitchSpec, String> {
-        self.validar_campos_basicos()?;
-        let roles = NftRoles {
-            table: self.table.clone(),
-            tun: self.tun.clone(),
-            proxy_port: self.proxy_port,
-            hotspot_iface: self.hotspot_iface.clone(),
-            hotspot_network: self.hotspot_network.clone(),
-            ethernet_iface: self.ethernet_iface.clone(),
-            ethernet_network: self.ethernet_network.clone(),
-        };
-        construir_spec_killswitch(&roles, &self.upstream, &self.proxy_ip)
-    }
-
-    fn validar_campos_basicos(&self) -> Result<(), String> {
-        if self.schema != NFT_OWNER_SCHEMA {
-            return Err(format!("schema de propiedad no soportado: {}", self.schema));
-        }
-        if self.family != "inet" {
-            return Err(format!("familia nftables no soportada: {}", self.family));
-        }
-        if !es_hex_minusculas(&self.installation_id, 32) {
-            return Err("installation_id invalido".to_string());
-        }
-        if !validar_nft_table(&self.table) {
-            return Err("nombre de tabla invalido en registro de propiedad".to_string());
-        }
-        if !cadena_propietario_valida(&self.owner_chain) {
-            return Err("cadena de propiedad invalida".to_string());
-        }
-        if !valid_iface(&self.tun) {
-            return Err("interfaz tun invalida en registro de propiedad".to_string());
-        }
-        if !valid_iface(&self.upstream) {
-            return Err("interfaz upstream invalida en registro de propiedad".to_string());
-        }
-        if self.tun == self.upstream {
-            return Err("la interfaz tun y la interfaz upstream no pueden coincidir".to_string());
-        }
-        if !validar_ip(&self.proxy_ip) {
-            return Err("IP SOCKS5 invalida en registro de propiedad".to_string());
-        }
-        if self.proxy_port == 0 {
-            return Err("puerto SOCKS5 invalido en registro de propiedad".to_string());
-        }
-        if !valid_iface(&self.hotspot_iface) {
-            return Err("interfaz hotspot invalida en registro de propiedad".to_string());
-        }
-        if !validar_cidr_v4(&self.hotspot_network) {
-            return Err("red hotspot invalida en registro de propiedad".to_string());
-        }
-        if !valid_iface(&self.ethernet_iface) {
-            return Err("interfaz Ethernet invalida en registro de propiedad".to_string());
-        }
-        if !validar_cidr_v4(&self.ethernet_network) {
-            return Err("red Ethernet invalida en registro de propiedad".to_string());
-        }
-        Ok(())
-    }
-
-}
-
 fn parse_registro_propietario(content: &str) -> Result<NftOwnership, String> {
-    let rec = nft_ownership::parse_registro_propietario(content)?;
+    let rec = proxy_manager::core::firewall::parse_registro_propietario(content)?;
     rec.spec()?;
     Ok(rec)
 }
@@ -1734,40 +1569,6 @@ fn eliminar_registro_propietario_en(
     esperado: &NftOwnership,
 ) -> Result<(), String> {
     eliminar_registro_propietario_con(dir_path, uid_esperado, esperado, &fsync_real_fd)
-}
-
-fn generar_reglas_nft_con_marca(
-    spec: &KillswitchSpec,
-    owner_chain: Option<&str>,
-) -> Result<String, String> {
-    let mut out = generar_reglas_nft(spec);
-    if let Some(chain) = owner_chain {
-        if !cadena_propietario_valida(chain) {
-            return Err("cadena de propietario invalida".to_string());
-        }
-        if !out.ends_with("}\n") {
-            return Err("formato interno de reglas nftables inesperado".to_string());
-        }
-        out.truncate(out.len() - 2);
-        out.push_str(&format!("    chain {} {{\n    }}\n}}\n", chain));
-    }
-    Ok(out)
-}
-
-fn parse_list_tables(salida: &str) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    for raw in salida.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() != 3 || tokens[0] != "table" || tokens[1].is_empty() || tokens[2].is_empty() {
-            return Err(format!("salida inesperada de nft list tables: '{}'", line));
-        }
-        out.push((tokens[1].to_string(), tokens[2].to_string()));
-    }
-    Ok(out)
 }
 
 fn consultar_existencia_tabla_con<N: NftBackend>(nft: &N, tabla: &str) -> ExistenciaTabla {
@@ -6498,6 +6299,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proxy_manager::core::firewall::{construir_clientes_nft, generar_reglas_nft};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;

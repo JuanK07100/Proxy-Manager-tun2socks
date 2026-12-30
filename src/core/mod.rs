@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod curl_config;
+pub mod firewall;
 pub mod interfaces;
 pub mod socks5;
 pub mod state;

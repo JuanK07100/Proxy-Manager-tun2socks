@@ -1,24 +1,126 @@
 // Generacion pura de reglas nftables del kill switch y aislamiento de clientes.
 // No ejecuta nft ni consulta el sistema; recibe una especificacion explicita.
 
+use crate::core::config::{validar_cidr_v4, validar_ip, validar_nft_table};
+use crate::core::interfaces::valid_iface;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ClienteNft {
-    pub(super) iface: String,
-    pub(super) network: String,
-    pub(super) es_ethernet: bool,
+pub struct ClienteNft {
+    pub iface: String,
+    pub network: String,
+    pub es_ethernet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct KillswitchSpec {
-    pub(super) table: String,
-    pub(super) tun: String,
-    pub(super) upstream: String,
-    pub(super) proxy_ip: String,
-    pub(super) proxy_port: u16,
-    pub(super) clientes: Vec<ClienteNft>,
+pub struct KillswitchSpec {
+    pub table: String,
+    pub tun: String,
+    pub upstream: String,
+    pub proxy_ip: String,
+    pub proxy_port: u16,
+    pub clientes: Vec<ClienteNft>,
 }
 
-pub(super) fn generar_reglas_nft(spec: &KillswitchSpec) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftRoles {
+    pub table: String,
+    pub tun: String,
+    pub proxy_port: u16,
+    pub hotspot_iface: String,
+    pub hotspot_network: String,
+    pub ethernet_iface: String,
+    pub ethernet_network: String,
+}
+
+pub fn construir_clientes_nft(
+    upstream: &str,
+    hot_iface: &str,
+    hot_net: &str,
+    eth_iface: &str,
+    eth_net: &str,
+) -> Result<Vec<ClienteNft>, String> {
+    if !valid_iface(upstream) {
+        return Err("interfaz upstream no valida".to_string());
+    }
+    if !valid_iface(hot_iface) {
+        return Err(format!("interfaz hotspot no valida: '{}'", hot_iface));
+    }
+    if !valid_iface(eth_iface) {
+        return Err(format!("interfaz Ethernet no valida: '{}'", eth_iface));
+    }
+    if !validar_cidr_v4(hot_net) {
+        return Err(format!("red del hotspot no valida: '{}'", hot_net));
+    }
+    if !validar_cidr_v4(eth_net) {
+        return Err(format!("red Ethernet no valida: '{}'", eth_net));
+    }
+
+    let entradas = [
+        (hot_iface, hot_net, false),
+        (eth_iface, eth_net, true),
+    ];
+    let mut clientes: Vec<ClienteNft> = Vec::new();
+    for (iface, net, es_ethernet) in entradas {
+        if iface == upstream {
+            continue;
+        }
+        if let Some(existente) = clientes.iter_mut().find(|c| c.iface == iface) {
+            if existente.network != net {
+                return Err(format!(
+                    "la interfaz '{}' esta configurada con redes incompatibles: {} y {}",
+                    iface, existente.network, net
+                ));
+            }
+            existente.es_ethernet = existente.es_ethernet || es_ethernet;
+        } else {
+            clientes.push(ClienteNft {
+                iface: iface.to_string(),
+                network: net.to_string(),
+                es_ethernet,
+            });
+        }
+    }
+    Ok(clientes)
+}
+
+pub fn construir_spec_killswitch(
+    roles: &NftRoles,
+    upstream: &str,
+    proxy_ip: &str,
+) -> Result<KillswitchSpec, String> {
+    if !validar_nft_table(&roles.table) {
+        return Err("tabla nftables no valida para el kill switch".to_string());
+    }
+    if !valid_iface(&roles.tun) {
+        return Err("interfaz del tunel no valida".to_string());
+    }
+    if !valid_iface(upstream) {
+        return Err("interfaz upstream no valida".to_string());
+    }
+    if !validar_ip(proxy_ip) {
+        return Err("IP SOCKS5 no valida para el kill switch".to_string());
+    }
+    if roles.proxy_port == 0 {
+        return Err("puerto SOCKS5 no valido para el kill switch".to_string());
+    }
+    let clientes = construir_clientes_nft(
+        upstream,
+        &roles.hotspot_iface,
+        &roles.hotspot_network,
+        &roles.ethernet_iface,
+        &roles.ethernet_network,
+    )?;
+    Ok(KillswitchSpec {
+        table: roles.table.clone(),
+        tun: roles.tun.clone(),
+        upstream: upstream.to_string(),
+        proxy_ip: proxy_ip.to_string(),
+        proxy_port: roles.proxy_port,
+        clientes,
+    })
+}
+
+pub fn generar_reglas_nft(spec: &KillswitchSpec) -> String {
     let mut out = String::new();
     out.push_str(&format!("table inet {} {{\n", spec.table));
 
