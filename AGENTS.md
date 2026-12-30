@@ -65,14 +65,33 @@ proxy-manager/
 ├── graphify-out/
 └── src/
     ├── main.rs
-    └── gui.rs
+    ├── lib.rs
+    ├── cli.rs
+    ├── gui.rs
+    ├── pidfile.rs
+    ├── process_identity.rs
+    └── core/
+        ├── mod.rs
+        ├── config.rs
+        ├── curl_config.rs
+        ├── dns.rs
+        ├── ethernet.rs
+        ├── firewall.rs
+        ├── firewall/
+        │   ├── rules.rs
+        │   ├── validation.rs
+        │   └── ownership.rs
+        ├── hotspot.rs
+        ├── interfaces.rs
+        ├── proxy.rs
+        ├── socks5.rs
+        ├── state.rs
+        └── tun2socks.rs
 ```
 
-Actualmente, `main.rs` concentra la configuración, detección de interfaces, validaciones, ejecución de comandos, SOCKS5, túnel, firewall, DNS, proxy, hotspot, Ethernet, instalación de tun2socks, CLI, diagnóstico y acciones internas.
+La lógica pura reutilizable está extraída a la biblioteca compartida `src/lib.rs` bajo `src/core/`. `main.rs` conserva la coordinación de la aplicación, la persistencia, las operaciones del sistema (NetworkManager, `ip`, `nft`, `resolvectl`, `sysctl`, `/sys`, `/proc`, archivos y procesos), el ciclo de vida del proxy y de la compartición, el diagnóstico y las acciones internas. `cli.rs` contiene el menú interactivo y delega las operaciones en `main.rs`. `gui.rs` contiene la interfaz eframe/egui, el estado visual y la ejecución de tareas; sigue acoplada al binario mediante `use super::*`. Los módulos `pidfile.rs` y `process_identity.rs` permanecen como módulos auxiliares del binario.
 
-`gui.rs` contiene la interfaz eframe/egui, el estado visual, la ejecución de tareas y las acciones invocadas mediante `--internal-action`.
-
-Todavía no existe la modularización objetivo ni la separación de privilegios descrita en este documento.
+La Fase 2 de modularización está completada según la auditoría de F2-18. Esta separación no implica que las operaciones privilegiadas estén desacopladas: el helper privilegiado, `ProxyBackend`, PolicyKit, `status.json` y la separación de privilegios descrita en este documento siguen pendientes en fases posteriores.
 
 ## 3. Forma de trabajo
 
