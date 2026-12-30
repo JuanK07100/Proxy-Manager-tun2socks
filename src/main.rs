@@ -22,46 +22,43 @@ mod gui;
 mod pidfile;
 mod process_identity;
 
+use pidfile::{parse_pidfile, PidFileInfo};
+use process_identity::{cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks};
 use proxy_manager::core::config::{
-    aplicar_config_texto, serializar_config, validar_cidr, validar_cidr_v4,
-    validar_dhcp_range, validar_ip, validar_nft_table, validar_perfil_nm, validar_ssid, Config,
-    DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
+    aplicar_config_texto, serializar_config, validar_cidr, validar_cidr_v4, validar_dhcp_range,
+    validar_ip, validar_nft_table, validar_perfil_nm, validar_ssid, Config, DEFAULT_METRIC,
+    DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
 };
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
 use proxy_manager::core::dns::{
     evaluar_estado_resolved, planificar_dns_tunel, transporte_dns_efectivo,
 };
 use proxy_manager::core::ethernet::EthernetProfile;
-use proxy_manager::core::hotspot::HotspotProfile;
 use proxy_manager::core::firewall::{
-    cabecera_tabla_coincide, construir_spec_killswitch, generar_reglas_nft_con_marca,
-    interpretar_tabla_nft, parse_list_tables, serializar_registro_propietario,
-    validar_reglas_killswitch, EstadoInstalacionNft, KillswitchSpec, NftOwnership, NftRoles,
-    NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
+    cabecera_tabla_coincide, construir_spec_killswitch, generar_batch_reemplazo_nft_con_marca,
+    generar_reglas_nft_con_marca, interpretar_tabla_nft, parse_list_tables,
+    serializar_registro_propietario, validar_reglas_killswitch, EstadoInstalacionNft,
+    KillswitchSpec, NftOwnership, NftRoles, NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
 };
+use proxy_manager::core::hotspot::HotspotProfile;
 use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
 };
 use proxy_manager::core::proxy::{
-    comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after,
+    comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after, RutaUpstream,
 };
 use proxy_manager::core::socks5::{construir_proxy_socks5, probar_proxy_tcp, probar_proxy_udp};
 use proxy_manager::core::state::{
     ethernet_address, ethernet_conn, ethernet_dhcp_range, ethernet_iface_con_autodeteccion,
-    ethernet_network, hotspot_conn, hotspot_iface_con_autodeteccion, hotspot_network,
-    hotspot_ssid, killswitch_table, metric, parse_proxy_state, proxy_port_runtime,
-    reset_ethernet_address, reset_ethernet_conn, reset_ethernet_dhcp_range,
-    reset_ethernet_iface, reset_ethernet_network, reset_hotspot_conn, reset_hotspot_iface,
-    reset_hotspot_network, reset_hotspot_ssid, reset_killswitch_table, reset_metric, reset_tun,
-    reset_tun_address, serializar_proxy_state, set_ethernet_address, set_ethernet_conn,
-    set_ethernet_dhcp_range, set_ethernet_iface, set_ethernet_network, set_hotspot_conn,
-    set_hotspot_iface, set_hotspot_network, set_hotspot_ssid, set_killswitch_table, set_metric,
-    set_proxy_port_runtime, set_tun, set_tun_address, tun, tun_address, validar_estado_proxy,
-    ProxyState,
-};
-use pidfile::{parse_pidfile, PidFileInfo};
-use process_identity::{
-    cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks,
+    ethernet_network, hotspot_conn, hotspot_iface_con_autodeteccion, hotspot_network, hotspot_ssid,
+    killswitch_table, metric, parse_proxy_state, proxy_port_runtime, reset_ethernet_address,
+    reset_ethernet_conn, reset_ethernet_dhcp_range, reset_ethernet_iface, reset_ethernet_network,
+    reset_hotspot_conn, reset_hotspot_iface, reset_hotspot_network, reset_hotspot_ssid,
+    reset_killswitch_table, reset_metric, reset_tun, reset_tun_address, serializar_proxy_state,
+    set_ethernet_address, set_ethernet_conn, set_ethernet_dhcp_range, set_ethernet_iface,
+    set_ethernet_network, set_hotspot_conn, set_hotspot_iface, set_hotspot_network,
+    set_hotspot_ssid, set_killswitch_table, set_metric, set_proxy_port_runtime, set_tun,
+    set_tun_address, tun, tun_address, validar_estado_proxy, ProxyState,
 };
 use proxy_manager::core::tun2socks::Tun2socksYaml;
 
@@ -158,7 +155,11 @@ fn gateway_cidr_de_red(net: &str) -> Option<String> {
     if prefix == 32 {
         return Some(format!("{}/32", ip));
     }
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     let network = u32::from(ip) & mask;
     let gateway = Ipv4Addr::from(network + 1);
     Some(format!("{}/{}", gateway, prefix))
@@ -339,11 +340,7 @@ fn actualizar_proxy(cfg: &mut Config) {
     cfg.socks = construir_proxy_socks5(cfg);
 }
 
-fn crear_tun2socks_yaml(
-    cfg: &Config,
-    device: &str,
-    interface: &str,
-) -> io::Result<Tun2socksYaml> {
+fn crear_tun2socks_yaml(cfg: &Config, device: &str, interface: &str) -> io::Result<Tun2socksYaml> {
     if !valid_iface(device) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -386,8 +383,7 @@ fn nombre_yaml_sesion(pid: u32, contador: usize, intento: usize) -> String {
 }
 
 fn crear_yaml_privado_sesion(contenido: &[u8]) -> io::Result<(String, File)> {
-    static CONTADOR_YAML: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    static CONTADOR_YAML: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let pid = std::process::id();
     let contador = CONTADOR_YAML.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for intento in 0..1000usize {
@@ -496,9 +492,8 @@ fn validar_archivo_privado_fd(fd: RawFd, uid_esperado: u32, modo_esperado: u32) 
 }
 
 fn abrir_directorio_privado(ruta: &Path, crear: bool, uid_esperado: u32) -> io::Result<File> {
-    let cpath = CString::new(ruta.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Ruta runtime invalida.")
-    })?;
+    let cpath = CString::new(ruta.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Ruta runtime invalida."))?;
     if crear {
         let rc = unsafe { libc::mkdir(cpath.as_ptr(), 0o700) };
         if rc != 0 {
@@ -539,7 +534,10 @@ fn validar_nombre_runtime(nombre: &str) -> io::Result<CString> {
         ));
     }
     CString::new(nombre).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Nombre de archivo runtime invalido.")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Nombre de archivo runtime invalido.",
+        )
     })
 }
 
@@ -579,12 +577,7 @@ fn abrir_log_nueva_sesion_en(dir: &File, uid_esperado: u32) -> io::Result<File> 
 }
 
 fn abrir_log_lectura_en(dir: &File, uid_esperado: u32) -> io::Result<File> {
-    let archivo = abrir_archivo_en_directorio(
-        dir,
-        LOG_NAME,
-        libc::O_RDONLY | libc::O_NONBLOCK,
-        0,
-    )?;
+    let archivo = abrir_archivo_en_directorio(dir, LOG_NAME, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
     Ok(archivo)
 }
@@ -638,11 +631,7 @@ fn crear_archivo_privado_exclusivo_en(
         libc::openat(
             dir.as_raw_fd(),
             cname.as_ptr(),
-            libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
@@ -788,10 +777,7 @@ impl FuenteProcesos for ProcFs {
 }
 
 fn error_desaparicion(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOENT) | Some(libc::ESRCH)
-    )
+    matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESRCH))
 }
 
 fn proceso_desaparecido<F: FuenteProcesos>(fuente: &F, pid: i32, err: &io::Error) -> bool {
@@ -1183,8 +1169,8 @@ fn leer_hex_aleatorio(bytes: usize) -> Result<String, String> {
     if bytes == 0 {
         return Err("longitud aleatoria invalida".to_string());
     }
-    let mut archivo = File::open("/dev/urandom")
-        .map_err(|e| format!("no se pudo abrir /dev/urandom: {}", e))?;
+    let mut archivo =
+        File::open("/dev/urandom").map_err(|e| format!("no se pudo abrir /dev/urandom: {}", e))?;
     let mut buf = vec![0u8; bytes];
     archivo
         .read_exact(&mut buf)
@@ -1332,7 +1318,10 @@ where
         unsafe {
             libc::unlinkat(dir.as_raw_fd(), ctemp.as_ptr(), 0);
         }
-        return Err(format!("no se pudo actualizar atomicamente el registro de propiedad: {}", err));
+        return Err(format!(
+            "no se pudo actualizar atomicamente el registro de propiedad: {}",
+            err
+        ));
     }
     if let Err(e) = sync_dir(dir.as_raw_fd()) {
         return Err(format!(
@@ -1348,13 +1337,7 @@ fn escribir_registro_propietario_en(
     uid_esperado: u32,
     rec: &NftOwnership,
 ) -> Result<(), String> {
-    escribir_registro_propietario_con(
-        dir_path,
-        uid_esperado,
-        rec,
-        &fsync_real_fd,
-        &fsync_real_fd,
-    )
+    escribir_registro_propietario_con(dir_path, uid_esperado, rec, &fsync_real_fd, &fsync_real_fd)
 }
 
 fn crear_registro_propietario_en(
@@ -1363,7 +1346,9 @@ fn crear_registro_propietario_en(
     rec: &NftOwnership,
 ) -> Result<(), String> {
     if leer_contenido_registro_propietario_en(dir_path, uid_esperado)?.is_some() {
-        return Err("ya existe un registro de propiedad; no se sobrescribe silenciosamente".to_string());
+        return Err(
+            "ya existe un registro de propiedad; no se sobrescribe silenciosamente".to_string(),
+        );
     }
     escribir_registro_propietario_en(dir_path, uid_esperado, rec)
 }
@@ -1405,7 +1390,10 @@ where
         if e.kind() == io::ErrorKind::NotFound {
             return Ok(());
         }
-        return Err(format!("no se pudo eliminar el registro de propiedad: {}", e));
+        return Err(format!(
+            "no se pudo eliminar el registro de propiedad: {}",
+            e
+        ));
     }
     if let Err(e) = sync_dir(dir.as_raw_fd()) {
         return Err(format!(
@@ -1547,7 +1535,10 @@ fn evaluar_propiedad_tabla(
     let spec = rec.spec()?;
     if let Err(e) = validar_reglas_killswitch(reglas, &spec) {
         return Ok(PropiedadTabla::Ajena {
-            motivo: format!("las reglas no coinciden con la especificacion registrada: {}", e),
+            motivo: format!(
+                "las reglas no coinciden con la especificacion registrada: {}",
+                e
+            ),
         });
     }
     Ok(PropiedadTabla::Propia(rec))
@@ -1785,7 +1776,9 @@ where
         ethernet_network: roles.ethernet_network.clone(),
     };
     if preparando.spec()? != *spec {
-        return Err("la especificacion de propiedad no coincide con las reglas a instalar".to_string());
+        return Err(
+            "la especificacion de propiedad no coincide con las reglas a instalar".to_string(),
+        );
     }
     crear_registro_propietario_en(dir_path, uid_esperado, &preparando)?;
     let batch = match generar_reglas_nft_con_marca(spec, Some(&preparando.owner_chain)) {
@@ -1798,9 +1791,14 @@ where
                         Err(re) => format!("no se pudo revertir el registro preparing: {}", re),
                     }
                 }
-                ExistenciaTabla::Existe { .. } => "tabla presente; registro preparing conservado".to_string(),
+                ExistenciaTabla::Existe { .. } => {
+                    "tabla presente; registro preparing conservado".to_string()
+                }
                 ExistenciaTabla::Indeterminada { motivo } => {
-                    format!("existencia indeterminada ({}); registro preparing conservado", motivo)
+                    format!(
+                        "existencia indeterminada ({}); registro preparing conservado",
+                        motivo
+                    )
                 }
             };
             return Err(format!("no se genero el batch nft: {}; {}", e, rollback));
@@ -1818,10 +1816,16 @@ where
                 "tabla presente; registro preparing conservado para recuperacion".to_string()
             }
             ExistenciaTabla::Indeterminada { motivo } => {
-                format!("existencia indeterminada ({}); registro preparing conservado", motivo)
+                format!(
+                    "existencia indeterminada ({}); registro preparing conservado",
+                    motivo
+                )
             }
         };
-        return Err(format!("no se pudo aplicar el batch nft: {}; {}", e, rollback));
+        return Err(format!(
+            "no se pudo aplicar el batch nft: {}; {}",
+            e, rollback
+        ));
     }
     let existencia = consultar_existencia_tabla_con(nft, &spec.table);
     match &existencia {
@@ -1864,12 +1868,14 @@ where
         }
     }
     let owned = preparando.con_estado(EstadoInstalacionNft::Owned);
-    actualizar_registro_propietario_en(dir_path, uid_esperado, &preparando, &owned).map_err(|e| {
-        format!(
-            "no se pudo actualizar el registro a owned ({}); se conserva para recuperacion",
-            e
-        )
-    })?;
+    actualizar_registro_propietario_en(dir_path, uid_esperado, &preparando, &owned).map_err(
+        |e| {
+            format!(
+                "no se pudo actualizar el registro a owned ({}); se conserva para recuperacion",
+                e
+            )
+        },
+    )?;
     let final_leido = leer_registro_propietario_en(dir_path, uid_esperado)
         .map_err(|e| format!("no se pudo releer el registro owned: {}", e))?
         .ok_or_else(|| "el registro owned desaparecio tras actualizarlo".to_string())?;
@@ -1885,6 +1891,219 @@ where
             e
         )),
     }
+}
+
+fn registro_actualizado_desde_spec(
+    actual: &NftOwnership,
+    roles: &NftRoles,
+    spec: &KillswitchSpec,
+) -> Result<NftOwnership, String> {
+    if actual.family != "inet" || actual.table != spec.table {
+        return Err(format!(
+            "el registro de propiedad no corresponde a table inet {}",
+            spec.table
+        ));
+    }
+    let mut nuevo = actual.clone();
+    nuevo.state = EstadoInstalacionNft::Owned;
+    nuevo.family = "inet".to_string();
+    nuevo.table = spec.table.clone();
+    nuevo.tun = spec.tun.clone();
+    nuevo.upstream = spec.upstream.clone();
+    nuevo.proxy_ip = spec.proxy_ip.clone();
+    nuevo.proxy_port = spec.proxy_port;
+    nuevo.hotspot_iface = roles.hotspot_iface.clone();
+    nuevo.hotspot_network = roles.hotspot_network.clone();
+    nuevo.ethernet_iface = roles.ethernet_iface.clone();
+    nuevo.ethernet_network = roles.ethernet_network.clone();
+    if nuevo.spec()? != *spec {
+        return Err(
+            "la especificacion actualizada no coincide con las reglas a instalar".to_string(),
+        );
+    }
+    Ok(nuevo)
+}
+
+fn confirmar_propiedad_registro_con<N: NftBackend>(
+    nft: &N,
+    esperado: &NftOwnership,
+) -> Result<(), String> {
+    let existencia = consultar_existencia_tabla_con(nft, &esperado.table);
+    match evaluar_propiedad_tabla(&esperado.table, &existencia, Ok(Some(esperado.clone()))) {
+        Ok(PropiedadTabla::Propia(rec)) if rec == *esperado => Ok(()),
+        Ok(PropiedadTabla::Propia(_)) => {
+            Err("la tabla instalada no coincide exactamente con el registro esperado".to_string())
+        }
+        Ok(PropiedadTabla::Ausente { .. }) => {
+            Err("la tabla desaparecio durante la verificacion de propiedad".to_string())
+        }
+        Ok(PropiedadTabla::Ajena { motivo }) => Err(format!(
+            "la tabla no supera la validacion de propiedad: {}",
+            motivo
+        )),
+        Err(e) => Err(format!(
+            "no se pudo verificar la propiedad de la tabla: {}",
+            e
+        )),
+    }
+}
+
+fn confirmar_registro_persistido_con(
+    dir_path: &Path,
+    uid_esperado: u32,
+    esperado: &NftOwnership,
+) -> Result<(), String> {
+    match leer_registro_propietario_en(dir_path, uid_esperado) {
+        Ok(Some(leido)) if leido == *esperado => Ok(()),
+        Ok(Some(_)) => {
+            Err("el registro persistido no coincide con el registro esperado".to_string())
+        }
+        Ok(None) => Err("el registro de propiedad desaparecio tras persistirlo".to_string()),
+        Err(e) => Err(format!("no se pudo releer el registro de propiedad: {}", e)),
+    }
+}
+
+/// Actualiza la proteccion existente conservando la propiedad verificada.
+/// La tabla se reemplaza en un unico batch atomico; nunca se invoca delete_table.
+/// Si el batch se aplica pero la persistencia del registro falla o se interrumpe,
+/// la tabla nueva permanece validada y un reintento reconoce el estado desde el
+/// registro anterior sin volver a aplicar el batch.
+fn actualizar_killswitch_con_persistencia<N, FP>(
+    nft: &N,
+    spec: &KillswitchSpec,
+    roles: &NftRoles,
+    dir_path: &Path,
+    uid_esperado: u32,
+    mut actualizar_registro: FP,
+) -> Result<NftOwnership, String>
+where
+    N: NftBackend,
+    FP: FnMut(&NftOwnership, &NftOwnership) -> Result<(), String>,
+{
+    if !validar_nft_table(&spec.table) {
+        return Err("nombre de tabla invalido para actualizar proteccion".to_string());
+    }
+    let existencia = consultar_existencia_tabla_con(nft, &spec.table);
+    let actual = match leer_registro_propietario_en(dir_path, uid_esperado) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(
+            "no existe registro de propiedad; no se actualiza una tabla sin propiedad verificable"
+                .to_string(),
+        ),
+        Err(e) => {
+            return Err(format!(
+                "registro de propiedad corrupto o inaccesible; no se modifica la tabla: {}",
+                e
+            ))
+        }
+    };
+    if actual.family != "inet" || actual.table != spec.table {
+        return Err(format!(
+            "el registro de propiedad pertenece a {} {}, no a table inet {}",
+            actual.family, actual.table, spec.table
+        ));
+    }
+    let prop_actual = evaluar_propiedad_tabla(&spec.table, &existencia, Ok(Some(actual.clone())))?;
+    let rec = match prop_actual {
+        PropiedadTabla::Propia(rec) => rec,
+        PropiedadTabla::Ausente { .. } => {
+            return Err(format!(
+                "la tabla inet {} no existe; no se actualiza ni se retira el registro",
+                spec.table
+            ))
+        }
+        PropiedadTabla::Ajena { motivo } => {
+            // Si el batch anterior se aplico pero no llego a persistirse el registro,
+            // la tabla coincide exactamente con el candidato derivado del registro
+            // anterior y de la especificacion solicitada.
+            let candidato = registro_actualizado_desde_spec(&actual, roles, spec).map_err(|e| {
+                format!(
+                    "la tabla inet {} no es verificable como propiedad actualizable ({}): {}",
+                    spec.table, motivo, e
+                )
+            })?;
+            let prop_candidato =
+                evaluar_propiedad_tabla(&spec.table, &existencia, Ok(Some(candidato.clone())))?;
+            match prop_candidato {
+                PropiedadTabla::Propia(rec) if rec == candidato => {
+                    actualizar_registro(&actual, &candidato).map_err(|e| {
+                        format!(
+                            "la tabla ya estaba actualizada pero no se pudo completar el registro de propiedad: {}; se conserva la proteccion y puede reintentarse",
+                            e
+                        )
+                    })?;
+                    confirmar_registro_persistido_con(dir_path, uid_esperado, &candidato)?;
+                    confirmar_propiedad_registro_con(nft, &candidato)?;
+                    return Ok(candidato);
+                }
+                _ => {
+                    return Err(format!(
+                        "la tabla inet {} existe pero no es propiedad verificable de Proxy Manager ({}); no se modifica",
+                        spec.table, motivo
+                    ))
+                }
+            }
+        }
+    };
+    let rec_spec = rec.spec()?;
+    if rec_spec == *spec {
+        if rec.state == EstadoInstalacionNft::Owned {
+            return Ok(rec);
+        }
+        let owned = rec.con_estado(EstadoInstalacionNft::Owned);
+        actualizar_registro(&rec, &owned).map_err(|e| {
+            format!(
+                "no se pudo finalizar el registro owned de la proteccion existente: {}; se conserva la tabla",
+                e
+            )
+        })?;
+        confirmar_registro_persistido_con(dir_path, uid_esperado, &owned)?;
+        confirmar_propiedad_registro_con(nft, &owned)?;
+        return Ok(owned);
+    }
+
+    let nuevo = registro_actualizado_desde_spec(&rec, roles, spec)?;
+    let batch = generar_batch_reemplazo_nft_con_marca(spec, &nuevo.owner_chain)?;
+    nft.apply_batch(&batch).map_err(|e| {
+        format!(
+            "no se pudo aplicar el batch atomico de actualizacion de la proteccion: {}; se conserva la tabla anterior",
+            e
+        )
+    })?;
+    confirmar_propiedad_registro_con(nft, &nuevo).map_err(|e| {
+        format!(
+            "el batch de actualizacion se aplico pero la tabla resultante no supera la validacion: {}",
+            e
+        )
+    })?;
+    actualizar_registro(&rec, &nuevo).map_err(|e| {
+        format!(
+            "la proteccion nftables se actualizo y permanece instalada, pero no se pudo persistir el registro de propiedad: {}; se conserva el registro anterior para recuperacion",
+            e
+        )
+    })?;
+    confirmar_registro_persistido_con(dir_path, uid_esperado, &nuevo)?;
+    confirmar_propiedad_registro_con(nft, &nuevo)?;
+    Ok(nuevo)
+}
+
+fn actualizar_killswitch_con<N: NftBackend>(
+    nft: &N,
+    spec: &KillswitchSpec,
+    roles: &NftRoles,
+    dir_path: &Path,
+    uid_esperado: u32,
+) -> Result<NftOwnership, String> {
+    actualizar_killswitch_con_persistencia(
+        nft,
+        spec,
+        roles,
+        dir_path,
+        uid_esperado,
+        |esperado, nuevo| {
+            actualizar_registro_propietario_en(dir_path, uid_esperado, esperado, nuevo)
+        },
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1921,7 +2140,8 @@ fn evaluar_proteccion_con(
         None => {
             return if tabla_existe {
                 ProteccionEstado::Indeterminado {
-                    motivo: "estado persistente ausente o incompleto con tabla existente".to_string(),
+                    motivo: "estado persistente ausente o incompleto con tabla existente"
+                        .to_string(),
                 }
             } else {
                 ProteccionEstado::Ausente
@@ -2023,7 +2243,8 @@ fn evaluar_proteccion_actual(proxy_port: u16) -> ProteccionEstado {
             ProteccionEstado::Valido
         }
         Ok(PropiedadTabla::Propia(_)) => ProteccionEstado::Indeterminado {
-            motivo: "el registro de propiedad esta en estado preparing; se requiere recuperacion".to_string(),
+            motivo: "el registro de propiedad esta en estado preparing; se requiere recuperacion"
+                .to_string(),
         },
         Ok(PropiedadTabla::Ajena { motivo }) => ProteccionEstado::Indeterminado {
             motivo: format!(
@@ -2201,44 +2422,47 @@ fn borrar_ip() -> bool {
 }
 
 // ------------------------- Kill switch global -------------------------
-fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) -> bool {
-    let st = match proxy_state_read() {
-        Some(s) => s,
-        None => {
-            println!("Estado del proxy ausente o incompleto; no se generan reglas nftables.");
-            return false;
-        }
-    };
-    if let Err(e) = validar_estado_proxy(&st, &tun()) {
-        println!("Estado del proxy invalido: {}", e);
-        return false;
-    }
+fn preparar_spec_killswitch_actual(
+    upstream_iface: &str,
+    proxy_ip: &str,
+    proxy_port: u16,
+) -> Result<(KillswitchSpec, NftRoles), String> {
+    let st = proxy_state_read().ok_or_else(|| {
+        "Estado del proxy ausente o incompleto; no se generan reglas nftables.".to_string()
+    })?;
+    validar_estado_proxy(&st, &tun()).map_err(|e| format!("Estado del proxy invalido: {}", e))?;
     if st.ip != proxy_ip || st.upstream_iface != upstream_iface {
-        println!(
+        return Err(format!(
             "El estado registrado ({} por {}) no coincide con la instalacion solicitada ({} por {}).",
             st.ip, st.upstream_iface, proxy_ip, upstream_iface
-        );
-        return false;
+        ));
     }
-    let actual = match ruta_upstream_para_ip_con(&st.ip, &tun(), ip_output) {
-        Ok(r) => r.iface,
-        Err(e) => {
-            println!("No se pudo verificar el upstream actual antes de instalar: {}", e);
-            return false;
-        }
-    };
+    let actual = ruta_upstream_para_ip_con(&st.ip, &tun(), ip_output)
+        .map_err(|e| {
+            format!(
+                "No se pudo verificar el upstream actual antes de instalar: {}",
+                e
+            )
+        })?
+        .iface;
     if actual != st.upstream_iface {
-        println!(
+        return Err(format!(
             "Upstream registrado '{}' distinto del actual '{}'; no se generan reglas nuevas.",
             st.upstream_iface, actual
-        );
-        return false;
+        ));
     }
     let roles = roles_nft_actuales(proxy_port);
-    let spec = match construir_spec_killswitch(&roles, &st.upstream_iface, &st.ip) {
-        Ok(s) => s,
+    let spec = construir_spec_killswitch(&roles, &st.upstream_iface, &st.ip)
+        .map_err(|e| format!("No se pueden generar las reglas nftables: {}", e))?;
+    Ok((spec, roles))
+}
+
+fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) -> bool {
+    let (spec, roles) = match preparar_spec_killswitch_actual(upstream_iface, proxy_ip, proxy_port)
+    {
+        Ok(v) => v,
         Err(e) => {
-            println!("No se pueden generar las reglas nftables: {}", e);
+            println!("{}", e);
             return false;
         }
     };
@@ -2254,6 +2478,65 @@ fn instalar_killswitch(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) ->
         Ok(_) => true,
         Err(e) => {
             println!("No se pudo instalar el kill switch nftables: {}", e);
+            false
+        }
+    }
+}
+
+/// Para una sesion nueva: instala la proteccion si no existe o verifica/actualiza
+/// la existente sin retirarla. Se usa tras arrancar tun2socks y antes de cambiar
+/// la ruta por defecto.
+fn asegurar_killswitch_activacion(upstream_iface: &str, proxy_ip: &str, proxy_port: u16) -> bool {
+    let (spec, roles) = match preparar_spec_killswitch_actual(upstream_iface, proxy_ip, proxy_port)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    let dir = Path::new(NFT_OWNER_DIR);
+    match preflight_activacion_killswitch() {
+        Ok(PropiedadTabla::Propia(_)) => {
+            match actualizar_killswitch_con(&NftReal, &spec, &roles, dir, UID_ROOT) {
+                Ok(_) => true,
+                Err(e) => {
+                    println!(
+                        "No se pudo verificar/actualizar el kill switch existente: {}",
+                        e
+                    );
+                    false
+                }
+            }
+        }
+        Ok(PropiedadTabla::Ausente { registro: None }) => match instalar_killswitch_con(
+            &NftReal,
+            &spec,
+            &roles,
+            dir,
+            UID_ROOT,
+            || leer_hex_aleatorio(16),
+            || leer_hex_aleatorio(16),
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                println!("No se pudo instalar el kill switch nftables: {}", e);
+                false
+            }
+        },
+        Ok(PropiedadTabla::Ausente { registro: Some(_) }) => {
+            println!("Existe un registro de propiedad sin tabla; no se instala ni sobrescribe.");
+            false
+        }
+        Ok(PropiedadTabla::Ajena { motivo }) => {
+            println!(
+                "la tabla inet {} existe pero no es propiedad verificable de Proxy Manager ({}); no se modifica",
+                spec.table, motivo
+            );
+            false
+        }
+        Err(e) => {
+            println!("No se pudo verificar la propiedad nftables: {}", e);
             false
         }
     }
@@ -2309,7 +2592,9 @@ fn configurar_dns_tunel(udp_supported: bool) -> bool {
 }
 
 fn restaurar_dns() {
-    if command_exists("resolvectl") && ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"]) {
+    if command_exists("resolvectl")
+        && ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"])
+    {
         let tun_dev = tun();
         let _ = ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "no"]);
         let _ = Command::new("resolvectl")
@@ -2379,10 +2664,17 @@ fn abortar_activacion_sin_pidfile(
     pid: i32,
     yaml_nombre: &str,
     mensaje: &str,
+    retirar_proteccion: bool,
 ) -> bool {
     ejecutar_si_preflight_ok(
         "abortar activacion",
-        || preflight_retirada_killswitch(),
+        || {
+            if retirar_proteccion {
+                preflight_retirada_killswitch()
+            } else {
+                preflight_activacion_killswitch()
+            }
+        },
         || {
             println!("{}", mensaje);
             if !terminar_hijo_confirmado(child, pid) {
@@ -2400,7 +2692,7 @@ fn abortar_activacion_sin_pidfile(
                 return false;
             }
             let _ = fs::remove_file(PIDFILE);
-            desactivar_proxy(cfg);
+            abortar_activacion_tras_preflight(cfg, retirar_proteccion);
             false
         },
     )
@@ -2419,7 +2711,12 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         println!("Direccion del tunel no valida.");
         return false;
     }
-    let preflight_nft = match preflight_activacion_killswitch() {
+    let preflight_nft = match verificar_propiedad_tabla_actual_con(
+        &killswitch_table(),
+        Path::new(NFT_OWNER_DIR),
+        UID_ROOT,
+        &NftReal,
+    ) {
         Ok(p) => p,
         Err(e) => {
             println!("{}", e);
@@ -2460,7 +2757,15 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         if !ruta_por_tunel() {
             println!("Reparando la ruta IPv4 predeterminada...");
             let ok = Command::new("ip")
-                .args(["-4", "route", "replace", "default", "dev", tun_dev.as_str(), "metric"])
+                .args([
+                    "-4",
+                    "route",
+                    "replace",
+                    "default",
+                    "dev",
+                    tun_dev.as_str(),
+                    "metric",
+                ])
                 .arg(&route_metric)
                 .status()
                 .map(|s| s.success())
@@ -2484,20 +2789,16 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     }
 
     let hay_tabla_propia = matches!(preflight_nft, PropiedadTabla::Propia(_));
-    let hay_registro_propio = matches!(
-        preflight_nft,
-        PropiedadTabla::Ausente { registro: Some(_) }
-    );
-    if Path::new(STATE).is_file()
+    let hay_tabla_ajena = matches!(preflight_nft, PropiedadTabla::Ajena { .. });
+    let hay_registro_propio =
+        matches!(preflight_nft, PropiedadTabla::Ausente { registro: Some(_) });
+    let hay_tabla_presente = hay_tabla_propia || hay_tabla_ajena;
+    let hay_restos = Path::new(STATE).is_file()
         || Path::new(PIDFILE).is_file()
-        || hay_tabla_propia
-        || hay_registro_propio
-    {
-        println!("Se encontraron restos de una sesion anterior. Limpiando antes de iniciar...");
-        if !desactivar_proxy(cfg) {
-            return false;
-        }
-    }
+        || hay_tabla_presente
+        || hay_registro_propio;
+    let proteccion_preexistente = hay_tabla_presente;
+    let retirar_proteccion = !proteccion_preexistente;
 
     if !buscar_tun2socks(cfg) {
         println!("No encuentro tun2socks. Utiliza la opcion 11 para instalarlo.");
@@ -2509,24 +2810,45 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         return false;
     }
 
-    let ruta_upstream = match ruta_upstream_para_ip_con(&cfg.proxy_ip, &tun_dev, ip_output) {
+    let roles = roles_nft_actuales(cfg.proxy_port);
+    let ruta_upstream = match preparar_activacion_proxy_con(
+        cfg,
+        &roles,
+        Path::new(NFT_OWNER_DIR),
+        UID_ROOT,
+        &NftReal,
+        || hay_restos,
+        || {
+            if limpiar_sesion_proxy(cfg, false) {
+                Ok(())
+            } else {
+                Err(
+                    "No se pudo limpiar la sesion residual; se conserva la proteccion existente y no se inicia una sesion nueva."
+                        .to_string(),
+                )
+            }
+        },
+        || {
+            ruta_upstream_para_ip_con(&cfg.proxy_ip, &tun_dev, ip_output).map_err(|e| {
+                format!(
+                    "No se pudo detectar la interfaz fisica para llegar al SOCKS5: {}",
+                    e
+                )
+            })
+        },
+        || probar_proxy_tcp(cfg),
+        |esperado, nuevo| {
+            actualizar_registro_propietario_en(Path::new(NFT_OWNER_DIR), UID_ROOT, esperado, nuevo)
+        },
+    ) {
         Ok(r) => r,
         Err(e) => {
-            println!("No se pudo detectar la interfaz fisica para llegar al SOCKS5: {}", e);
+            println!("{}", e);
             return false;
         }
     };
     let iface = ruta_upstream.iface;
     let gw = ruta_upstream.gw;
-
-    if !probar_proxy_tcp(cfg) {
-        println!(
-            "No se puede abrir TCP hacia {}:{} por la ruta actual.",
-            cfg.proxy_ip, cfg.proxy_port
-        );
-        println!("Comprueba el tethering USB y la direccion del servidor SOCKS5.");
-        return false;
-    }
 
     let udp_ok = match probar_proxy_udp(cfg) {
         Ok(true) => {
@@ -2552,7 +2874,10 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        println!("La interfaz {} ya existe sin una sesion registrada. No se modificara.", tun_dev);
+        println!(
+            "La interfaz {} ya existe sin una sesion registrada. No se modificara.",
+            tun_dev
+        );
         return false;
     }
 
@@ -2615,7 +2940,9 @@ fn activar_proxy(cfg: &mut Config) -> bool {
             .map(|s| s.success())
             .unwrap_or(false);
     if !link_up {
-        let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
+        let _ = Command::new("ip")
+            .args(["link", "del", tun_dev.as_str()])
+            .status();
         if ruta_agregada == 1 {
             let _ = Command::new("ip")
                 .args(["-4", "route", "del"])
@@ -2646,7 +2973,9 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     };
     if let Err(e) = write_private(STATE, &serializar_proxy_state(&estado_proxy)) {
         println!("No se pudo escribir el estado: {}", e);
-        let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
+        let _ = Command::new("ip")
+            .args(["link", "del", tun_dev.as_str()])
+            .status();
         if ruta_agregada == 1 {
             let _ = Command::new("ip")
                 .args(["-4", "route", "del"])
@@ -2660,7 +2989,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         Ok(f) => f,
         Err(e) => {
             println!("No se pudo abrir {} de forma segura: {}", LOG, e);
-            desactivar_proxy(cfg);
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
     };
@@ -2668,17 +2997,18 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         Ok(f) => f,
         Err(e) => {
             println!("No se pudo duplicar el descriptor de {}: {}", LOG, e);
-            desactivar_proxy(cfg);
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
     };
-    let yaml = match crear_tun2socks_yaml(cfg, &tun_dev, &iface)
-        .and_then(|y| y.serializar())
-    {
+    let yaml = match crear_tun2socks_yaml(cfg, &tun_dev, &iface).and_then(|y| y.serializar()) {
         Ok(y) => y,
         Err(e) => {
-            println!("No se pudo generar la configuracion YAML de tun2socks: {}", e);
-            desactivar_proxy(cfg);
+            println!(
+                "No se pudo generar la configuracion YAML de tun2socks: {}",
+                e
+            );
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
     };
@@ -2689,7 +3019,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 "No se pudo crear el archivo de configuracion privado de tun2socks: {}",
                 e
             );
-            desactivar_proxy(cfg);
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
     };
@@ -2719,7 +3049,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 );
                 return false;
             }
-            desactivar_proxy(cfg);
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
     };
@@ -2736,13 +3066,20 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 return false;
             }
             let _ = fs::remove_file(PIDFILE);
-            desactivar_proxy(cfg);
+            abortar_activacion_proxy(cfg, retirar_proteccion);
             return false;
         }
         Ok(None) => {}
         Err(e) => {
             let msg = format!("No se pudo comprobar el estado de tun2socks: {}", e);
-            return abortar_activacion_sin_pidfile(cfg, &mut child, pid, &yaml_nombre, &msg);
+            return abortar_activacion_sin_pidfile(
+                cfg,
+                &mut child,
+                pid,
+                &yaml_nombre,
+                &msg,
+                retirar_proteccion,
+            );
         }
     }
     let start_ticks = match proc_start_ticks(pid) {
@@ -2754,6 +3091,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
                 pid,
                 &yaml_nombre,
                 &format!("tun2socks no permanecio ejecutandose. Revisa {}", LOG),
+                retirar_proteccion,
             );
         }
     };
@@ -2762,7 +3100,14 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         &format!("{} {} config={}\n", pid, start_ticks, yaml_nombre),
     ) {
         let msg = format!("No se pudo escribir el PID: {}", e);
-        return abortar_activacion_sin_pidfile(cfg, &mut child, pid, &yaml_nombre, &msg);
+        return abortar_activacion_sin_pidfile(
+            cfg,
+            &mut child,
+            pid,
+            &yaml_nombre,
+            &msg,
+            retirar_proteccion,
+        );
     }
     std::thread::sleep(Duration::from_secs(1));
     if !pidfile_matches_process(cfg) {
@@ -2772,6 +3117,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
             pid,
             &yaml_nombre,
             &format!("No se pudo validar el proceso tun2socks. Revisa {}", LOG),
+            retirar_proteccion,
         );
     }
     // Recolector en segundo plano para evitar procesos zombie.
@@ -2779,34 +3125,45 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         let _ = child.wait();
     });
 
-    // La proteccion se instala ANTES de cambiar la ruta por defecto.
-    if !instalar_killswitch(&iface, &cfg.proxy_ip, cfg.proxy_port) {
+    // La proteccion se instala o actualiza ANTES de cambiar la ruta por defecto.
+    if !asegurar_killswitch_activacion(&iface, &cfg.proxy_ip, cfg.proxy_port) {
         println!("No se activa el proxy sin proteccion global.");
-        desactivar_proxy(cfg);
+        abortar_activacion_proxy(cfg, retirar_proteccion);
         return false;
     }
 
     let default_ok = Command::new("ip")
-        .args(["-4", "route", "add", "default", "dev", tun_dev.as_str(), "metric"])
+        .args([
+            "-4",
+            "route",
+            "add",
+            "default",
+            "dev",
+            tun_dev.as_str(),
+            "metric",
+        ])
         .arg(&route_metric)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !default_ok {
         println!("No se pudo establecer la ruta IPv4 por {}.", tun_dev);
-        desactivar_proxy(cfg);
+        abortar_activacion_proxy(cfg, retirar_proteccion);
         return false;
     }
 
     if !configurar_dns_tunel(udp_ok) {
         println!("No se pudo aplicar/verificar DNS. Se revierte la activacion.");
-        desactivar_proxy(cfg);
+        abortar_activacion_proxy(cfg, retirar_proteccion);
         return false;
     }
 
     if !ruta_por_tunel() {
-        println!("La ruta IPv4 no utiliza {}. Se revierte la activacion.", tun_dev);
-        desactivar_proxy(cfg);
+        println!(
+            "La ruta IPv4 no utiliza {}. Se revierte la activacion.",
+            tun_dev
+        );
+        abortar_activacion_proxy(cfg, retirar_proteccion);
         return false;
     }
 
@@ -2840,9 +3197,8 @@ fn detener_proceso_tun2socks_en(
     if !pidfile.is_file() {
         return Ok(None);
     }
-    let info = leer_pidfile_en(pidfile).ok_or_else(|| {
-        "PIDFILE invalido; no se enviaran senales a ningun proceso.".to_string()
-    })?;
+    let info = leer_pidfile_en(pidfile)
+        .ok_or_else(|| "PIDFILE invalido; no se enviaran senales a ningun proceso.".to_string())?;
     if info.start_ticks.is_empty() {
         return Err(
             "PIDFILE sin start_ticks: identidad incompleta; no se envia ninguna senal. Se conservan YAML, estado y kill switch."
@@ -2946,6 +3302,13 @@ fn desactivar_proxy(cfg: &mut Config) -> bool {
 }
 
 fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
+    limpiar_sesion_proxy(cfg, true)
+}
+
+/// Limpia una sesion residual o completa una desactivacion explicita.
+/// Con `retirar_proteccion == false` nunca llama a quitar_killswitch: conserva
+/// la tabla nftables existente mientras se reconstruye la sesion.
+fn limpiar_sesion_proxy(cfg: &Config, retirar_proteccion: bool) -> bool {
     let tun_dev = tun();
     let route_metric = metric().to_string();
     // Primero se detienen ambos modos de comparticion; el kill switch permanece
@@ -2958,7 +3321,9 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
     }
     if ethernet_activo() || Path::new(ETHERNET_STATE).is_file() {
         if !desactivar_ethernet() {
-            println!("No se continua: el modo Ethernet no pudo apagarse/restaurarse con seguridad.");
+            println!(
+                "No se continua: el modo Ethernet no pudo apagarse/restaurarse con seguridad."
+            );
             return false;
         }
     }
@@ -2967,9 +3332,7 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
         Ok(c) => c,
         Err(e) => {
             println!("{}", e);
-            println!(
-                "No se completa la desactivacion; se conservan estado, YAML, tun y proteccion."
-            );
+            println!("No se completa la limpieza; se conservan estado, YAML, tun y proteccion.");
             return false;
         }
     };
@@ -2984,23 +3347,31 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
     }
 
     if !Path::new(STATE).is_file() && !Path::new(PIDFILE).is_file() {
-        match consultar_existencia_tabla(&killswitch_table()) {
-            ExistenciaTabla::Existe { .. } => {
-                println!("No hay sesion tun2socks, pero existe una tabla kill switch residual.");
-                if !quitar_killswitch() {
+        if retirar_proteccion {
+            match consultar_existencia_tabla(&killswitch_table()) {
+                ExistenciaTabla::Existe { .. } => {
+                    println!(
+                        "No hay sesion tun2socks, pero existe una tabla kill switch residual."
+                    );
+                    if !quitar_killswitch() {
+                        return false;
+                    }
+                }
+                ExistenciaTabla::Ausente => {
+                    println!("El proxy ya esta desactivado.");
+                }
+                ExistenciaTabla::Indeterminada { motivo } => {
+                    println!(
+                        "No se pudo determinar si existe una tabla kill switch residual: {}; no se modifica nada.",
+                        motivo
+                    );
                     return false;
                 }
             }
-            ExistenciaTabla::Ausente => {
-                println!("El proxy ya esta desactivado.");
-            }
-            ExistenciaTabla::Indeterminada { motivo } => {
-                println!(
-                    "No se pudo determinar si existe una tabla kill switch residual: {}; no se modifica nada.",
-                    motivo
-                );
-                return false;
-            }
+        } else {
+            println!(
+                "No hay sesion tun2socks activa; se conserva la proteccion nftables existente."
+            );
         }
         return true;
     }
@@ -3021,11 +3392,27 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
 
     // El proceso ya se detuvo o se confirmo ausente; ahora se retiran ruta y DNS.
     let _ = Command::new("ip")
-        .args(["-4", "route", "del", "default", "dev", tun_dev.as_str(), "metric"])
+        .args([
+            "-4",
+            "route",
+            "del",
+            "default",
+            "dev",
+            tun_dev.as_str(),
+            "metric",
+        ])
         .arg(&route_metric)
         .status();
     let _ = Command::new("ip")
-        .args(["-6", "route", "del", "default", "dev", tun_dev.as_str(), "metric"])
+        .args([
+            "-6",
+            "route",
+            "del",
+            "default",
+            "dev",
+            tun_dev.as_str(),
+            "metric",
+        ])
         .arg(&route_metric)
         .status();
     restaurar_dns();
@@ -3046,9 +3433,16 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
         }
     }
 
-    let _ = Command::new("ip").args(["link", "del", tun_dev.as_str()]).status();
+    let _ = Command::new("ip")
+        .args(["link", "del", tun_dev.as_str()])
+        .status();
     let _ = fs::remove_file(PIDFILE);
     let _ = fs::remove_file(STATE);
+
+    if !retirar_proteccion {
+        println!("Sesion residual limpiada; se conserva el kill switch existente.");
+        return true;
+    }
 
     // La red normal se restaura al final, retirando el guard tras la limpieza.
     if !quitar_killswitch() {
@@ -3066,12 +3460,165 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
     true
 }
 
+fn abortar_activacion_tras_preflight(cfg: &mut Config, retirar_proteccion: bool) -> bool {
+    if retirar_proteccion {
+        desactivar_proxy_tras_preflight(cfg)
+    } else {
+        limpiar_sesion_proxy(cfg, false)
+    }
+}
+
+fn abortar_activacion_proxy(cfg: &mut Config, retirar_proteccion: bool) -> bool {
+    ejecutar_si_preflight_ok(
+        "abortar activacion",
+        || {
+            if retirar_proteccion {
+                preflight_retirada_killswitch()
+            } else {
+                preflight_activacion_killswitch()
+            }
+        },
+        || abortar_activacion_tras_preflight(cfg, retirar_proteccion),
+    )
+}
+
+/// Secuencia de recuperacion usada por `activar_proxy`:
+/// 1. verifica propiedad antes de tocar nada;
+/// 2. limpia restos de sesion sin retirar la tabla nftables;
+/// 3. detecta upstream y actualiza la proteccion existente en un unico batch;
+/// 4. solo despues prueba TCP contra el proxy.
+/// Un fallo de TCP deja la proteccion existente instalada.
+fn preparar_activacion_proxy_con<N, FRestos, FLimpiar, FDetectar, FTcp, FP>(
+    cfg: &Config,
+    roles: &NftRoles,
+    dir_path: &Path,
+    uid_esperado: u32,
+    nft: &N,
+    hay_restos: FRestos,
+    limpiar_restos: FLimpiar,
+    mut detectar_upstream: FDetectar,
+    probar_tcp: FTcp,
+    mut actualizar_registro: FP,
+) -> Result<RutaUpstream, String>
+where
+    N: NftBackend,
+    FRestos: FnOnce() -> bool,
+    FLimpiar: FnOnce() -> Result<(), String>,
+    FDetectar: FnMut() -> Result<RutaUpstream, String>,
+    FTcp: FnOnce() -> bool,
+    FP: FnMut(&NftOwnership, &NftOwnership) -> Result<(), String>,
+{
+    if !validar_ip(&cfg.proxy_ip) || cfg.proxy_port == 0 {
+        return Err("IP o puerto SOCKS5 no valido.".to_string());
+    }
+    let mut propiedad =
+        verificar_propiedad_tabla_actual_con(&roles.table, dir_path, uid_esperado, nft)?;
+    if let PropiedadTabla::Ausente {
+        registro: Some(rec),
+    } = &propiedad
+    {
+        if rec.table != roles.table {
+            return Err(format!(
+                "existe un registro de propiedad de la tabla '{}' mientras se activa '{}'; no se continua",
+                rec.table, roles.table
+            ));
+        }
+    }
+    let mut ruta_previa: Option<RutaUpstream> = None;
+    if matches!(propiedad, PropiedadTabla::Ajena { .. }) {
+        // Un intento previo pudo aplicar el batch y fallar antes de persistir el
+        // registro. Solo se acepta si la tabla coincide exactamente con el
+        // candidato derivado del registro anterior y de la configuracion actual.
+        let ruta = detectar_upstream()?;
+        let spec = construir_spec_killswitch(roles, &ruta.iface, &cfg.proxy_ip)?;
+        actualizar_killswitch_con_persistencia(
+            nft,
+            &spec,
+            roles,
+            dir_path,
+            uid_esperado,
+            &mut actualizar_registro,
+        )
+        .map_err(|e| {
+            format!(
+                "la tabla inet {} no es propiedad verificable de Proxy Manager ni una actualizacion interrumpida valida: {}; no se modifica",
+                roles.table, e
+            )
+        })?;
+        ruta_previa = Some(ruta);
+        propiedad =
+            verificar_propiedad_tabla_actual_con(&roles.table, dir_path, uid_esperado, nft)?;
+    }
+    if hay_restos() {
+        println!(
+            "Se encontraron restos de una sesion anterior. Limpiando sin retirar la proteccion existente..."
+        );
+        limpiar_restos()?;
+        propiedad =
+            verificar_propiedad_tabla_actual_con(&roles.table, dir_path, uid_esperado, nft)?;
+    }
+    let ruta = match ruta_previa {
+        Some(r) => r,
+        None => detectar_upstream()?,
+    };
+    let spec = construir_spec_killswitch(roles, &ruta.iface, &cfg.proxy_ip)?;
+    match propiedad {
+        PropiedadTabla::Propia(_) => {
+            actualizar_killswitch_con_persistencia(
+                nft,
+                &spec,
+                roles,
+                dir_path,
+                uid_esperado,
+                &mut actualizar_registro,
+            )
+            .map_err(|e| {
+                format!(
+                    "No se pudo mantener/actualizar la proteccion existente sin retirarla: {}",
+                    e
+                )
+            })?;
+        }
+        PropiedadTabla::Ausente {
+            registro: Some(rec),
+        } => {
+            if rec.table != roles.table {
+                return Err(format!(
+                    "el registro de propiedad pertenece a la tabla '{}', no a '{}'; no se modifica",
+                    rec.table, roles.table
+                ));
+            }
+            eliminar_registro_propietario_en(dir_path, uid_esperado, &rec).map_err(|e| {
+                format!(
+                    "no se pudo limpiar el registro de propiedad huerfano sin tabla: {}",
+                    e
+                )
+            })?;
+        }
+        PropiedadTabla::Ausente { registro: None } => {}
+        PropiedadTabla::Ajena { motivo } => {
+            return Err(format!(
+                "la tabla inet {} existe pero no es propiedad verificable de Proxy Manager ({}); no se modifica",
+                roles.table, motivo
+            ))
+        }
+    }
+    if !probar_tcp() {
+        return Err(format!(
+            "No se puede abrir TCP hacia {}:{} por la ruta actual. La proteccion nftables existente permanece instalada.",
+            cfg.proxy_ip, cfg.proxy_port
+        ));
+    }
+    Ok(ruta)
+}
+
 // ------------------------- Hotspot -------------------------
 fn nmcli_get(conn: &str, field: &str) -> String {
     let o = Command::new("nmcli")
         .args(["-g", field, "connection", "show", conn])
         .output();
-    o.map(|o| out_text(o).trim().to_string()).unwrap_or_default()
+    o.map(|o| out_text(o).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn check_perfil_hotspot() -> Result<(), String> {
@@ -3102,10 +3649,7 @@ fn validar_perfil_hotspot() -> bool {
 fn check_perfil_ethernet() -> Result<(), String> {
     let conn = ethernet_conn();
     if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
-        return Err(format!(
-            "No existe el perfil NetworkManager '{}'.",
-            conn
-        ));
+        return Err(format!("No existe el perfil NetworkManager '{}'.", conn));
     }
     let perfil = EthernetProfile {
         interface: nmcli_get(&conn, "connection.interface-name"),
@@ -3142,8 +3686,14 @@ fn validar_perfil_ethernet() -> bool {
 }
 
 fn sysctl_get_ip_forward() -> String {
-    let v = text_cmd("sysctl", &["-n", "net.ipv4.ip_forward"]).trim().to_string();
-    if v == "0" || v == "1" { v } else { "0".to_string() }
+    let v = text_cmd("sysctl", &["-n", "net.ipv4.ip_forward"])
+        .trim()
+        .to_string();
+    if v == "0" || v == "1" {
+        v
+    } else {
+        "0".to_string()
+    }
 }
 
 fn sysctl_set_ip_forward(value: &str) -> bool {
@@ -3225,7 +3775,9 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
     if !up_ok {
-        println!("No se pudo activar el hotspot sin interaccion. Intentando con solicitud de clave...");
+        println!(
+            "No se pudo activar el hotspot sin interaccion. Intentando con solicitud de clave..."
+        );
         let ask_ok = Command::new("nmcli")
             .args(["--ask", "connection", "up", conn.as_str()])
             .status()
@@ -3253,7 +3805,10 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
     println!("HOTSPOT ACTIVADO Y PROTEGIDO.");
     println!("SSID: {}", ssid);
     println!("Interfaz: {}", hot);
-    print!("{}", text_cmd("ip", &["-br", "-4", "address", "show", hot.as_str()]));
+    print!(
+        "{}",
+        text_cmd("ip", &["-br", "-4", "address", "show", hot.as_str()])
+    );
     println!("Red: {}", hot_net);
     println!("Salida: {}", tun_dev);
     println!("IPv6 de clientes: desactivado/bloqueado");
@@ -3318,7 +3873,10 @@ fn estado_hotspot() {
         ProteccionEstado::Valido => println!("Kill switch global: ACTIVADO"),
         ProteccionEstado::Ausente => println!("Kill switch global: DESACTIVADO"),
         ProteccionEstado::Degradado { registrado, actual } => {
-            println!("Kill switch global: DEGRADADO (upstream registrado '{}', actual '{}')", registrado, actual)
+            println!(
+                "Kill switch global: DEGRADADO (upstream registrado '{}', actual '{}')",
+                registrado, actual
+            )
         }
         ProteccionEstado::Indeterminado { motivo } => {
             println!("Kill switch global: INDETERMINADO ({})", motivo)
@@ -3328,7 +3886,13 @@ fn estado_hotspot() {
         "{}",
         text_cmd(
             "nmcli",
-            &["-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", hot.as_str()]
+            &[
+                "-f",
+                "GENERAL.STATE,GENERAL.CONNECTION",
+                "device",
+                "show",
+                hot.as_str()
+            ]
         )
     );
     print!(
@@ -3389,12 +3953,23 @@ fn restaurar_perfil_previo_ethernet(previous_connection: &str) -> bool {
         return true;
     }
     let ok = Command::new("nmcli")
-        .args(["--wait", "8", "connection", "up", previous_connection, "ifname", eth.as_str()])
+        .args([
+            "--wait",
+            "8",
+            "connection",
+            "up",
+            previous_connection,
+            "ifname",
+            eth.as_str(),
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !ok {
-        println!("Aviso: no se pudo restaurar el perfil anterior '{}'.", previous_connection);
+        println!(
+            "Aviso: no se pudo restaurar el perfil anterior '{}'.",
+            previous_connection
+        );
         println!("Si el DHCP del Askey sigue desactivado, puede no obtener una concesion.");
         return false;
     }
@@ -3519,7 +4094,13 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     }
 
     let up_ok = Command::new("nmcli")
-        .args(["connection", "up", eth_conn.as_str(), "ifname", eth.as_str()])
+        .args([
+            "connection",
+            "up",
+            eth_conn.as_str(),
+            "ifname",
+            eth.as_str(),
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -3527,7 +4108,10 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         let _ = restaurar_perfil_previo_ethernet(&previous_connection);
         let _ = sysctl_set_ip_forward(&ip_forward_previo);
         let _ = fs::remove_file(ETHERNET_STATE);
-        println!("No se pudo activar {}. El kill switch permanece activo.", eth_conn);
+        println!(
+            "No se pudo activar {}. El kill switch permanece activo.",
+            eth_conn
+        );
         return false;
     }
 
@@ -3544,7 +4128,10 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     }
 
     if !ruta_por_tunel() {
-        println!("La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.", tun_dev);
+        println!(
+            "La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.",
+            tun_dev
+        );
         rollback_ethernet(&previous_connection, &ip_forward_previo);
         return false;
     }
@@ -3688,8 +4275,14 @@ fn estado_proxy(cfg: &mut Config) {
     match &proteccion {
         ProteccionEstado::Valido => {
             println!("Kill switch global: ACTIVADO");
-            println!("Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.", tun_dev);
-            println!("Hotspot y Ethernet: solo reenvio IPv4 por {}; upstream excluido.", tun_dev);
+            println!(
+                "Fedora: salida por {}, SOCKS5 y DHCPv4 autorizado; IPv6 bloqueado.",
+                tun_dev
+            );
+            println!(
+                "Hotspot y Ethernet: solo reenvio IPv4 por {}; upstream excluido.",
+                tun_dev
+            );
         }
         ProteccionEstado::Ausente => println!("Kill switch global: DESACTIVADO"),
         ProteccionEstado::Degradado { registrado, actual } => {
@@ -3715,16 +4308,8 @@ fn estado_proxy(cfg: &mut Config) {
     println!(
         "DNS tunel: {} (UDP ASSOCIATE: {}, DoT: {})",
         transporte.como_texto(),
-        if udp_ok {
-            "soportado"
-        } else {
-            "no soportado"
-        },
-        if dot_on {
-            "activo"
-        } else {
-            "inactivo"
-        }
+        if udp_ok { "soportado" } else { "no soportado" },
+        if dot_on { "activo" } else { "inactivo" }
     );
     println!();
     println!("========== RUTAS IPV4 ==========");
@@ -3786,13 +4371,11 @@ fn construir_curl_proxy_config(
     }
 }
 
-fn escribir_curl_config_stdin(
-    child: &mut std::process::Child,
-    config: &str,
-) -> io::Result<()> {
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::Other, "stdin de curl no disponible")
-    })?;
+fn escribir_curl_config_stdin(child: &mut std::process::Child, config: &str) -> io::Result<()> {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "stdin de curl no disponible"))?;
     stdin.write_all(config.as_bytes())?;
     stdin.flush()?;
     drop(stdin);
@@ -3839,9 +4422,7 @@ fn serializar_solicitud_curl_proxy(
     Ok(out)
 }
 
-fn parsear_solicitud_curl_proxy(
-    texto: &str,
-) -> Result<(String, u16, String, String), String> {
+fn parsear_solicitud_curl_proxy(texto: &str) -> Result<(String, u16, String, String), String> {
     let campos: Vec<&str> = texto.split('\0').collect();
     if campos.len() != 4 {
         return Err("Solicitud interna invalida.".to_string());
@@ -3934,7 +4515,10 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     }
     let arch = text_cmd("uname", &["-m"]).trim().to_string();
     if arch != "x86_64" {
-        println!("Instalador preparado para Linux x86_64; arquitectura: {}", arch);
+        println!(
+            "Instalador preparado para Linux x86_64; arquitectura: {}",
+            arch
+        );
         return false;
     }
     if !command_exists("curl") {
@@ -3947,7 +4531,10 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     println!("Destino: /usr/local/bin/tun2socks");
     println!();
     println!("1) Descargar directamente (sin proxy)");
-    println!("2) Descargar mediante SOCKS5 ({}:{})", cfg.proxy_ip, cfg.proxy_port);
+    println!(
+        "2) Descargar mediante SOCKS5 ({}:{})",
+        cfg.proxy_ip, cfg.proxy_port
+    );
     let metodo = match metodo_previo {
         Some(m) => m.trim().to_string(),
         None => read_line("Metodo de descarga: ")
@@ -4051,8 +4638,7 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
     // (tun2socks-linux-amd64) y tambien "tun2socks".
     let result: Result<(), String> = (|| {
         let file = File::open(&zipfile).map_err(|e| format!("No se pudo abrir el zip: {}", e))?;
-        let mut archive = ZipArchive::new(file)
-            .map_err(|e| format!("Zip invalido: {}", e))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("Zip invalido: {}", e))?;
         let mut candidates = Vec::new();
         for i in 0..archive.len() {
             let entry = archive
@@ -4605,12 +5191,7 @@ fn run_doctor() -> i32 {
             false,
             false,
         ),
-        (
-            "iw",
-            "listado de clientes Wi-Fi en el hotspot",
-            false,
-            true,
-        ),
+        ("iw", "listado de clientes Wi-Fi en el hotspot", false, true),
         (
             "konsole",
             "abrir el modo CLI desde un entorno grafico sin terminal",
@@ -4632,7 +5213,10 @@ fn run_doctor() -> i32 {
                 ""
             };
             println!("  [OK] {}: {}{}", nombre, impacto, nota);
-            push_unico(&mut correctos, format!("Dependencia disponible: {}", nombre));
+            push_unico(
+                &mut correctos,
+                format!("Dependencia disponible: {}", nombre),
+            );
         } else {
             herramientas_faltantes.push(nombre.to_string());
             if critica {
@@ -4673,12 +5257,16 @@ fn run_doctor() -> i32 {
         networkmanager_activo = ok_cmd("systemctl", &["is-active", "--quiet", "NetworkManager"]);
         if resolved_activo {
             println!("  [OK] systemd-resolved: activo");
-            push_unico(&mut correctos, "Servicio systemd-resolved activo".to_string());
+            push_unico(
+                &mut correctos,
+                "Servicio systemd-resolved activo".to_string(),
+            );
         } else {
             println!("  [ERROR] systemd-resolved: inactivo (necesario para DNS del tunel/DoT)");
             push_unico(
                 &mut errores,
-                "systemd-resolved inactivo: impide configurar/verificar el DNS del tunel".to_string(),
+                "systemd-resolved inactivo: impide configurar/verificar el DNS del tunel"
+                    .to_string(),
             );
         }
         if networkmanager_activo {
@@ -4696,7 +5284,8 @@ fn run_doctor() -> i32 {
         herramientas_faltantes.push("systemctl".to_string());
         push_unico(
             &mut errores,
-            "systemctl no disponible: la aplicacion y la consulta de servicios lo requieren".to_string(),
+            "systemctl no disponible: la aplicacion y la consulta de servicios lo requieren"
+                .to_string(),
         );
     }
     println!();
@@ -4719,8 +5308,7 @@ fn run_doctor() -> i32 {
         ),
         Err(e) => format!("/dev/net/tun no disponible: {}", e),
     };
-    let tun_driver_ok =
-        Path::new("/sys/class/misc/tun").exists() || modulo_cargado("tun");
+    let tun_driver_ok = Path::new("/sys/class/misc/tun").exists() || modulo_cargado("tun");
     let tun_ok = dev_tun_ok && tun_driver_ok;
     if dev_tun_ok {
         println!("  [OK] {}", dev_tun_msg);
@@ -4733,7 +5321,10 @@ fn run_doctor() -> i32 {
         println!("  [ERROR] Controlador TUN no verificado (no aparece /sys/class/misc/tun ni modulo tun)");
     }
     if tun_ok {
-        push_unico(&mut correctos, "TUN disponible (/dev/net/tun y controlador)".to_string());
+        push_unico(
+            &mut correctos,
+            "TUN disponible (/dev/net/tun y controlador)".to_string(),
+        );
     } else {
         push_unico(
             &mut errores,
@@ -4790,7 +5381,9 @@ fn run_doctor() -> i32 {
     if reject_cargado {
         println!("  [OK] nft_reject: disponible/cargado (no critico para el ruleset actual)");
     } else if reject_config {
-        println!("  [OK] nft_reject: presente en configuracion del kernel (integrado o como modulo)");
+        println!(
+            "  [OK] nft_reject: presente en configuracion del kernel (integrado o como modulo)"
+        );
     } else {
         println!("  [AVISO] nft_reject: disponibilidad no verificable sin privilegios (puede estar integrado o autocargarse; no critico)");
         push_unico(
@@ -4845,7 +5438,10 @@ fn run_doctor() -> i32 {
             let legible = File::open(CONFIG_FILE).is_ok();
             println!("  [OK] {}: existe, permisos {:04o}", CONFIG_FILE, permisos);
             if permisos != 0o600 {
-                println!("  [AVISO] {}: los permisos recomendados son 0600", CONFIG_FILE);
+                println!(
+                    "  [AVISO] {}: los permisos recomendados son 0600",
+                    CONFIG_FILE
+                );
                 push_unico(
                     &mut advertencias,
                     format!(
@@ -4873,7 +5469,10 @@ fn run_doctor() -> i32 {
         }
         Err(e) => {
             if e.kind() == io::ErrorKind::NotFound {
-                println!("  [AVISO] {}: no existe (se usan valores por defecto)", CONFIG_FILE);
+                println!(
+                    "  [AVISO] {}: no existe (se usan valores por defecto)",
+                    CONFIG_FILE
+                );
                 push_unico(
                     &mut advertencias,
                     format!("{} no existe; se usan valores por defecto", CONFIG_FILE),
@@ -4909,7 +5508,10 @@ fn run_doctor() -> i32 {
                         format!("{} valido ({} campos)", STATE, campos),
                     );
                 } else {
-                    println!("  [AVISO] {}: existe, {} campos, {}", STATE, campos, formato);
+                    println!(
+                        "  [AVISO] {}: existe, {} campos, {}",
+                        STATE, campos, formato
+                    );
                     push_unico(
                         &mut advertencias,
                         format!("{} tiene {} campos (se esperaban 5 o 6)", STATE, campos),
@@ -4982,7 +5584,10 @@ fn run_doctor() -> i32 {
                 println!("    Estado: ausente en /sys/class/net");
                 push_unico(
                     &mut advertencias,
-                    format!("Interfaz de entrada {} ausente (no critico por si sola)", iface_e),
+                    format!(
+                        "Interfaz de entrada {} ausente (no critico por si sola)",
+                        iface_e
+                    ),
                 );
             }
             if iface_e.as_str() == hot.as_str() {
@@ -5004,7 +5609,10 @@ fn run_doctor() -> i32 {
 
     let (eth_existe, eth_estado, eth_addr_actual) = doctor_iface_estado(&eth);
     println!("  Ethernet:");
-    println!("    Interfaz detectada/configurada: {} ({})", eth, eth_estado);
+    println!(
+        "    Interfaz detectada/configurada: {} ({})",
+        eth, eth_estado
+    );
     if !eth_addr_actual.is_empty() {
         println!("    IPv4 actual: {}", eth_addr_actual);
     }
@@ -5027,7 +5635,10 @@ fn run_doctor() -> i32 {
         }
         if ethernet_activo() {
             if ethernet_en_interfaz_correcta() {
-                println!("    Conexion activa: si (perfil Ethernet activo en {})", eth);
+                println!(
+                    "    Conexion activa: si (perfil Ethernet activo en {})",
+                    eth
+                );
             } else {
                 println!("    Conexion activa: perfil activo en otra interfaz");
             }
@@ -5036,7 +5647,9 @@ fn run_doctor() -> i32 {
         }
     }
     if !eth_existe {
-        println!("    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router");
+        println!(
+            "    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router"
+        );
         push_unico(
             &mut advertencias,
             format!("Interfaz Ethernet {} ausente (no critico)", eth),
@@ -5051,7 +5664,10 @@ fn run_doctor() -> i32 {
 
     let (hot_existe, hot_estado, hot_addr_actual) = doctor_iface_estado(&hot);
     println!("  Hotspot Wi-Fi:");
-    println!("    Interfaz detectada/configurada: {} ({})", hot, hot_estado);
+    println!(
+        "    Interfaz detectada/configurada: {} ({})",
+        hot, hot_estado
+    );
     if !hot_addr_actual.is_empty() {
         println!("    IPv4 actual: {}", hot_addr_actual);
     }
@@ -5066,7 +5682,9 @@ fn run_doctor() -> i32 {
         let conn_hot = hotspot_conn();
         if ok_cmd("nmcli", &["connection", "show", conn_hot.as_str()]) {
             match check_perfil_hotspot() {
-                Ok(()) => println!("    Perfil: existe y pasa validacion (AP, shared, IPv6 desactivado)"),
+                Ok(()) => {
+                    println!("    Perfil: existe y pasa validacion (AP, shared, IPv6 desactivado)")
+                }
                 Err(e) => println!("    Perfil: existe pero requiere revision: {}", e),
             }
         } else {
@@ -5083,7 +5701,9 @@ fn run_doctor() -> i32 {
         }
     }
     if !hot_existe {
-        println!("    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router");
+        println!(
+            "    [INFO] Interfaz fisica ausente; no es error critico si no se usa el modo router"
+        );
         push_unico(
             &mut advertencias,
             format!("Interfaz hotspot {} ausente (no critico)", hot),
@@ -5135,10 +5755,7 @@ fn run_doctor() -> i32 {
             }
             Err(e) => {
                 println!("  [AVISO] UFW: no se pudo consultar: {}", e);
-                push_unico(
-                    &mut advertencias,
-                    format!("UFW no verificable: {}", e),
-                );
+                push_unico(&mut advertencias, format!("UFW no verificable: {}", e));
             }
         }
     } else {
@@ -5234,7 +5851,9 @@ fn run_doctor() -> i32 {
         println!("    [ERROR] {}", msg);
         criticos_local.push(msg);
         if command_exists("curl") {
-            println!("    [AVISO] curl disponible para instalar tun2socks desde el instalador integrado");
+            println!(
+                "    [AVISO] curl disponible para instalar tun2socks desde el instalador integrado"
+            );
         } else {
             let msg2 = "curl no disponible para instalar tun2socks".to_string();
             println!("    [ERROR] {}", msg2);
@@ -5245,7 +5864,9 @@ fn run_doctor() -> i32 {
         println!("    [INFO] curl ausente: no impide funcionar con tun2socks ya instalado");
     }
     if firewall_activo {
-        println!("    [AVISO] Firewall externo activo: revisar que no bloquee tun0, SOCKS5, DHCP o DNS");
+        println!(
+            "    [AVISO] Firewall externo activo: revisar que no bloquee tun0, SOCKS5, DHCP o DNS"
+        );
     }
     if criticos_local.is_empty() {
         println!("    [OK] Sin problemas criticos detectados para el modo proxy SOCKS5 local.");
@@ -5267,7 +5888,9 @@ fn run_doctor() -> i32 {
         );
     }
     if networkmanager_activo && command_exists("nmcli") {
-        println!("    [OK] NetworkManager activo y nmcli disponible para perfiles hotspot/Ethernet");
+        println!(
+            "    [OK] NetworkManager activo y nmcli disponible para perfiles hotspot/Ethernet"
+        );
     } else {
         let msg = "NetworkManager inactivo o nmcli ausente".to_string();
         println!("    [ERROR] {}", msg);
@@ -5318,7 +5941,10 @@ fn run_doctor() -> i32 {
             );
             push_unico(
                 &mut advertencias,
-                format!("Perfil Ethernet '{}' no existe (no critico si no se usa)", conn_eth),
+                format!(
+                    "Perfil Ethernet '{}' no existe (no critico si no se usa)",
+                    conn_eth
+                ),
             );
         }
         let conn_hot = hotspot_conn();
@@ -5346,7 +5972,10 @@ fn run_doctor() -> i32 {
             );
             push_unico(
                 &mut advertencias,
-                format!("Perfil hotspot '{}' no existe (no critico si no se usa)", conn_hot),
+                format!(
+                    "Perfil hotspot '{}' no existe (no critico si no se usa)",
+                    conn_hot
+                ),
             );
         }
     }
@@ -5490,7 +6119,9 @@ fn run_doctor() -> i32 {
         hay_reco = true;
     }
     if !hay_reco {
-        println!("    - No se requieren acciones de instalacion; revisar las advertencias si las hay.");
+        println!(
+            "    - No se requieren acciones de instalacion; revisar las advertencias si las hay."
+        );
     }
     println!();
     println!(
@@ -5501,7 +6132,11 @@ fn run_doctor() -> i32 {
             "SIN PROBLEMAS CRITICOS DETECTADOS"
         }
     );
-    if resultado_critico { 1 } else { 0 }
+    if resultado_critico {
+        1
+    } else {
+        0
+    }
 }
 
 // ------------------------- Acciones internas (GUI/CLI) -------------------------
@@ -5662,13 +6297,21 @@ fn run_internal_action(args: &[String]) -> i32 {
                 println!(
                     "{}: {}",
                     p,
-                    if Path::new(p).exists() { "existe" } else { "no existe" }
+                    if Path::new(p).exists() {
+                        "existe"
+                    } else {
+                        "no existe"
+                    }
                 );
             }
             println!(
                 "{}: {}",
                 LOG,
-                if log_runtime_existe() { "existe" } else { "no existe" }
+                if log_runtime_existe() {
+                    "existe"
+                } else {
+                    "no existe"
+                }
             );
             0
         }
@@ -5687,10 +6330,18 @@ fn run_internal_action(args: &[String]) -> i32 {
         },
         "repair-hotspot" => {
             let pwd = args.get(1).map(String::as_str);
-            if repair_hotspot_profile(pwd) { 0 } else { 1 }
+            if repair_hotspot_profile(pwd) {
+                0
+            } else {
+                1
+            }
         }
         "repair-ethernet" => {
-            if repair_ethernet_profile() { 0 } else { 1 }
+            if repair_ethernet_profile() {
+                0
+            } else {
+                1
+            }
         }
         "doctor" => run_doctor(),
         _ => {
@@ -5722,7 +6373,11 @@ fn run_internal_action(args: &[String]) -> i32 {
                     false
                 }
             };
-            if ok { 0 } else { 1 }
+            if ok {
+                0
+            } else {
+                1
+            }
         }
     }
 }
@@ -5838,9 +6493,7 @@ fn hydrate_gui_env() {
             for kv in environ.split(|b| *b == 0) {
                 let kv = String::from_utf8_lossy(kv);
                 if let Some((k, v)) = kv.split_once('=') {
-                    if !v.is_empty()
-                        && wanted.contains(&k)
-                        && !found.iter().any(|(fk, _)| fk == k)
+                    if !v.is_empty() && wanted.contains(&k) && !found.iter().any(|(fk, _)| fk == k)
                     {
                         found.push((k.to_string(), v.to_string()));
                     }
@@ -6152,10 +6805,7 @@ mod tests {
                 }
                 _ => return,
             }
-            if stream
-                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-                .is_err()
-            {
+            if stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
                 return;
             }
             let mut request = Vec::new();
@@ -6233,13 +6883,8 @@ mod tests {
     #[test]
     fn solicitud_interna_curl_proxy_conserva_campos() {
         let clave = "SOCKS_PASSWORD_MARKER p\"a\\s#;:@ñ";
-        let payload = serializar_solicitud_curl_proxy(
-            "127.0.0.1",
-            1080,
-            "SOCKS_USER_MARKER",
-            clave,
-        )
-        .unwrap();
+        let payload =
+            serializar_solicitud_curl_proxy("127.0.0.1", 1080, "SOCKS_USER_MARKER", clave).unwrap();
         let texto = String::from_utf8(payload).unwrap();
         let (ip, puerto, usuario, pass) = parsear_solicitud_curl_proxy(&texto).unwrap();
         assert_eq!(ip, "127.0.0.1");
@@ -6279,17 +6924,10 @@ mod tests {
         )
         .unwrap();
         let mut cmd = comando_curl();
-        cmd.args([
-            "--config",
-            "-",
-            "-sS",
-            "--max-time",
-            "5",
-            "http://ip.test/",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["--config", "-", "-sS", "--max-time", "5", "http://ip.test/"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
         let pid = child.id();
         escribir_curl_config_stdin(&mut child, &config).unwrap();
@@ -6918,8 +7556,7 @@ mod tests {
         let nombre = nombre_yaml_sesion(4242, 7, 0);
         assert!(validar_basename_yaml(&nombre));
         let contenido = b"device: \"tun0\"\n";
-        let archivo =
-            crear_archivo_privado_exclusivo_en(&dir, &nombre, contenido, uid).unwrap();
+        let archivo = crear_archivo_privado_exclusivo_en(&dir, &nombre, contenido, uid).unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
         let meta = fs::symlink_metadata(&ruta).unwrap();
@@ -7066,7 +7703,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(listo, "el proceso hijo no reflejo sus argumentos tras el exec");
+        assert!(
+            listo,
+            "el proceso hijo no reflejo sus argumentos tras el exec"
+        );
         child
     }
 
@@ -7085,8 +7725,7 @@ mod tests {
         let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
         let nombre = nombre_yaml_sesion(5151, 1, 0);
         let archivo =
-            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
-                .unwrap();
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid).unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
         let mut cfg = Config::default();
@@ -7117,8 +7756,7 @@ mod tests {
         let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
         let nombre = nombre_yaml_sesion(5252, 1, 0);
         let archivo =
-            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
-                .unwrap();
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid).unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
         let mut cfg = Config::default();
@@ -7128,17 +7766,10 @@ mod tests {
         let pid = child.id() as i32;
         let ticks = proc_start_ticks(pid).unwrap();
         let pidfile = base.join("proxy-toggle.pid");
-        fs::write(
-            &pidfile,
-            format!("{} {} config={}\n", pid, ticks, nombre),
-        )
-        .unwrap();
+        fs::write(&pidfile, format!("{} {} config={}\n", pid, ticks, nombre)).unwrap();
 
         assert!(!pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
+            &cfg, &pidfile, &runtime, "tun0"
         ));
         let err = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap_err();
         assert!(err.contains("no se mata"));
@@ -7176,8 +7807,7 @@ mod tests {
         let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
         let nombre = nombre_yaml_sesion(5353, 1, 0);
         let archivo =
-            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
-                .unwrap();
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid).unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
         let ruta_str = ruta.to_string_lossy().into_owned();
@@ -7186,20 +7816,11 @@ mod tests {
         let pid = child.id() as i32;
         let ticks = proc_start_ticks(pid).unwrap();
         let pidfile = base.join("proxy-toggle.pid");
-        fs::write(
-            &pidfile,
-            format!("{} {} config={}\n", pid, ticks, nombre),
-        )
-        .unwrap();
+        fs::write(&pidfile, format!("{} {} config={}\n", pid, ticks, nombre)).unwrap();
         let mut cfg = Config::default();
         cfg.tun2socks = "/bin/sh".to_string();
 
-        assert!(pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
-        ));
+        assert!(pidfile_matches_process_en(&cfg, &pidfile, &runtime, "tun0"));
         assert_eq!(
             estado_uso_yaml_en(&cfg, &nombre, &runtime),
             EstadoUsoYaml::EnUso
@@ -7233,37 +7854,20 @@ mod tests {
         let dir = abrir_directorio_privado(&runtime, true, uid).unwrap();
         let nombre = nombre_yaml_sesion(5454, 1, 0);
         let archivo =
-            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid)
-                .unwrap();
+            crear_archivo_privado_exclusivo_en(&dir, &nombre, b"device: \"tun0\"\n", uid).unwrap();
         drop(archivo);
         let ruta = runtime.join(&nombre);
         let pidfile = base.join("proxy-toggle.pid");
         let mut cfg = Config::default();
         cfg.tun2socks = "/bin/sh".to_string();
 
-        let mut nuevo = spawn_shell_vivo(&[
-            "--config".to_string(),
-            ruta.to_string_lossy().into_owned(),
-        ]);
+        let mut nuevo =
+            spawn_shell_vivo(&["--config".to_string(), ruta.to_string_lossy().into_owned()]);
         let pid = nuevo.id() as i32;
         let ticks = proc_start_ticks(pid).unwrap();
-        fs::write(
-            &pidfile,
-            format!("{} {} config={}\n", pid, ticks, nombre),
-        )
-        .unwrap();
-        assert!(pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
-        ));
-        assert!(!pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &base,
-            "tun0"
-        ));
+        fs::write(&pidfile, format!("{} {} config={}\n", pid, ticks, nombre)).unwrap();
+        assert!(pidfile_matches_process_en(&cfg, &pidfile, &runtime, "tun0"));
+        assert!(!pidfile_matches_process_en(&cfg, &pidfile, &base, "tun0"));
         matar_y_esperar(&mut nuevo);
 
         let mut legacy = spawn_shell_vivo(&[
@@ -7275,25 +7879,14 @@ mod tests {
         let pid = legacy.id() as i32;
         let ticks = proc_start_ticks(pid).unwrap();
         fs::write(&pidfile, format!("{} {}\n", pid, ticks)).unwrap();
-        assert!(pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
-        ));
+        assert!(pidfile_matches_process_en(&cfg, &pidfile, &runtime, "tun0"));
         assert!(!pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun9"
+            &cfg, &pidfile, &runtime, "tun9"
         ));
         let mut otro_exe = cfg.clone();
         otro_exe.tun2socks = "/bin/cat".to_string();
         assert!(!pidfile_matches_process_en(
-            &otro_exe,
-            &pidfile,
-            &runtime,
-            "tun0"
+            &otro_exe, &pidfile, &runtime, "tun0"
         ));
         matar_y_esperar(&mut legacy);
 
@@ -7377,11 +7970,7 @@ mod tests {
         cmdline: Result<Vec<String>, i32>,
         vivo: bool,
     ) -> MockProceso {
-        MockProceso {
-            exe,
-            cmdline,
-            vivo,
-        }
+        MockProceso { exe, cmdline, vivo }
     }
 
     #[test]
@@ -7397,10 +7986,8 @@ mod tests {
         fs::write(&estado, b"203.0.113.1 eth0 - 0 1 0\n").unwrap();
         let cfg = cfg_tun2socks_sh();
 
-        let mut child = spawn_shell_vivo(&[
-            "--config".to_string(),
-            yaml.to_string_lossy().into_owned(),
-        ]);
+        let mut child =
+            spawn_shell_vivo(&["--config".to_string(), yaml.to_string_lossy().into_owned()]);
         let pid = child.id() as i32;
         fs::write(&pidfile, format!("{}\n", pid)).unwrap();
 
@@ -7410,10 +7997,7 @@ mod tests {
         assert!(info.config.is_none());
 
         assert!(!pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
+            &cfg, &pidfile, &runtime, "tun0"
         ));
         let err = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap_err();
         assert!(err.contains("start_ticks"));
@@ -7446,12 +8030,7 @@ mod tests {
         let pid = child.id() as i32;
         let ticks = proc_start_ticks(pid).unwrap();
         fs::write(&pidfile, format!("{} {}\n", pid, ticks)).unwrap();
-        assert!(pidfile_matches_process_en(
-            &cfg,
-            &pidfile,
-            &runtime,
-            "tun0"
-        ));
+        assert!(pidfile_matches_process_en(&cfg, &pidfile, &runtime, "tun0"));
         let resultado = detener_proceso_tun2socks_en(&cfg, &pidfile, &runtime, "tun0").unwrap();
         assert_eq!(resultado, None);
         let _ = child.wait();
@@ -7480,11 +8059,7 @@ mod tests {
 
         let ajeno_cmd_err = MockProcesos::con(
             100,
-            mock_proceso(
-                Ok(PathBuf::from("/bin/cat")),
-                Err(libc::EACCES),
-                true,
-            ),
+            mock_proceso(Ok(PathBuf::from("/bin/cat")), Err(libc::EACCES), true),
         );
         assert_eq!(
             estado_uso_yaml_con(&cfg, &nombre, &runtime, &ajeno_cmd_err),
@@ -7657,8 +8232,7 @@ mod tests {
                 true,
             ),
         );
-        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &nuevo)
-            .unwrap_err();
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &nuevo).unwrap_err();
         assert!(err.contains("PID 300"));
         assert!(err.contains("recuperacion manual"));
         assert!(yaml.exists());
@@ -7679,8 +8253,7 @@ mod tests {
                 true,
             ),
         );
-        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &legacy)
-            .unwrap_err();
+        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &legacy).unwrap_err();
         assert!(err.contains("PID 301"));
         assert!(yaml.exists());
         assert!(estado.exists());
@@ -7694,12 +8267,10 @@ mod tests {
         assert!(yaml.exists());
         assert!(estado.exists());
 
-        let cmd_ilegible = MockProcesos::con(
-            302,
-            mock_proceso(Ok(expected), Err(libc::EACCES), true),
-        );
-        let err = preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &cmd_ilegible)
-            .unwrap_err();
+        let cmd_ilegible =
+            MockProcesos::con(302, mock_proceso(Ok(expected), Err(libc::EACCES), true));
+        let err =
+            preparar_desactivacion_en(&cfg, &pidfile, &runtime, "tun0", &cmd_ilegible).unwrap_err();
         assert!(err.contains("concluyente"));
         assert!(yaml.exists());
         assert!(estado.exists());
@@ -7913,13 +8484,8 @@ mod tests {
         .unwrap();
         assert_eq!(instalaciones, 0);
 
-        let ausente = evaluar_proteccion_con(
-            Some(&st),
-            false,
-            None,
-            Ok("wwan0".to_string()),
-            &roles,
-        );
+        let ausente =
+            evaluar_proteccion_con(Some(&st), false, None, Ok("wwan0".to_string()), &roles);
         assert_eq!(ausente, ProteccionEstado::Ausente);
         let mut instalaciones = 0;
         aplicar_decision_proteccion(&ausente, || {
@@ -7932,10 +8498,29 @@ mod tests {
 
     #[test]
     fn nft_nombres_invalidos_y_estado_incompleto_fallan_de_forma_segura() {
-        assert!(construir_clientes_nft("wwan0", "wlan/0", "10.42.0.0/24", "eth0", "192.168.1.0/24").is_err());
-        assert!(construir_clientes_nft("wwan 0", "wlan0", "10.42.0.0/24", "eth0", "192.168.1.0/24").is_err());
-        assert!(construir_clientes_nft("wwan0", "wlan0", "no-cidr", "eth0", "192.168.1.0/24").is_err());
-        assert!(construir_clientes_nft("wwan0", "wlan0", "10.42.0.0/24", "eth0", "192.168.1.0/33").is_err());
+        assert!(construir_clientes_nft(
+            "wwan0",
+            "wlan/0",
+            "10.42.0.0/24",
+            "eth0",
+            "192.168.1.0/24"
+        )
+        .is_err());
+        assert!(construir_clientes_nft(
+            "wwan 0",
+            "wlan0",
+            "10.42.0.0/24",
+            "eth0",
+            "192.168.1.0/24"
+        )
+        .is_err());
+        assert!(
+            construir_clientes_nft("wwan0", "wlan0", "no-cidr", "eth0", "192.168.1.0/24").is_err()
+        );
+        assert!(
+            construir_clientes_nft("wwan0", "wlan0", "10.42.0.0/24", "eth0", "192.168.1.0/33")
+                .is_err()
+        );
 
         let roles = roles_nft_prueba();
         assert_eq!(
@@ -7948,12 +8533,24 @@ mod tests {
         ));
         let st_ip_mala = estado_proxy_prueba("wwan0", "no-ip");
         assert!(matches!(
-            evaluar_proteccion_con(Some(&st_ip_mala), true, Some("x"), Ok("wwan0".to_string()), &roles),
+            evaluar_proteccion_con(
+                Some(&st_ip_mala),
+                true,
+                Some("x"),
+                Ok("wwan0".to_string()),
+                &roles
+            ),
             ProteccionEstado::Indeterminado { .. }
         ));
         let st_iface_mala = estado_proxy_prueba("wwan/0", "10.221.171.82");
         assert!(matches!(
-            evaluar_proteccion_con(Some(&st_iface_mala), true, Some("x"), Ok("wwan0".to_string()), &roles),
+            evaluar_proteccion_con(
+                Some(&st_iface_mala),
+                true,
+                Some("x"),
+                Ok("wwan0".to_string()),
+                &roles
+            ),
             ProteccionEstado::Indeterminado { .. }
         ));
         let st_valido = estado_proxy_prueba("wwan0", "10.221.171.82");
@@ -8009,6 +8606,86 @@ mod tests {
         generar_reglas_nft_con_marca(&spec, Some(&rec.owner_chain)).unwrap()
     }
 
+    fn parsear_batch_nft_prueba(
+        batch: &str,
+    ) -> Result<(String, String, Option<Vec<String>>), String> {
+        let lineas: Vec<&str> = batch.lines().collect();
+        if lineas.is_empty() {
+            return Err("batch nft vacio".to_string());
+        }
+        if let Some(table) = lineas[0].strip_prefix("flush table inet ") {
+            if !validar_nft_table(table) {
+                return Err(format!("nombre de tabla invalido en batch: '{}'", table));
+            }
+            let pos = lineas
+                .iter()
+                .position(|l| l.starts_with("table inet "))
+                .ok_or_else(|| "batch de reemplazo sin bloque table".to_string())?;
+            if pos != 5 {
+                return Err(format!(
+                    "batch de reemplazo debe contener flush + 4 delete chain; hay {} lineas previas al bloque",
+                    pos
+                ));
+            }
+            let prefijo = format!("delete chain inet {} ", table);
+            let mut borradas = Vec::new();
+            for linea in &lineas[1..pos] {
+                let cadena = linea
+                    .strip_prefix(&prefijo)
+                    .ok_or_else(|| format!("linea de borrado inesperada: {}", linea))?;
+                if cadena.is_empty() || cadena.chars().any(|c| c.is_whitespace()) {
+                    return Err(format!("cadena de borrado invalida: '{}'", cadena));
+                }
+                if borradas.iter().any(|c: &String| c == cadena) {
+                    return Err(format!("cadena de borrado duplicada: '{}'", cadena));
+                }
+                borradas.push(cadena.to_string());
+            }
+            let mut funcionales = 0;
+            let mut propietarias = 0;
+            for cadena in &borradas {
+                match cadena.as_str() {
+                    "output_guard" | "forward_guard" | "input_guard" => funcionales += 1,
+                    otra if proxy_manager::core::firewall::cadena_propietario_valida(otra) => {
+                        propietarias += 1
+                    }
+                    otra => return Err(format!("cadena ajena en batch de reemplazo: '{}'", otra)),
+                }
+            }
+            if funcionales != 3 || propietarias != 1 {
+                return Err(
+                    "batch de reemplazo no borra exactamente las cuatro cadenas propias"
+                        .to_string(),
+                );
+            }
+            let reglas = format!("{}\n", lineas[pos..].join("\n"));
+            if !cabecera_tabla_coincide(&reglas, table) {
+                return Err("bloque table del batch no coincide con flush table".to_string());
+            }
+            interpretar_tabla_nft(&reglas, table)?;
+            Ok((table.to_string(), reglas, Some(borradas)))
+        } else {
+            let table = lineas[0]
+                .strip_prefix("table inet ")
+                .and_then(|r| r.strip_suffix(" {"))
+                .ok_or_else(|| format!("batch de instalacion invalido: '{}'", lineas[0]))?;
+            if !validar_nft_table(table) {
+                return Err(format!("nombre de tabla invalido en batch: '{}'", table));
+            }
+            if !batch.ends_with("}\n") {
+                return Err(
+                    "batch de instalacion debe terminar con tabla cerrada y salto de linea"
+                        .to_string(),
+                );
+            }
+            if !cabecera_tabla_coincide(batch, table) {
+                return Err("cabecera de tabla invalida en batch de instalacion".to_string());
+            }
+            interpretar_tabla_nft(batch, table)?;
+            Ok((table.to_string(), batch.to_string(), None))
+        }
+    }
+
     #[derive(Default)]
     struct MockNftEstado {
         tables: Vec<(String, String)>,
@@ -8021,6 +8698,7 @@ mod tests {
         delete_after_err_list: bool,
         delete_hook: Option<Box<dyn Fn() + Send>>,
         delete_calls: usize,
+        batches: Vec<String>,
         calls: Vec<String>,
     }
 
@@ -8061,6 +8739,10 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.inner.lock().unwrap().calls.clone()
         }
+
+        fn batches(&self) -> Vec<String> {
+            self.inner.lock().unwrap().batches.clone()
+        }
     }
 
     impl NftBackend for MockNft {
@@ -8094,15 +8776,45 @@ mod tests {
         fn apply_batch(&self, batch: &str) -> Result<(), String> {
             let mut st = self.inner.lock().unwrap();
             st.calls.push("apply_batch".to_string());
+            st.batches.push(batch.to_string());
             if st.apply_installs {
-                let name = batch
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .and_then(|l| l.split_whitespace().nth(2))
-                    .unwrap_or("desconocida")
-                    .to_string();
-                st.tables.retain(|(n, _)| *n != name);
-                st.tables.push((name, batch.to_string()));
+                let (name, reglas, borradas) = parsear_batch_nft_prueba(batch)?;
+                match borradas {
+                    Some(cadenas_borradas) => {
+                        let actual = st
+                            .tables
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map(|(_, r)| r.clone())
+                            .ok_or_else(|| {
+                                format!("flush table sobre tabla inexistente: {}", name)
+                            })?;
+                        let mut actuales: Vec<String> = interpretar_tabla_nft(&actual, &name)?
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect();
+                        let mut esperadas = cadenas_borradas.clone();
+                        actuales.sort();
+                        esperadas.sort();
+                        if actuales != esperadas {
+                            return Err(format!(
+                                "el batch borra cadenas {:?} pero la tabla existente tiene {:?}",
+                                esperadas, actuales
+                            ));
+                        }
+                        st.tables.retain(|(n, _)| *n != name);
+                        st.tables.push((name, reglas));
+                    }
+                    None => {
+                        if st.tables.iter().any(|(n, _)| *n == name) {
+                            return Err(format!(
+                                "la tabla {} ya existe; instalacion invalida",
+                                name
+                            ));
+                        }
+                        st.tables.push((name, reglas));
+                    }
+                }
             }
             if let Some(e) = &st.apply_err {
                 return Err(e.clone());
@@ -8150,12 +8862,7 @@ mod tests {
         fs::set_permissions(&ruta, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn preparar_propiedad(
-        dir: &Path,
-        uid: u32,
-        mock: &MockNft,
-        rec: &NftOwnership,
-    ) -> String {
+    fn preparar_propiedad(dir: &Path, uid: u32, mock: &MockNft, rec: &NftOwnership) -> String {
         let reglas = reglas_para_registro(rec);
         crear_registro_propietario_en(dir, uid, rec).unwrap();
         mock.inner
@@ -8217,12 +8924,7 @@ mod tests {
         let ia = lineas.iter().position(|l| l.trim() == a).unwrap();
         let ib = lineas.iter().position(|l| l.trim() == b).unwrap();
         lineas.swap(ia, ib);
-        format!(
-            "{}{}{}",
-            &reglas[..ini],
-            lineas.join("\n"),
-            &reglas[fin..]
-        )
+        format!("{}{}{}", &reglas[..ini], lineas.join("\n"), &reglas[fin..])
     }
 
     #[test]
@@ -8239,15 +8941,24 @@ mod tests {
             texto.replace("hotspot_iface=wlan0", "hotspot_iface=wlan/0"),
             texto.replace("hotspot_network=10.42.0.0/24", "hotspot_network=no-cidr"),
             texto.replace("ethernet_iface=eth0", "ethernet_iface=eth 0"),
-            texto.replace("ethernet_network=192.168.1.0/24", "ethernet_network=192.168.1.0/33"),
+            texto.replace(
+                "ethernet_network=192.168.1.0/24",
+                "ethernet_network=192.168.1.0/33",
+            ),
             texto.replace("proxy_ip=10.221.171.82", "proxy_ip=no-es-ip"),
         ];
         for malo in malos {
-            assert!(parse_registro_propietario(&malo).is_err(), "acepto {:?}", malo);
+            assert!(
+                parse_registro_propietario(&malo).is_err(),
+                "acepto {:?}",
+                malo
+            );
         }
-        assert!(parse_registro_propietario(&texto.replace("schema=2", "schema=1"))
-            .unwrap_err()
-            .contains("conserva"));
+        assert!(
+            parse_registro_propietario(&texto.replace("schema=2", "schema=1"))
+                .unwrap_err()
+                .contains("conserva")
+        );
     }
 
     #[test]
@@ -8255,7 +8966,8 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let (base, dir) = dir_propiedad_test("propiedad-persistente");
         let uid = uid_prueba();
-        let rec1 = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
+        let rec1 =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
         let rec2 = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'b');
         assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
         crear_registro_propietario_en(&dir, uid, &rec1).unwrap();
@@ -8266,17 +8978,29 @@ mod tests {
         assert_eq!(meta.mode() & 0o7777, 0o600);
         assert_eq!(meta.nlink(), 1);
         assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o7777, 0o700);
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec1.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec1.clone())
+        );
 
         assert!(crear_registro_propietario_en(&dir, uid, &rec2).is_err());
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec1.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec1.clone())
+        );
 
         assert!(actualizar_registro_propietario_en(&dir, uid, &rec2, &rec1).is_err());
         actualizar_registro_propietario_en(&dir, uid, &rec1, &rec2).unwrap();
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec2.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec2.clone())
+        );
 
         assert!(eliminar_registro_propietario_en(&dir, uid, &rec1).is_err());
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec2.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec2.clone())
+        );
         eliminar_registro_propietario_en(&dir, uid, &rec2).unwrap();
         assert!(!ruta.exists());
         assert!(eliminar_registro_propietario_en(&dir, uid, &rec2).is_err());
@@ -8310,7 +9034,10 @@ mod tests {
         fs::write(dir.join(NFT_OWNER_FILE), b"contenido invalido\n").unwrap();
         assert!(leer_registro_propietario_en(&dir, uid).is_err());
         assert!(crear_registro_propietario_en(&dir, uid, &rec).is_err());
-        assert_eq!(fs::read(dir.join(NFT_OWNER_FILE)).unwrap(), b"contenido invalido\n");
+        assert_eq!(
+            fs::read(dir.join(NFT_OWNER_FILE)).unwrap(),
+            b"contenido invalido\n"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -8318,7 +9045,8 @@ mod tests {
     fn registro_propiedad_fallo_fsync_archivo_no_declara_persistencia() {
         let (base, dir) = dir_propiedad_test("fsync-archivo");
         let uid = uid_prueba();
-        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
+        let rec =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
         let err = escribir_registro_propietario_con(
             &dir,
             uid,
@@ -8328,7 +9056,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no se declara persistencia"));
-        assert!(leer_contenido_registro_propietario_en(&dir, uid).unwrap().is_none());
+        assert!(leer_contenido_registro_propietario_en(&dir, uid)
+            .unwrap()
+            .is_none());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -8336,14 +9066,11 @@ mod tests {
     fn registro_propiedad_fallo_fsync_directorio_informa_estado_ambiguo() {
         let (base, dir) = dir_propiedad_test("fsync-dir");
         let uid = uid_prueba();
-        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
-        let err = escribir_registro_propietario_con(
-            &dir,
-            uid,
-            &rec,
-            &|_| Ok(()),
-            &|_| Err(io::Error::new(io::ErrorKind::Other, "fallo fsync dir")),
-        )
+        let rec =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
+        let err = escribir_registro_propietario_con(&dir, uid, &rec, &|_| Ok(()), &|_| {
+            Err(io::Error::new(io::ErrorKind::Other, "fallo fsync dir"))
+        })
         .unwrap_err();
         assert!(err.contains("ambiguo"));
         assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
@@ -8354,7 +9081,8 @@ mod tests {
     fn registro_propiedad_update_fallido_conserva_preparing() {
         let (base, dir) = dir_propiedad_test("update-preparing");
         let uid = uid_prueba();
-        let prep = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
+        let prep =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'a');
         let owned = prep.con_estado(EstadoInstalacionNft::Owned);
         crear_registro_propietario_en(&dir, uid, &prep).unwrap();
         let err = escribir_registro_propietario_con(
@@ -8382,7 +9110,9 @@ mod tests {
         assert!(matches!(
             evaluar_propiedad_tabla(
                 &rec.table,
-                &ExistenciaTabla::Existe { reglas: reglas.clone() },
+                &ExistenciaTabla::Existe {
+                    reglas: reglas.clone()
+                },
                 Ok(None)
             )
             .unwrap(),
@@ -8399,13 +9129,17 @@ mod tests {
         assert!(matches!(
             evaluar_propiedad_tabla(
                 &rec.table,
-                &ExistenciaTabla::Existe { reglas: reglas.clone() },
+                &ExistenciaTabla::Existe {
+                    reglas: reglas.clone()
+                },
                 Ok(Some(rec_otra_tabla))
             )
             .unwrap(),
             PropiedadTabla::Ajena { .. }
         ));
-        assert!(generar_reglas_nft_con_marca(&rec.spec().unwrap(), Some("marca-invalida")).is_err());
+        assert!(
+            generar_reglas_nft_con_marca(&rec.spec().unwrap(), Some("marca-invalida")).is_err()
+        );
     }
 
     #[test]
@@ -8417,7 +9151,10 @@ mod tests {
         let reglas = reglas_para_registro(&rec);
         let con_reglas = reglas.replace(
             &format!("    chain {} {{\n    }}\n", rec.owner_chain),
-            &format!("    chain {} {{\n        counter accept\n    }}\n", rec.owner_chain),
+            &format!(
+                "    chain {} {{\n        counter accept\n    }}\n",
+                rec.owner_chain
+            ),
         );
         assert_ne!(reglas, con_reglas);
         assert!(no_autoriza_retirada(&rec, &con_reglas));
@@ -8503,7 +9240,9 @@ mod tests {
         let mock = MockNft::new();
         mock.inner.lock().unwrap().list_tables_err = Some("permiso denegado".to_string());
         match consultar_existencia_tabla_con(&mock, "p51_proxy_guard") {
-            ExistenciaTabla::Indeterminada { motivo } => assert!(motivo.contains("permiso denegado")),
+            ExistenciaTabla::Indeterminada { motivo } => {
+                assert!(motivo.contains("permiso denegado"))
+            }
             otro => panic!("esperaba indeterminada, obtenido {:?}", otro),
         }
         let mock = MockNft::new();
@@ -8552,7 +9291,10 @@ mod tests {
         let mock = MockNft::con_tabla("p51_proxy_guard", &reglas);
         assert!(quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).is_err());
         assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
-        assert_eq!(fs::read(dir.join(NFT_OWNER_FILE)).unwrap(), b"registro corrupto\n");
+        assert_eq!(
+            fs::read(dir.join(NFT_OWNER_FILE)).unwrap(),
+            b"registro corrupto\n"
+        );
 
         escribir_registro_crudo(
             &dir,
@@ -8585,7 +9327,10 @@ mod tests {
                 Box::new(|reglas: &str, rec: &NftOwnership| {
                     reglas.replace(
                         &format!("    chain {} {{\n    }}\n", rec.owner_chain),
-                        &format!("    chain {} {{\n        counter accept\n    }}\n", rec.owner_chain),
+                        &format!(
+                            "    chain {} {{\n        counter accept\n    }}\n",
+                            rec.owner_chain
+                        ),
                     )
                 }),
             ),
@@ -8656,11 +9401,8 @@ mod tests {
         for (idx, (nombre, mutar)) in casos.into_iter().enumerate() {
             let (base, dir) = dir_propiedad_test(&format!("retirada-caso-{}", idx));
             let uid = uid_prueba();
-            let rec = registro_propietario_prueba(
-                "p51_proxy_guard",
-                EstadoInstalacionNft::Owned,
-                'a',
-            );
+            let rec =
+                registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'a');
             let reglas = reglas_para_registro(&rec);
             let mutadas = mutar(&reglas, &rec);
             assert_ne!(reglas, mutadas, "el caso {} no modifico las reglas", nombre);
@@ -8668,7 +9410,12 @@ mod tests {
             let mock = MockNft::con_tabla("p51_proxy_guard", &mutadas);
             let res = quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid);
             assert!(res.is_err(), "el caso {} no fue rechazado", nombre);
-            assert_eq!(mock.inner.lock().unwrap().delete_calls, 0, "el caso {} ejecuto delete", nombre);
+            assert_eq!(
+                mock.inner.lock().unwrap().delete_calls,
+                0,
+                "el caso {} ejecuto delete",
+                nombre
+            );
             assert_eq!(mock.tabla("p51_proxy_guard"), Some(mutadas));
             assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
             let _ = fs::remove_dir_all(&base);
@@ -8695,7 +9442,8 @@ mod tests {
     fn retirada_preparing_con_tabla_incompatible_no_elimina() {
         let (base, dir) = dir_propiedad_test("preparing-incompatible");
         let uid = uid_prueba();
-        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'b');
+        let rec =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Preparing, 'b');
         let reglas = reglas_para_registro(&rec);
         let malas = reemplazar_linea_en_cadena(
             &reglas,
@@ -8740,7 +9488,10 @@ mod tests {
         let _ = preparar_propiedad(&dir, uid, &mock, &rec);
         mock.inner.lock().unwrap().delete_err = Some("fallo delete".to_string());
         assert!(quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).is_err());
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec.clone())
+        );
         assert!(mock.tabla("p51_proxy_guard").is_some());
         let _ = fs::remove_dir_all(&base);
 
@@ -8751,7 +9502,10 @@ mod tests {
         mock.inner.lock().unwrap().delete_keeps_table = true;
         let err = quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).unwrap_err();
         assert!(err.contains("sigue presente"));
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec.clone())
+        );
         assert!(mock.tabla("p51_proxy_guard").is_some());
         let _ = fs::remove_dir_all(&base);
 
@@ -8770,25 +9524,25 @@ mod tests {
     fn retirada_no_borra_registro_nuevo_si_cambia_antes_de_eliminarlo() {
         let (base, dir) = dir_propiedad_test("registro-cambia");
         let uid = uid_prueba();
-        let rec_a = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'e');
-        let rec_b = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'f');
+        let rec_a =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'e');
+        let rec_b =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'f');
         let mock = MockNft::new();
         let _ = preparar_propiedad(&dir, uid, &mock, &rec_a);
         let dir_hook = dir.clone();
         let rec_a_hook = rec_a.clone();
         let rec_b_hook = rec_b.clone();
         mock.inner.lock().unwrap().delete_hook = Some(Box::new(move || {
-            actualizar_registro_propietario_en(
-                &dir_hook,
-                uid_prueba(),
-                &rec_a_hook,
-                &rec_b_hook,
-            )
-            .unwrap();
+            actualizar_registro_propietario_en(&dir_hook, uid_prueba(), &rec_a_hook, &rec_b_hook)
+                .unwrap();
         }));
         let err = quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).unwrap_err();
         assert!(err.contains("cambio antes de eliminarlo"));
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec_b));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec_b)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -8855,7 +9609,8 @@ mod tests {
 
         let mock_ausente = MockNft::new();
         assert_eq!(
-            preflight_activacion_killswitch_con("p51_proxy_guard", &dir, uid, &mock_ausente).unwrap(),
+            preflight_activacion_killswitch_con("p51_proxy_guard", &dir, uid, &mock_ausente)
+                .unwrap(),
             PropiedadTabla::Ausente { registro: None }
         );
         let _ = fs::remove_dir_all(&base);
@@ -8917,7 +9672,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.state, EstadoInstalacionNft::Owned);
-        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec.clone())
+        );
         let reglas = mock.tabla("p51_proxy_guard").unwrap();
         validar_reglas_killswitch(&reglas, &spec).unwrap();
         match evaluar_propiedad_tabla(
@@ -9071,6 +9829,508 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn ruta_upstream_wwan_prueba() -> RutaUpstream {
+        RutaUpstream {
+            iface: "wwan0".to_string(),
+            gw: "192.168.1.1".to_string(),
+        }
+    }
+
+    #[test]
+    fn batch_reemplazo_tiene_estructura_atomica_y_rechaza_nombres_invalidos() {
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'a');
+        let spec = rec.spec().unwrap();
+        let batch = generar_batch_reemplazo_nft_con_marca(&spec, &rec.owner_chain).unwrap();
+        let lineas: Vec<&str> = batch.lines().collect();
+        assert_eq!(lineas[0], "flush table inet p51_proxy_guard");
+        assert_eq!(lineas[1], "delete chain inet p51_proxy_guard output_guard");
+        assert_eq!(lineas[2], "delete chain inet p51_proxy_guard forward_guard");
+        assert_eq!(lineas[3], "delete chain inet p51_proxy_guard input_guard");
+        assert_eq!(
+            lineas[4],
+            format!("delete chain inet p51_proxy_guard {}", rec.owner_chain)
+        );
+        assert_eq!(lineas[5], "table inet p51_proxy_guard {");
+        assert!(!batch.contains("delete table"));
+        let (tabla, reglas, borradas) = parsear_batch_nft_prueba(&batch).unwrap();
+        assert_eq!(tabla, "p51_proxy_guard");
+        assert_eq!(reglas, reglas_para_registro(&rec));
+        assert_eq!(borradas.unwrap().len(), 4);
+
+        let mut spec_malo = spec.clone();
+        spec_malo.table = "p51_proxy_guard\nflush ruleset".to_string();
+        assert!(generar_batch_reemplazo_nft_con_marca(&spec_malo, &rec.owner_chain).is_err());
+        spec_malo.table = "p51;flush".to_string();
+        assert!(generar_batch_reemplazo_nft_con_marca(&spec_malo, &rec.owner_chain).is_err());
+        assert!(generar_batch_reemplazo_nft_con_marca(&spec, "pm_owner_x\nflush ruleset").is_err());
+    }
+
+    #[test]
+    fn mock_nft_rechaza_batches_invalidos_y_registra_aplicados() {
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'a');
+        let reglas = reglas_para_registro(&rec);
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        assert!(mock.apply_batch("texto invalido\n").is_err());
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas.clone()));
+        assert_eq!(mock.batches().len(), 1);
+
+        let valido =
+            generar_batch_reemplazo_nft_con_marca(&rec.spec().unwrap(), &rec.owner_chain).unwrap();
+        let malo = valido.replace(
+            "delete chain inet p51_proxy_guard input_guard",
+            "delete chain inet p51_proxy_guard cadena_ajena",
+        );
+        assert!(mock.apply_batch(&malo).is_err());
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        assert_eq!(mock.batches().len(), 2);
+    }
+
+    #[test]
+    fn recuperacion_residual_con_tcp_inaccesible_conserva_killswitch_sin_delete() {
+        let (base, dir) = dir_propiedad_test("f3-recuperacion-tcp-falla");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'a');
+        let mock = MockNft::new();
+        let reglas = preparar_propiedad(&dir, uid, &mock, &rec);
+        let cfg = Config::default();
+        let mut limpieza = false;
+        let mut tcp_llamado = false;
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || {
+                limpieza = true;
+                Ok(())
+            },
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                tcp_llamado = true;
+                false
+            },
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(res.is_err(), "TCP inaccesible debe abortar la recuperacion");
+        assert!(limpieza, "la sesion residual debe intentar limpiarse");
+        assert!(tcp_llamado, "debe probarse TCP");
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert!(mock.calls().iter().all(|c| !c.starts_with("delete_table")));
+        assert!(mock.batches().is_empty(), "misma IP no requiere batch");
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_con_misma_ip_conserva_tabla_y_registro_sin_batch() {
+        let (base, dir) = dir_propiedad_test("f3-recuperacion-misma-ip");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'b');
+        let mock = MockNft::new();
+        let reglas = preparar_propiedad(&dir, uid, &mock, &rec);
+        let cfg = Config::default();
+        let limpieza = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || {
+                limpieza.set(true);
+                Ok(())
+            },
+            || Ok(ruta_upstream_wwan_prueba()),
+            || true,
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        )
+        .unwrap();
+        assert_eq!(res, ruta_upstream_wwan_prueba());
+        assert!(limpieza.get());
+        assert!(mock.batches().is_empty());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_con_ip_distinta_actualiza_en_un_unico_batch_sin_delete() {
+        let (base, dir) = dir_propiedad_test("f3-recuperacion-ip-distinta");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'c');
+        let mock = MockNft::new();
+        let reglas_viejas = preparar_propiedad(&dir, uid, &mock, &rec);
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "10.221.171.99".to_string();
+        let mut candidato = rec.clone();
+        candidato.proxy_ip = cfg.proxy_ip.clone();
+        let reglas_nuevas = reglas_para_registro(&candidato);
+        let batches_al_probar_tcp = std::cell::Cell::new(0usize);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                batches_al_probar_tcp.set(mock.batches().len());
+                true
+            },
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        )
+        .unwrap();
+        assert_eq!(res, ruta_upstream_wwan_prueba());
+        assert_eq!(batches_al_probar_tcp.get(), 1);
+        assert_eq!(mock.batches().len(), 1);
+        let batch = &mock.batches()[0];
+        assert!(batch.starts_with("flush table inet p51_proxy_guard\n"));
+        assert!(batch.contains("delete chain inet p51_proxy_guard output_guard"));
+        assert!(!batch.contains("delete table"));
+        assert!(batch.contains(&cfg.proxy_ip));
+        assert!(!batch.contains(&rec.proxy_ip));
+        assert_ne!(reglas_viejas, reglas_nuevas);
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_nuevas));
+        let registrado = leer_registro_propietario_en(&dir, uid).unwrap().unwrap();
+        assert_eq!(registrado, candidato);
+        assert_eq!(registrado.installation_id, rec.installation_id);
+        assert_eq!(registrado.owner_chain, rec.owner_chain);
+        assert!(matches!(
+            evaluar_propiedad_tabla(
+                "p51_proxy_guard",
+                &ExistenciaTabla::Existe {
+                    reglas: mock.tabla("p51_proxy_guard").unwrap()
+                },
+                Ok(Some(registrado))
+            )
+            .unwrap(),
+            PropiedadTabla::Propia(_)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_fallo_batch_conserva_tabla_anterior_y_no_prueba_tcp() {
+        let (base, dir) = dir_propiedad_test("f3-fallo-batch");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'd');
+        let mock = MockNft::new();
+        let reglas_viejas = preparar_propiedad(&dir, uid, &mock, &rec);
+        mock.inner.lock().unwrap().apply_installs = false;
+        mock.inner.lock().unwrap().apply_err = Some("fallo batch simulado".to_string());
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "10.221.171.99".to_string();
+        let tcp_llamado = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                tcp_llamado.set(true);
+                true
+            },
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("fallo batch simulado"),
+            "error inesperado: {}",
+            err
+        );
+        assert!(!tcp_llamado.get());
+        assert_eq!(mock.batches().len(), 1);
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_viejas));
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_fallo_persistencia_conserva_proteccion_y_permite_reintento() {
+        let (base, dir) = dir_propiedad_test("f3-fallo-persistencia");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'e');
+        let mock = MockNft::new();
+        preparar_propiedad(&dir, uid, &mock, &rec);
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "10.221.171.99".to_string();
+        let mut esperado_nuevo = rec.clone();
+        esperado_nuevo.proxy_ip = cfg.proxy_ip.clone();
+        let reglas_nuevas = reglas_para_registro(&esperado_nuevo);
+        let tcp_llamado = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                tcp_llamado.set(true);
+                true
+            },
+            |_esperado, _nuevo| Err("fallo persistencia simulado".to_string()),
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("fallo persistencia simulado"),
+            "error inesperado: {}",
+            err
+        );
+        assert!(!tcp_llamado.get());
+        assert_eq!(mock.batches().len(), 1);
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_nuevas.clone()));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(rec.clone())
+        );
+
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || false,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || true,
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(
+            res.is_ok(),
+            "el reintento debe completar la persistencia: {:?}",
+            res
+        );
+        assert_eq!(mock.batches().len(), 1, "no debe repetir el batch");
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_nuevas));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(esperado_nuevo)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_interrupcion_entre_batch_y_registro_se_repara_sin_nuevo_batch() {
+        let (base, dir) = dir_propiedad_test("f3-interrupcion-nft-registro");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec_viejo =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'f');
+        let mut cfg = Config::default();
+        cfg.proxy_ip = "10.221.171.99".to_string();
+        let mut candidato = rec_viejo.clone();
+        candidato.proxy_ip = cfg.proxy_ip.clone();
+        let reglas_nuevas = reglas_para_registro(&candidato);
+        crear_registro_propietario_en(&dir, uid, &rec_viejo).unwrap();
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas_nuevas);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || true,
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(
+            res.is_ok(),
+            "debe reconocer la tabla ya actualizada: {:?}",
+            res
+        );
+        assert!(mock.batches().is_empty(), "no debe reaplicar el batch");
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_nuevas));
+        assert_eq!(
+            leer_registro_propietario_en(&dir, uid).unwrap(),
+            Some(candidato)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_rechaza_registro_corrupto_o_incompatible_sin_modificar() {
+        // Registro corrupto.
+        let (base, dir) = dir_propiedad_test("f3-registro-corrupto");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, '1');
+        let reglas = reglas_para_registro(&rec);
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        escribir_registro_crudo(&dir, b"contenido invalido\n");
+        let cfg = Config::default();
+        let limpieza = std::cell::Cell::new(false);
+        let tcp = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || {
+                limpieza.set(true);
+                Ok(())
+            },
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                tcp.set(true);
+                true
+            },
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(res.is_err());
+        assert!(!limpieza.get());
+        assert!(!tcp.get());
+        assert!(mock.batches().is_empty());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        assert_eq!(
+            fs::read(dir.join(NFT_OWNER_FILE)).unwrap(),
+            b"contenido invalido\n"
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        // Registro valido pero incompatible con la marca de la tabla.
+        let (base, dir) = dir_propiedad_test("f3-registro-incompatible");
+        let rec_b =
+            registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, '2');
+        let reglas_de_b = reglas_para_registro(&rec_b);
+        crear_registro_propietario_en(&dir, uid, &rec).unwrap();
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas_de_b);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || Ok(()),
+            || Ok(ruta_upstream_wwan_prueba()),
+            || true,
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(res.is_err());
+        assert!(mock.batches().is_empty());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas_de_b));
+        assert_eq!(leer_registro_propietario_en(&dir, uid).unwrap(), Some(rec));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recuperacion_rechaza_tabla_ajena_o_propiedad_indeterminada() {
+        let (base, dir) = dir_propiedad_test("f3-tabla-ajena");
+        let uid = uid_prueba();
+        let roles = roles_owner_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, '3');
+        let reglas = reglas_para_registro(&rec);
+        let cfg = Config::default();
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        let limpieza = std::cell::Cell::new(false);
+        let tcp = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || {
+                limpieza.set(true);
+                Ok(())
+            },
+            || Ok(ruta_upstream_wwan_prueba()),
+            || {
+                tcp.set(true);
+                true
+            },
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(res.is_err());
+        assert!(!limpieza.get());
+        assert!(!tcp.get());
+        assert!(mock.batches().is_empty());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas.clone()));
+        let _ = fs::remove_dir_all(&base);
+
+        let (base, dir) = dir_propiedad_test("f3-propiedad-indeterminada");
+        let mock = MockNft::new();
+        preparar_propiedad(&dir, uid, &mock, &rec);
+        mock.inner.lock().unwrap().list_tables_err = Some("nft caido".to_string());
+        let limpieza = std::cell::Cell::new(false);
+        let res = preparar_activacion_proxy_con(
+            &cfg,
+            &roles,
+            &dir,
+            uid,
+            &mock,
+            || true,
+            || {
+                limpieza.set(true);
+                Ok(())
+            },
+            || Ok(ruta_upstream_wwan_prueba()),
+            || true,
+            |esperado, nuevo| actualizar_registro_propietario_en(&dir, uid, esperado, nuevo),
+        );
+        assert!(res.is_err());
+        assert!(!limpieza.get());
+        assert!(mock.batches().is_empty());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desactivacion_explicita_retira_solo_con_propiedad_verificada() {
+        let (base, dir) = dir_propiedad_test("f3-desactivacion-explicita");
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, '4');
+        let mock = MockNft::new();
+        preparar_propiedad(&dir, uid, &mock, &rec);
+        quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).unwrap();
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 1);
+        assert!(mock.tabla("p51_proxy_guard").is_none());
+        assert!(leer_registro_propietario_en(&dir, uid).unwrap().is_none());
+        let _ = fs::remove_dir_all(&base);
+
+        let (base, dir) = dir_propiedad_test("f3-desactivacion-ajena");
+        let reglas = reglas_para_registro(&rec);
+        let mock = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        assert!(quitar_killswitch_con(&mock, "p51_proxy_guard", &dir, uid).is_err());
+        assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn auditoria_no_existe_ruta_alternativa_de_borrado_sin_propiedad() {
         let main_src = include_str!("main.rs");
@@ -9082,5 +10342,4 @@ mod tests {
         assert_eq!(sin_tests.matches("\"delete\", \"table\"").count(), 1);
         assert!(!sin_tests.contains("delete table inet"));
     }
-
 }

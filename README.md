@@ -393,6 +393,15 @@ El estado `udp_supported` se persiste en `/run/proxy-toggle.state` para que la v
 7. Borrar archivos de estado.
 8. **`quitar_killswitch`** al final (la protección se mantiene hasta el último momento).
 
+### Recuperación de sesiones residuales (F3-00)
+
+- Si `proxy_activo()` detecta que `tun2socks` ya no está activo pero quedan archivos de estado, PIDFILE, tabla nftables o registro de propiedad, `activar_proxy()` intenta recuperar la sesión **sin retirar el kill switch existente**.
+- La limpieza de la sesión residual elimina proceso, YAML, rutas, DNS, TUN y archivos de estado, pero conserva la tabla nftables. La prueba TCP contra el proxy se realiza después de verificar/actualizar la protección; si falla, la tabla existente permanece instalada.
+- Si cambió la IP del proxy o la especificación de la protección, las reglas se actualizan mediante un **único batch transaccional `nft -f`**. El batch vacía la tabla, elimina las cuatro cadenas propias verificadas (ya vacías) y reconstruye la tabla con las reglas nuevas dentro de la misma transacción; no se llama a `delete_table` ni se elimina la tabla de protección.
+- Una interrupción entre la aplicación del batch y la persistencia del registro de propiedad se reconoce en el siguiente intento: si la tabla coincide exactamente con el candidato derivado del registro anterior y de la configuración actual, se completa la persistencia sin volver a aplicar el batch. Tablas ajenas, registros corruptos o propiedad indeterminada se rechazan sin modificar la protección.
+- La desactivación explícita conserva su comportamiento anterior: preflight de propiedad y retirada de la tabla únicamente cuando la propiedad ha sido verificada.
+- Las pruebas de esta recuperación usan `MockNft` y conectividad inyectada; **no se han ejecutado pruebas contra nftables real** en esta fase.
+
 ---
 
 ## Modos de uso
@@ -682,6 +691,14 @@ strip = true
 - `write_private` y los perfiles NetworkManager gestionados por nombre siguen teniendo endurecimiento pendiente de Fase 1 (ver [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md)).
 - La sonda `UDP ASSOCIATE` actual no valida que `BND.ADDR`/`BND.PORT` coincidan con el relay esperado; el soporte UDP debe revisarse antes de confiar en él.
 - La prueba de U1A-3 con el binario `tun2socks` v2.7.0 instalado validó el parseo del YAML y alcanzó el paso de creación de TUN, pero no completó un túnel funcional porque esa operación falló por falta de permisos (`operation not permitted`).
+
+### Formato del código
+
+- La validación global `cargo fmt --check` continúa fallando a nivel de crate por **15 archivos preexistentes ajenos a F3-00** que no estaban formateados con `rustfmt`. No se formatearon esos archivos ajenos para no ampliar el alcance.
+- Los dos archivos modificados por F3-00 (`src/main.rs` y `src/core/firewall.rs`) se formatearon individualmente y pasan la comprobación:
+  ```bash
+  rustfmt --edition 2021 --config skip_children=true --check src/main.rs src/core/firewall.rs
+  ```
 
 ---
 

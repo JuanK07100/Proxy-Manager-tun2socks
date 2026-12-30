@@ -35,3 +35,27 @@ pub fn generar_reglas_nft_con_marca(
     }
     Ok(out)
 }
+
+/// Genera un unico batch atomico que reemplaza el contenido de una tabla
+/// existente sin retirar la proteccion fuera de la transaccion nftables.
+///
+/// `flush table` elimina las reglas de todas las cadenas pero conserva las
+/// propias cadenas; redeclarar una cadena base existente en el mismo batch
+/// falla con EEXIST. Por eso se vacia la tabla, se eliminan las cuatro cadenas
+/// propias ya verificadas (vacias) y se reconstruye la tabla con las reglas
+/// nuevas dentro de la misma transaccion `nft -f`.
+pub fn generar_batch_reemplazo_nft_con_marca(
+    spec: &KillswitchSpec,
+    owner_chain: &str,
+) -> Result<String, String> {
+    if !crate::core::config::validar_nft_table(&spec.table) {
+        return Err("tabla nftables no valida para reemplazo".to_string());
+    }
+    let reglas = generar_reglas_nft_con_marca(spec, Some(owner_chain))?;
+    let mut batch = format!("flush table inet {}\n", spec.table);
+    for cadena in ["output_guard", "forward_guard", "input_guard", owner_chain] {
+        batch.push_str(&format!("delete chain inet {} {}\n", spec.table, cadena));
+    }
+    batch.push_str(&reglas);
+    Ok(batch)
+}
