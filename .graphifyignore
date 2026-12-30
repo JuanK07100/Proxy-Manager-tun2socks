@@ -1,3 +1,52 @@
-# .graphifyignore
+# .graphifyignore (sintaxis compatible con .gitignore)
+# Controla que archivos entran al analisis de Graphify; no sustituye a .gitignore.
+
+# Control de versiones y artefactos generados
+.git/
 target/
+**/target/
 graphify-out/
+
+# Dependencias, caches y entornos locales
+node_modules/
+**/node_modules/
+.cache/
+.cargo/
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+out/
+
+# Binarios y artefactos locales de compilacion
+/proxy-manager
+/proxy-manager-linux-x86_64
+/proxy-manager-linux-x86_64.tar.gz
+*.rs.bk
+*.pdb
+
+# Temporales de contexto
+contexto.txt
+solo_src.txt
+solo_main.rs
+solo_gui.rs
+main_part_*.rs
+
+# Secretos y configuracion local sensible
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+proxy-manager.conf
+.curlrc
+**/.curlrc
+/etc/proxy-manager.conf
+/etc/proxy-manager/
+
+# Archivo ajeno al proyecto
+/reset

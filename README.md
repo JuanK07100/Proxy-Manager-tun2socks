@@ -711,8 +711,18 @@ Herramientas de desarrollo incluidas en el repositorio:
 - `.gitignore`: ignora artefactos de compilación, salidas de `dump_context.sh`
   y cachés locales de Graphify (se conservan `graphify-out/graph.json` y
   `graphify-out/GRAPH_REPORT.md`).
-- `.graphifyignore` y `graphify-out/`: grafo de análisis estructural local; no
-  es necesario regenerarlo si `src/` no cambia.
+- `.graphifyignore` y `graphify-out/`: Graphify es el analizador de estructura
+  y dependencias del repositorio. Sus artefactos principales versionados son
+  `graphify-out/graph.json` y `graphify-out/GRAPH_REPORT.md`; las cachés,
+  `graph.html`, `manifest.json`, `history.json`, snapshots fechados y otros
+  temporales quedan ignorados. `.graphifyignore` excluye artefactos de
+  compilación, dependencias locales, temporales de contexto, archivos sensibles
+  y archivos locales no versionados, sin excluir `src/`, `README.md`,
+  `AGENTS.md` ni `docs/`. Para regenerar el grafo tras cambios de código se
+  utilizó Graphify `0.9.137` con `graphify update . --force` (sin coste de
+  API/LLM); si el ejecutable no está en `PATH`, en este entorno está disponible
+  en `~/.local/bin/graphify`. El análisis usa fuentes y documentación
+  versionadas, sin `target/` ni binarios, y no sustituye a `cargo test`.
 
 ---
 
