@@ -20,6 +20,7 @@ use zip::ZipArchive;
 
 mod curl_config;
 mod gui;
+mod nft_ownership;
 mod nft_rules;
 mod nft_validation;
 mod pidfile;
@@ -27,6 +28,10 @@ mod process_identity;
 mod tun2socks_yaml;
 
 use curl_config::{serializar_curl_config, CurlConfigOption};
+use nft_ownership::{
+    cadena_propietario_valida, es_hex_minusculas, serializar_registro_propietario,
+    EstadoInstalacionNft, NftOwnership, NFT_OWNER_CHAIN_PREFIX, NFT_OWNER_SCHEMA,
+};
 use nft_rules::{generar_reglas_nft, ClienteNft, KillswitchSpec};
 use nft_validation::{cabecera_tabla_coincide, interpretar_tabla_nft, validar_reglas_killswitch};
 use pidfile::{parse_pidfile, PidFileInfo};
@@ -67,8 +72,6 @@ const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
 const DEFAULT_KILLSWITCH_TABLE: &str = "p51_proxy_guard";
 const NFT_OWNER_DIR: &str = "/etc/proxy-manager";
 const NFT_OWNER_FILE: &str = "nft-ownership";
-const NFT_OWNER_SCHEMA: u32 = 2;
-const NFT_OWNER_CHAIN_PREFIX: &str = "pm_owner_";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_DEFAULT: &str = "/usr/local/bin/tun2socks";
 const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
@@ -1871,47 +1874,6 @@ fn construir_spec_killswitch(
 }
 
 // ------------------------- Propiedad verificable de nftables -------------------------
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EstadoInstalacionNft {
-    Preparing,
-    Owned,
-}
-
-impl EstadoInstalacionNft {
-    fn como_texto(self) -> &'static str {
-        match self {
-            EstadoInstalacionNft::Preparing => "preparing",
-            EstadoInstalacionNft::Owned => "owned",
-        }
-    }
-
-    fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "preparing" => Ok(EstadoInstalacionNft::Preparing),
-            "owned" => Ok(EstadoInstalacionNft::Owned),
-            otro => Err(format!("estado de propiedad nftables desconocido: {}", otro)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NftOwnership {
-    schema: u32,
-    state: EstadoInstalacionNft,
-    installation_id: String,
-    family: String,
-    table: String,
-    owner_chain: String,
-    tun: String,
-    upstream: String,
-    proxy_ip: String,
-    proxy_port: u16,
-    hotspot_iface: String,
-    hotspot_network: String,
-    ethernet_iface: String,
-    ethernet_network: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PropiedadTabla {
     Ausente { registro: Option<NftOwnership> },
@@ -2001,10 +1963,6 @@ impl NftBackend for NftReal {
     }
 }
 
-fn es_hex_minusculas(s: &str, len: usize) -> bool {
-    s.len() == len && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-}
-
 fn leer_hex_aleatorio(bytes: usize) -> Result<String, String> {
     if bytes == 0 {
         return Err("longitud aleatoria invalida".to_string());
@@ -2020,13 +1978,6 @@ fn leer_hex_aleatorio(bytes: usize) -> Result<String, String> {
         out.push_str(&format!("{:02x}", b));
     }
     Ok(out)
-}
-
-fn cadena_propietario_valida(chain: &str) -> bool {
-    match chain.strip_prefix(NFT_OWNER_CHAIN_PREFIX) {
-        Some(token) => es_hex_minusculas(token, 32),
-        None => false,
-    }
 }
 
 impl NftOwnership {
@@ -2090,155 +2041,10 @@ impl NftOwnership {
         Ok(())
     }
 
-    fn con_estado(&self, state: EstadoInstalacionNft) -> Self {
-        let mut rec = self.clone();
-        rec.state = state;
-        rec
-    }
-}
-
-fn serializar_registro_propietario(rec: &NftOwnership) -> String {
-    format!(
-        "schema={}\nstate={}\ninstallation_id={}\nfamily={}\ntable={}\nowner_chain={}\ntun={}\nupstream={}\nproxy_ip={}\nproxy_port={}\nhotspot_iface={}\nhotspot_network={}\nethernet_iface={}\nethernet_network={}\n",
-        rec.schema,
-        rec.state.como_texto(),
-        rec.installation_id,
-        rec.family,
-        rec.table,
-        rec.owner_chain,
-        rec.tun,
-        rec.upstream,
-        rec.proxy_ip,
-        rec.proxy_port,
-        rec.hotspot_iface,
-        rec.hotspot_network,
-        rec.ethernet_iface,
-        rec.ethernet_network
-    )
 }
 
 fn parse_registro_propietario(content: &str) -> Result<NftOwnership, String> {
-    let mut schema: Option<u32> = None;
-    let mut state: Option<EstadoInstalacionNft> = None;
-    let mut installation_id: Option<String> = None;
-    let mut family: Option<String> = None;
-    let mut table: Option<String> = None;
-    let mut owner_chain: Option<String> = None;
-    let mut tun: Option<String> = None;
-    let mut upstream: Option<String> = None;
-    let mut proxy_ip: Option<String> = None;
-    let mut proxy_port: Option<u16> = None;
-    let mut hotspot_iface: Option<String> = None;
-    let mut hotspot_network: Option<String> = None;
-    let mut ethernet_iface: Option<String> = None;
-    let mut ethernet_network: Option<String> = None;
-
-    macro_rules! set_campo {
-        ($dest:expr, $val:expr, $nombre:expr) => {{
-            if $dest.is_some() {
-                return Err(format!("campo {} duplicado", $nombre));
-            }
-            $dest = Some($val);
-        }};
-    }
-
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| "linea sin '=' en el registro de propiedad".to_string())?;
-        if v.contains('\0') || v.contains('\r') || v.contains('\n') {
-            return Err("valor con caracteres no permitidos en el registro de propiedad".to_string());
-        }
-        match k {
-            "schema" => {
-                if schema.is_some() {
-                    return Err("campo schema duplicado".to_string());
-                }
-                let parsed = v
-                    .parse::<u32>()
-                    .map_err(|_| "schema invalido en el registro de propiedad".to_string())?;
-                if parsed != NFT_OWNER_SCHEMA {
-                    return Err(format!(
-                        "schema de propiedad no compatible: {} (se esperaba {}; el registro se conserva)",
-                        parsed, NFT_OWNER_SCHEMA
-                    ));
-                }
-                schema = Some(parsed);
-            }
-            "state" => set_campo!(state, EstadoInstalacionNft::parse(v)?, "state"),
-            "installation_id" => {
-                if !es_hex_minusculas(v, 32) {
-                    return Err("installation_id invalido".to_string());
-                }
-                set_campo!(installation_id, v.to_string(), "installation_id");
-            }
-            "family" => {
-                if v != "inet" {
-                    return Err(format!("familia nftables no soportada: {}", v));
-                }
-                set_campo!(family, v.to_string(), "family");
-            }
-            "table" => {
-                if !validar_nft_table(v) {
-                    return Err("nombre de tabla invalido en el registro de propiedad".to_string());
-                }
-                set_campo!(table, v.to_string(), "table");
-            }
-            "owner_chain" => {
-                if !cadena_propietario_valida(v) {
-                    return Err("cadena de propietario invalida".to_string());
-                }
-                set_campo!(owner_chain, v.to_string(), "owner_chain");
-            }
-            "tun" => set_campo!(tun, v.to_string(), "tun"),
-            "upstream" => set_campo!(upstream, v.to_string(), "upstream"),
-            "proxy_ip" => set_campo!(proxy_ip, v.to_string(), "proxy_ip"),
-            "proxy_port" => {
-                let parsed = v
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| *p > 0)
-                    .ok_or_else(|| "proxy_port invalido en el registro de propiedad".to_string())?;
-                set_campo!(proxy_port, parsed, "proxy_port");
-            }
-            "hotspot_iface" => set_campo!(hotspot_iface, v.to_string(), "hotspot_iface"),
-            "hotspot_network" => set_campo!(hotspot_network, v.to_string(), "hotspot_network"),
-            "ethernet_iface" => set_campo!(ethernet_iface, v.to_string(), "ethernet_iface"),
-            "ethernet_network" => set_campo!(ethernet_network, v.to_string(), "ethernet_network"),
-            otro => {
-                return Err(format!("campo desconocido en el registro de propiedad: {}", otro));
-            }
-        }
-    }
-    let rec = NftOwnership {
-        schema: schema.ok_or_else(|| "falta schema en el registro de propiedad".to_string())?,
-        state: state.ok_or_else(|| "falta state en el registro de propiedad".to_string())?,
-        installation_id: installation_id
-            .ok_or_else(|| "falta installation_id en el registro de propiedad".to_string())?,
-        family: family.ok_or_else(|| "falta family en el registro de propiedad".to_string())?,
-        table: table.ok_or_else(|| "falta table en el registro de propiedad".to_string())?,
-        owner_chain: owner_chain
-            .ok_or_else(|| "falta owner_chain en el registro de propiedad".to_string())?,
-        tun: tun.ok_or_else(|| "falta tun en el registro de propiedad".to_string())?,
-        upstream: upstream
-            .ok_or_else(|| "falta upstream en el registro de propiedad".to_string())?,
-        proxy_ip: proxy_ip
-            .ok_or_else(|| "falta proxy_ip en el registro de propiedad".to_string())?,
-        proxy_port: proxy_port
-            .ok_or_else(|| "falta proxy_port en el registro de propiedad".to_string())?,
-        hotspot_iface: hotspot_iface
-            .ok_or_else(|| "falta hotspot_iface en el registro de propiedad".to_string())?,
-        hotspot_network: hotspot_network
-            .ok_or_else(|| "falta hotspot_network en el registro de propiedad".to_string())?,
-        ethernet_iface: ethernet_iface
-            .ok_or_else(|| "falta ethernet_iface en el registro de propiedad".to_string())?,
-        ethernet_network: ethernet_network
-            .ok_or_else(|| "falta ethernet_network en el registro de propiedad".to_string())?,
-    };
+    let rec = nft_ownership::parse_registro_propietario(content)?;
     rec.spec()?;
     Ok(rec)
 }
@@ -9697,29 +9503,16 @@ mod tests {
         let parsed = parse_registro_propietario(&texto).unwrap();
         assert_eq!(parsed, rec);
 
-        let mut malos = vec![
-            String::new(),
-            texto.replace("schema=2", "schema=1"),
-            texto.replace("state=owned", "state=unknown"),
-            texto.replace(
-                "installation_id=0123456789abcdef0123456789abcdef",
-                "installation_id=XYZ",
-            ),
-            texto.replace("family=inet", "family=ip"),
+        let malos = vec![
             texto.replace("table=p51_proxy_guard", "table=tabla/mala"),
-            texto.replace("proxy_port=1080", "proxy_port=0"),
             texto.replace("upstream=wwan0", "upstream=tun0"),
+            texto.replace("tun=tun0", "tun=tun/0"),
+            texto.replace("hotspot_iface=wlan0", "hotspot_iface=wlan/0"),
             texto.replace("hotspot_network=10.42.0.0/24", "hotspot_network=no-cidr"),
-            format!("{}table=otra\n", texto),
-            texto.replace("state=owned\n", ""),
-            format!("{}extra=1\n", texto),
+            texto.replace("ethernet_iface=eth0", "ethernet_iface=eth 0"),
+            texto.replace("ethernet_network=192.168.1.0/24", "ethernet_network=192.168.1.0/33"),
+            texto.replace("proxy_ip=10.221.171.82", "proxy_ip=no-es-ip"),
         ];
-        let sin_owner = texto
-            .lines()
-            .filter(|l| !l.starts_with("owner_chain="))
-            .collect::<Vec<_>>()
-            .join("\n");
-        malos.push(sin_owner);
         for malo in malos {
             assert!(parse_registro_propietario(&malo).is_err(), "acepto {:?}", malo);
         }
