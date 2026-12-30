@@ -27,6 +27,9 @@ use proxy_manager::core::config::{
     DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
 };
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
+use proxy_manager::core::dns::{
+    evaluar_estado_resolved, planificar_dns_tunel, transporte_dns_efectivo,
+};
 use proxy_manager::core::firewall::{
     cabecera_tabla_coincide, construir_spec_killswitch, generar_reglas_nft_con_marca,
     interpretar_tabla_nft, parse_list_tables, serializar_registro_propietario,
@@ -2413,34 +2416,46 @@ fn configurar_dns_tunel(udp_supported: bool) -> bool {
         println!("systemd-resolved/resolvectl no esta activo; no se puede garantizar la configuracion DNS.");
         return false;
     }
+    let plan = planificar_dns_tunel(udp_supported);
     let tun_dev = tun();
     if !valid_iface(&tun_dev) {
         println!("Interfaz del tunel no valida para DNS.");
         return false;
     }
-    if !ok_cmd("resolvectl", &["dns", tun_dev.as_str(), "1.1.1.1", "8.8.8.8"]) {
+    if !ok_cmd(
+        "resolvectl",
+        &[
+            "dns",
+            tun_dev.as_str(),
+            plan.servidores[0],
+            plan.servidores[1],
+        ],
+    ) {
         return false;
     }
-    if !ok_cmd("resolvectl", &["domain", tun_dev.as_str(), "~."]) {
+    if !ok_cmd("resolvectl", &["domain", tun_dev.as_str(), plan.dominio]) {
         return false;
     }
-    let _ = ok_cmd("resolvectl", &["default-route", tun_dev.as_str(), "yes"]);
+    let _ = ok_cmd(
+        "resolvectl",
+        &["default-route", tun_dev.as_str(), plan.default_route],
+    );
 
-    if udp_supported {
+    if !plan.solicitar_dot {
         let _ = ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "no"]);
     } else {
         if !ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "yes"]) {
             println!("Aviso: no se pudo habilitar DoT. DNS usara TCP/53 como fallback (lento).");
         } else {
             let after = text_cmd("resolvectl", &["status", tun_dev.as_str()]);
-            if !after.contains("+DNSOverTLS") {
+            if !evaluar_estado_resolved(&after).dot_activo {
                 println!("Aviso: DoT fue solicitado pero systemd-resolved no lo muestra activo; DNS usara TCP/53 como fallback (lento).");
             }
         }
     }
 
     let status = text_cmd("resolvectl", &["status", tun_dev.as_str()]);
-    status.contains("1.1.1.1")
+    evaluar_estado_resolved(&status).dns_configurado
 }
 
 fn restaurar_dns() {
@@ -3889,17 +3904,13 @@ fn estado_proxy(cfg: &mut Config) {
     let udp_ok = proxy_state_read()
         .map(|s| s.udp_supported == "1")
         .unwrap_or(false);
-    let dot_on = text_cmd("resolvectl", &["status", tun_dev.as_str()])
-        .contains("+DNSOverTLS");
+    let estado_dns =
+        evaluar_estado_resolved(&text_cmd("resolvectl", &["status", tun_dev.as_str()]));
+    let dot_on = estado_dns.dot_activo;
+    let transporte = transporte_dns_efectivo(udp_ok, dot_on);
     println!(
         "DNS tunel: {} (UDP ASSOCIATE: {}, DoT: {})",
-        if dot_on {
-            "DoT/TCP853"
-        } else if udp_ok {
-            "UDP/53 nativo"
-        } else {
-            "TCP/53 fallback (lento)"
-        },
+        transporte.como_texto(),
         if udp_ok {
             "soportado"
         } else {

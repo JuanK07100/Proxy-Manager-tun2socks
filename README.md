@@ -744,6 +744,7 @@ proxy-manager-rust/
     │   ├── mod.rs
     │   ├── config.rs      # modelo Config, defaults, parseo, validación y serialización
     │   ├── curl_config.rs # serialización y escapado puro de configuración para curl
+    │   ├── dns.rs         # planificación y evaluación lógica de DNS del túnel
     │   ├── firewall.rs    # fachada pública de lógica pura nftables
     │   ├── firewall/
     │   │   ├── rules.rs       # generación pura de reglas nftables
@@ -757,7 +758,7 @@ proxy-manager-rust/
     └── process_identity.rs # interpretación pura de identidad de procesos
 ```
 
-La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config`, `curl_config`, `firewall`, `interfaces`, `socks5`, `state` y `tun2socks`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la creación segura del archivo YAML, permisos, ejecución, supervisión y limpieza del proceso de `tun2socks` también permanecen en `main.rs`, al igual que la ejecución real de `nft`, la persistencia del registro de propiedad, los permisos y las transacciones de instalación y retirada del kill switch. La GUI, su estado visual y la presentación permanecen en `gui.rs`. Los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La compatibilidad real del formato de salida de `nft` entre CachyOS/Arch y Fedora sigue pendiente de validación en ambas distribuciones; las pruebas unitarias actuales usan datos aislados y mocks. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
+La modularización está en curso. La biblioteca compartida (`src/lib.rs` y `src/core/`) ya existe y aloja lógica reutilizable extraída del binario (`config`, `curl_config`, `dns`, `firewall`, `interfaces`, `socks5`, `state` y `tun2socks`). La coordinación de la aplicación, la CLI, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la creación segura del archivo YAML, permisos, ejecución, supervisión y limpieza del proceso de `tun2socks` también permanecen en `main.rs`, al igual que la ejecución real de `nft`, la persistencia del registro de propiedad, los permisos y las transacciones de instalación y retirada del kill switch. La ejecución de `resolvectl`, la comprobación de `systemd-resolved` y la restauración DNS también permanecen en `main.rs`; `core::dns` solo planifica y evalúa la lógica DNS. La GUI, su estado visual y la presentación permanecen en `gui.rs`. Los módulos restantes se encuentran todavía en `src/` con sus responsabilidades separadas de forma progresiva. La compatibilidad real del formato de salida de `nft` entre CachyOS/Arch y Fedora sigue pendiente de validación en ambas distribuciones; las pruebas unitarias actuales usan datos aislados y mocks, y no validan la configuración DNS real del sistema. La separación de privilegios y el helper no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
 
 ---
 
