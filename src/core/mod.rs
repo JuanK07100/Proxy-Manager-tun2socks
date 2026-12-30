@@ -5,3 +5,4 @@ pub mod curl_config;
 pub mod interfaces;
 pub mod socks5;
 pub mod state;
+pub mod tun2socks;

@@ -23,7 +23,6 @@ mod nft_rules;
 mod nft_validation;
 mod pidfile;
 mod process_identity;
-mod tun2socks_yaml;
 
 use proxy_manager::core::config::{
     aplicar_config_texto, serializar_config, validar_cidr, validar_cidr_v4,
@@ -58,7 +57,7 @@ use pidfile::{parse_pidfile, PidFileInfo};
 use process_identity::{
     cmdline_usa_config, cmdline_usa_legacy, parse_cmdline, parse_start_ticks,
 };
-use tun2socks_yaml::Tun2socksYaml;
+use proxy_manager::core::tun2socks::Tun2socksYaml;
 
 // ========================= CONFIGURACION =========================
 const HOTSPOT_IFACE: &str = "wlp4s0";
@@ -7363,7 +7362,10 @@ mod tests {
             assert!(!a.contains("--proxy"));
             assert!(!a.contains("socks5://"));
         }
-        let err = crear_tun2socks_yaml(&cfg, "tun/bad", "wlp4s0").unwrap_err();
+        let err = match crear_tun2socks_yaml(&cfg, "tun/bad", "wlp4s0") {
+            Err(e) => e,
+            Ok(_) => panic!("esperaba error por interfaz invalida"),
+        };
         let msg = format!("{}", err);
         assert!(!msg.contains("SOCKS_USER_MARKER"));
         assert!(!msg.contains("SOCKS_PASSWORD_MARKER"));

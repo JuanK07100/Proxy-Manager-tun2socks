@@ -4,13 +4,12 @@
 
 use std::io;
 
-use proxy_manager::core::interfaces::valid_iface;
+use crate::core::interfaces::valid_iface;
 
 const TUN2SOCKS_YAML_LOGLEVEL: &str = "warn";
 const TUN2SOCKS_YAML_UDP_TIMEOUT: &str = "60s";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Tun2socksYaml {
+pub struct Tun2socksYaml {
     device: String,
     proxy: String,
     interface: String,
@@ -45,7 +44,7 @@ fn escalar_yaml(s: &str) -> io::Result<String> {
 }
 
 impl Tun2socksYaml {
-    pub(super) fn nuevo(device: &str, proxy: &str, interface: &str) -> io::Result<Self> {
+    pub fn nuevo(device: &str, proxy: &str, interface: &str) -> io::Result<Self> {
         if !valid_iface(device) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -73,7 +72,7 @@ impl Tun2socksYaml {
         })
     }
 
-    pub(super) fn serializar(&self) -> io::Result<String> {
+    pub fn serializar(&self) -> io::Result<String> {
         if !valid_iface(&self.device) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -159,5 +158,63 @@ mod tests {
         assert!(yaml.serializar().is_err());
         yaml.udp_timeout = "60s".to_string();
         assert!(yaml.serializar().is_ok());
+    }
+
+    #[test]
+    fn yaml_tun2socks_serializa_lista_blanca_exacta_sin_hooks_ni_fugas() {
+        let proxy = "socks5://SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER%20p%3Aa@10.0.0.2:1080";
+        let yaml = Tun2socksYaml::nuevo("tun0", proxy, "wlp4s0").unwrap();
+        let texto = yaml.serializar().unwrap();
+        assert_eq!(
+            texto,
+            "device: \"tun0\"\nproxy: \"socks5://SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER%20p%3Aa@10.0.0.2:1080\"\ninterface: \"wlp4s0\"\nloglevel: \"warn\"\nudp-timeout: \"60s\"\n"
+        );
+        let claves: Vec<&str> = texto
+            .lines()
+            .map(|l| l.split_once(':').unwrap().0)
+            .collect();
+        assert_eq!(
+            claves,
+            vec!["device", "proxy", "interface", "loglevel", "udp-timeout"]
+        );
+        assert_eq!(texto.lines().count(), 5);
+        assert!(!texto.contains("tun-pre-up"));
+        assert!(!texto.contains("tun-post-up"));
+        assert!(!texto.contains("%25"));
+        assert!(!texto.contains("%2520"));
+    }
+
+    #[test]
+    fn yaml_tun2socks_unicode_y_errores_sin_credenciales() {
+        assert_eq!(escalar_yaml("ñandú").unwrap(), "\"ñandú\"");
+        assert!(Tun2socksYaml::nuevo(
+            "tun0",
+            "socks5://usuario:clave@10.0.0.2:1080",
+            "interfáz"
+        )
+        .is_err());
+
+        let err = match Tun2socksYaml::nuevo(
+            "tun/0",
+            "socks5://SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER@10.0.0.2:1080",
+            "eth0",
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("esperaba error por interfaz invalida"),
+        };
+        let msg = err.to_string();
+        assert!(!msg.contains("SOCKS_USER_MARKER"));
+        assert!(!msg.contains("SOCKS_PASSWORD_MARKER"));
+        assert!(!msg.contains("socks5://"));
+
+        let err = match Tun2socksYaml::nuevo(
+            "tun0",
+            "http://SOCKS_USER_MARKER:SOCKS_PASSWORD_MARKER@10.0.0.2:1080",
+            "eth0",
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("esperaba error por esquema invalido"),
+        };
+        assert_eq!(err.to_string(), "Proxy SOCKS5 no valido para YAML.");
     }
 }
