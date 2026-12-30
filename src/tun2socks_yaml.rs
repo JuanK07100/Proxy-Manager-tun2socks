@@ -4,17 +4,10 @@
 
 use std::io;
 
+use proxy_manager::core::interfaces::valid_iface;
+
 const TUN2SOCKS_YAML_LOGLEVEL: &str = "warn";
 const TUN2SOCKS_YAML_UDP_TIMEOUT: &str = "60s";
-
-// Regla equivalente a valid_iface() de main.rs. Se mantiene local para que el
-// modulo no dependa de main.rs; la equivalencia se comprueba en las pruebas.
-pub(super) fn valid_iface_yaml(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 15
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Tun2socksYaml {
@@ -53,13 +46,13 @@ fn escalar_yaml(s: &str) -> io::Result<String> {
 
 impl Tun2socksYaml {
     pub(super) fn nuevo(device: &str, proxy: &str, interface: &str) -> io::Result<Self> {
-        if !valid_iface_yaml(device) {
+        if !valid_iface(device) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Interfaz del tunel no valida para YAML.",
             ));
         }
-        if !valid_iface_yaml(interface) {
+        if !valid_iface(interface) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Interfaz fisica no valida para YAML.",
@@ -81,13 +74,13 @@ impl Tun2socksYaml {
     }
 
     pub(super) fn serializar(&self) -> io::Result<String> {
-        if !valid_iface_yaml(&self.device) {
+        if !valid_iface(&self.device) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Interfaz del tunel no valida para YAML.",
             ));
         }
-        if !valid_iface_yaml(&self.interface) {
+        if !valid_iface(&self.interface) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Interfaz fisica no valida para YAML.",

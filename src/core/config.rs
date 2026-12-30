@@ -4,6 +4,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
+use super::interfaces::valid_iface;
+
 pub const DEFAULT_PROXY_IP: &str = "10.221.171.82";
 pub const PROXY_PORT: u16 = 1080;
 
@@ -74,13 +76,6 @@ impl Default for Config {
 
 pub fn validar_ip(s: &str) -> bool {
     Ipv4Addr::from_str(s).is_ok()
-}
-
-pub fn valid_iface(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 15
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
 pub fn validar_cidr_v4(s: &str) -> bool {
@@ -568,15 +563,6 @@ killswitch_table=tabla_propia\n"
         assert!(!validar_ip(""));
         assert!(!validar_ip("256.0.0.1"));
         assert!(!validar_ip("::1"));
-
-        assert!(valid_iface("wlp4s0"));
-        assert!(valid_iface("a_b.c:d-e"));
-        assert!(valid_iface("123456789012345"));
-        assert!(!valid_iface("1234567890123456"));
-        assert!(!valid_iface(""));
-        assert!(!valid_iface("eth 0"));
-        assert!(!valid_iface("tun/0"));
-        assert!(!valid_iface("ñandu"));
 
         assert!(validar_cidr_v4("10.42.0.0/24"));
         assert!(!validar_cidr_v4("10.42.0.0/33"));

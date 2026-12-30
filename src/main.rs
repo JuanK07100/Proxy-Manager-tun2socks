@@ -26,12 +26,14 @@ mod process_identity;
 mod tun2socks_yaml;
 
 use proxy_manager::core::config::{
-    aplicar_config_texto, percent_encode, serializar_config, valid_iface,
-    validar_cidr, validar_cidr_v4, validar_dhcp_range, validar_ip, validar_nft_table,
-    validar_perfil_nm, validar_ssid, Config, DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT,
-    TUN2SOCKS_DEFAULT,
+    aplicar_config_texto, percent_encode, serializar_config, validar_cidr, validar_cidr_v4,
+    validar_dhcp_range, validar_ip, validar_nft_table, validar_perfil_nm, validar_ssid, Config,
+    DEFAULT_METRIC, DEFAULT_PROXY_IP, PROXY_PORT, TUN2SOCKS_DEFAULT,
 };
 use proxy_manager::core::curl_config::{serializar_curl_config, CurlConfigOption};
+use proxy_manager::core::interfaces::{
+    seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
+};
 use proxy_manager::core::state::{
     ethernet_address, ethernet_conn, ethernet_dhcp_range, ethernet_iface_con_autodeteccion,
     ethernet_network, hotspot_conn, hotspot_iface_con_autodeteccion, hotspot_network,
@@ -87,75 +89,43 @@ const CONFIG_FILE: &str = "/etc/proxy-manager.conf";
 // =================================================================
 
 // ------------------------- Interfaces de red -------------------------
-fn _iface_prio(name: &str) -> u8 {
-    let p = Path::new("/sys/class/net").join(name);
-    let up = fs::read_to_string(p.join("operstate"))
-        .map(|s| s.trim() == "up")
-        .unwrap_or(false);
-    let carrier = fs::read_to_string(p.join("carrier"))
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
-
-    match (up, carrier) {
-        (true, true) => 0,
-        (true, false) => 1,
-        _ => 2,
+fn leer_atributos_interfaz(p: &Path) -> AtributosInterfaz {
+    AtributosInterfaz {
+        tiene_device: p.join("device").exists(),
+        wireless: p.join("wireless").exists(),
+        phy80211: p.join("phy80211").exists(),
+        tipo_ethernet: fs::read_to_string(p.join("type"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false),
+        operstate_up: fs::read_to_string(p.join("operstate"))
+            .map(|s| s.trim() == "up")
+            .unwrap_or(false),
+        carrier_up: fs::read_to_string(p.join("carrier"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false),
     }
+}
+
+fn observar_interfaces() -> Vec<CandidatoInterfaz> {
+    let mut cands = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let nombre = entry.file_name().to_string_lossy().into_owned();
+            let atributos = leer_atributos_interfaz(&entry.path());
+            cands.push(CandidatoInterfaz { nombre, atributos });
+        }
+    }
+    cands
 }
 
 fn detect_ethernet_iface() -> Option<String> {
-    let mut cands: Vec<(String, u8)> = Vec::new();
-
-    if let Ok(entries) = fs::read_dir("/sys/class/net") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let p = entry.path();
-
-            if !p.join("device").exists() {
-                continue;
-            }
-            if p.join("wireless").exists() || p.join("phy80211").exists() {
-                continue;
-            }
-
-            let type_ok = fs::read_to_string(p.join("type"))
-                .map(|s| s.trim() == "1")
-                .unwrap_or(false);
-
-            if !type_ok {
-                continue;
-            }
-
-            cands.push((name.clone(), _iface_prio(&name)));
-        }
-    }
-
-    cands.sort_by_key(|(_, p)| *p);
-    cands.into_iter().next().map(|(n, _)| n)
+    let cands = observar_interfaces();
+    seleccionar_interfaz(&cands, TipoInterfaz::Ethernet)
 }
 
 fn detect_hotspot_iface() -> Option<String> {
-    let mut cands: Vec<(String, u8)> = Vec::new();
-
-    if let Ok(entries) = fs::read_dir("/sys/class/net") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let p = entry.path();
-
-            if !p.join("device").exists() {
-                continue;
-            }
-
-            if !p.join("wireless").exists() && !p.join("phy80211").exists() {
-                continue;
-            }
-
-            cands.push((name.clone(), _iface_prio(&name)));
-        }
-    }
-
-    cands.sort_by_key(|(_, p)| *p);
-    cands.into_iter().next().map(|(n, _)| n)
+    let cands = observar_interfaces();
+    seleccionar_interfaz(&cands, TipoInterfaz::Wifi)
 }
 
 fn ethernet_iface() -> String {
@@ -7531,30 +7501,6 @@ mod tests {
         assert!(!texto.contains("%25"));
         assert!(!texto.contains("tun-pre-up"));
         assert!(!texto.contains("tun-post-up"));
-    }
-
-    #[test]
-    fn valid_iface_yaml_equivalente_a_valid_iface_global() {
-        for caso in [
-            "",
-            "eth0",
-            "tun0",
-            "a_b.c:d-e",
-            "123456789012345",
-            "1234567890123456",
-            "eth 0",
-            "tun/0",
-            "eth\t0",
-            "ñandu",
-            "eth\n0",
-        ] {
-            assert_eq!(
-                valid_iface(caso),
-                tun2socks_yaml::valid_iface_yaml(caso),
-                "divergencia para {:?}",
-                caso
-            );
-        }
     }
 
     #[test]
