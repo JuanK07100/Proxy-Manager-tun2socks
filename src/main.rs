@@ -13197,4 +13197,62 @@ basura=1
         assert!(!sin_tests.contains("\"connection\", \"down\", &ethernet_conn()"));
     }
 
+
+    #[test]
+    fn diagnosticos_distinguen_propiedad_deriva_legacy_ajeno_ausente_indeterminado() {
+        let rec = proxy_manager::core::nm::RegistroPerfilNm {
+            state: proxy_manager::core::nm::EstadoRegistroNm::Owned,
+            role: RolPerfilNm::Hotspot,
+            op_id: "a".repeat(32),
+            uuid: "11111111-1111-1111-1111-111111111111".into(),
+            name: "Proxy-Hotspot".into(),
+            temp_name: String::new(),
+            profile_type: "wifi".into(),
+            interface: "wlan0".into(),
+            fingerprint: "0".repeat(64),
+        };
+        let (_, legacy) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::Legacy { uuid: rec.uuid.clone(), name: rec.name.clone() },
+        );
+        assert!(legacy.contains("legacy"));
+        let (_, ajeno) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::AjenoNombre { uuid: rec.uuid.clone(), tipo: "wifi".into(), motivo: "x".into() },
+        );
+        assert!(ajeno.contains("ajeno"));
+        let (_, ausente) = diagnostico_perfil_texto(RolPerfilNm::Hotspot, &InspeccionPerfilNm::Ausente);
+        assert!(ausente.contains("ausente"));
+        let (_, desaparecido) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::Desaparecido(rec.clone()),
+        );
+        assert!(desaparecido.contains("desaparecido"));
+        let (_, indet) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::Indeterminado { motivo: "error nmcli".into() },
+        );
+        assert!(indet.contains("indeterminado"));
+        let (_, deriva) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::PropioConDeriva(rec.clone(), proxy_manager::core::nm::PerfilNmObservado { uuid: rec.uuid.clone(), name: rec.name.clone(), conn_type: "wifi".into(), properties: proxy_manager::core::nm::PropiedadesGestionadas { interface: "wlan0".into(), conn_type: "wifi".into(), autoconnect: "no".into(), mode: "ap".into(), ssid: "P51-Proxy".into(), ipv4_method: "shared".into(), ipv4_addresses: "10.42.0.1/24".into(), shared_dhcp_range: String::new(), ipv4_never_default: String::new(), ipv6_method: "disabled".into() } }, vec!["ssid".into()]),
+        );
+        assert!(deriva.contains("deriva"));
+        let (_, propio) = diagnostico_perfil_texto(
+            RolPerfilNm::Hotspot,
+            &InspeccionPerfilNm::Indeterminado { motivo: "x".into() },
+        );
+        assert!(propio.contains("indeterminado"));
+        let estado_legacy = EstadoEthernetRuntime {
+            ip_forward: "0".into(),
+            prev_uuid: None,
+            prev_tipo: String::new(),
+            prev_iface: String::new(),
+            prev_nombre_legacy: Some("ConexionAntigua".into()),
+        };
+        let err = restaurar_perfil_previo_ethernet(Some(&estado_legacy)).unwrap_err();
+        assert!(err.contains("legacy") && err.contains("manual"));
+        assert!(err.contains("ConexionAntigua"));
+    }
+
 }

@@ -34,7 +34,10 @@ impl RolPerfilNm {
         match s {
             "hotspot" => Ok(RolPerfilNm::Hotspot),
             "ethernet" => Ok(RolPerfilNm::Ethernet),
-            otro => Err(format!("rol de perfil NetworkManager desconocido: {}", otro)),
+            otro => Err(format!(
+                "rol de perfil NetworkManager desconocido: {}",
+                otro
+            )),
         }
     }
 }
@@ -60,7 +63,10 @@ impl EstadoRegistroNm {
             "creating" => Ok(EstadoRegistroNm::Creating),
             "preparing" => Ok(EstadoRegistroNm::Preparing),
             "owned" => Ok(EstadoRegistroNm::Owned),
-            otro => Err(format!("estado de registro NetworkManager desconocido: {}", otro)),
+            otro => Err(format!(
+                "estado de registro NetworkManager desconocido: {}",
+                otro
+            )),
         }
     }
 }
@@ -87,11 +93,15 @@ pub fn validar_uuid(s: &str) -> bool {
 }
 
 pub fn validar_op_id(s: &str) -> bool {
-    (16..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    (16..=64).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 pub fn validar_huella(s: &str) -> bool {
-    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    s.len() == 64
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 pub fn normalizar_tipo_nm(tipo: &str) -> String {
@@ -341,8 +351,7 @@ pub fn parse_registro_propiedad_nm(contenido: &str) -> Result<RegistroPropiedadN
         }
         entry.push((campo.to_string(), v.to_string()));
     }
-    let schema =
-        schema.ok_or_else(|| "falta schema en el registro NetworkManager".to_string())?;
+    let schema = schema.ok_or_else(|| "falta schema en el registro NetworkManager".to_string())?;
     if schema != NM_OWNER_SCHEMA {
         return Err(format!(
             "schema de registro NetworkManager no soportado: {} (se esperaba {})",
@@ -357,12 +366,7 @@ pub fn parse_registro_propiedad_nm(contenido: &str) -> Result<RegistroPropiedadN
                 .iter()
                 .find(|(c, _)| c == nombre)
                 .map(|(_, v)| v.clone())
-                .ok_or_else(|| {
-                    format!(
-                        "falta {}.{} en el registro NetworkManager",
-                        rol_s, nombre
-                    )
-                })
+                .ok_or_else(|| format!("falta {}.{} en el registro NetworkManager", rol_s, nombre))
         };
         let rec = RegistroPerfilNm {
             state: EstadoRegistroNm::parse(&get("state")?)?,
@@ -447,10 +451,7 @@ pub fn huella_propiedades(role: RolPerfilNm, p: &PropiedadesGestionadas) -> Stri
     format!("{:x}", h.finalize())
 }
 
-pub fn motivos_deriva(
-    rec: &RegistroPerfilNm,
-    obs: &PerfilNmObservado,
-) -> Vec<String> {
+pub fn motivos_deriva(rec: &RegistroPerfilNm, obs: &PerfilNmObservado) -> Vec<String> {
     let mut motivos = Vec::new();
     if obs.uuid != rec.uuid {
         motivos.push(format!(
@@ -501,7 +502,9 @@ pub enum ResultadoPropiedadNm {
     },
     Ausente,
     Desaparecido,
-    Indeterminado { motivo: String },
+    Indeterminado {
+        motivo: String,
+    },
 }
 
 pub fn evaluar_propiedad_nm(
@@ -782,10 +785,19 @@ pub enum InspeccionPerfilNm {
     PropioConDeriva(RegistroPerfilNm, PerfilNmObservado, Vec<String>),
     Pendiente(RegistroPerfilNm),
     Desaparecido(RegistroPerfilNm),
-    Legacy { uuid: String, name: String },
-    AjenoNombre { uuid: String, tipo: String, motivo: String },
+    Legacy {
+        uuid: String,
+        name: String,
+    },
+    AjenoNombre {
+        uuid: String,
+        tipo: String,
+        motivo: String,
+    },
     Ausente,
-    Indeterminado { motivo: String },
+    Indeterminado {
+        motivo: String,
+    },
 }
 
 pub fn inspeccionar_perfil(
@@ -831,10 +843,8 @@ pub fn inspeccionar_perfil(
         Ok(l) => l,
         Err(e) => return InspeccionPerfilNm::Indeterminado { motivo: e },
     };
-    let mut candidatos: Vec<&ConexionNm> = lista
-        .iter()
-        .filter(|c| c.name == nombre_deseado)
-        .collect();
+    let mut candidatos: Vec<&ConexionNm> =
+        lista.iter().filter(|c| c.name == nombre_deseado).collect();
     candidatos.sort_by(|a, b| a.uuid.cmp(&b.uuid));
     candidatos.dedup_by(|a, b| a.uuid == b.uuid);
     match candidatos.len() {
@@ -918,7 +928,9 @@ impl SolicitudPerfil {
             return Err("interfaz del perfil resultante incorrecta".to_string());
         }
         if huella_propiedades(self.role, &obs.properties) != self.huella_deseada() {
-            return Err("propiedades del perfil resultante no coinciden con la solicitud".to_string());
+            return Err(
+                "propiedades del perfil resultante no coinciden con la solicitud".to_string(),
+            );
         }
         Ok(())
     }
@@ -936,10 +948,7 @@ fn args_con_nombre_temporal(args: &[String], temp_name: &str) -> Vec<String> {
         .collect()
 }
 
-fn registro_con_perfil(
-    actual: &RegistroPropiedadNm,
-    rec: RegistroPerfilNm,
-) -> RegistroPropiedadNm {
+fn registro_con_perfil(actual: &RegistroPropiedadNm, rec: RegistroPerfilNm) -> RegistroPropiedadNm {
     actual.con_perfil(rec)
 }
 
@@ -991,7 +1000,9 @@ pub fn crear_perfil_gestionado(
             solicitud.name, temp_name
         ));
     }
-    let base = reg_actual.clone().unwrap_or_else(RegistroPropiedadNm::nuevo);
+    let base = reg_actual
+        .clone()
+        .unwrap_or_else(RegistroPropiedadNm::nuevo);
     let rec_creating = RegistroPerfilNm {
         state: EstadoRegistroNm::Creating,
         role: solicitud.role,
@@ -1008,13 +1019,19 @@ pub fn crear_perfil_gestionado(
     store.escribir(&reg_creating, reg_actual.as_ref())?;
 
     let args = args_con_nombre_temporal(&solicitud.add_args, &temp_name);
-    backend
-        .crear(&args)
-        .map_err(|e| format!("no se pudo crear el perfil temporal; se conserva estado pendiente: {}", e))?;
+    backend.crear(&args).map_err(|e| {
+        format!(
+            "no se pudo crear el perfil temporal; se conserva estado pendiente: {}",
+            e
+        )
+    })?;
 
-    let lista2 = backend
-        .listar()
-        .map_err(|e| format!("no se pudo confirmar la creacion; estado creating conservado: {}", e))?;
+    let lista2 = backend.listar().map_err(|e| {
+        format!(
+            "no se pudo confirmar la creacion; estado creating conservado: {}",
+            e
+        )
+    })?;
     let mut cands: Vec<&ConexionNm> = lista2
         .iter()
         .filter(|c| c.name == temp_name && c.tipo == solicitud.role.tipo_esperado())
@@ -1041,13 +1058,28 @@ pub fn crear_perfil_gestionado(
 
     backend
         .modificar_uuid(&uuid, &solicitud.modify_args)
-        .map_err(|e| format!("no se pudo configurar el perfil por UUID; estado preparing conservado: {}", e))?;
+        .map_err(|e| {
+            format!(
+                "no se pudo configurar el perfil por UUID; estado preparing conservado: {}",
+                e
+            )
+        })?;
     let obs = leer_perfil_por_uuid(backend, &uuid)
-        .map_err(|e| format!("no se pudo verificar el perfil por UUID; estado preparing conservado: {}", e))?
-        .ok_or_else(|| "perfil desaparecio tras crearlo; estado preparing conservado".to_string())?;
-    solicitud
-        .verificar_observado(&obs)
-        .map_err(|e| format!("perfil creado no verificado ({}); estado preparing conservado", e))?;
+        .map_err(|e| {
+            format!(
+                "no se pudo verificar el perfil por UUID; estado preparing conservado: {}",
+                e
+            )
+        })?
+        .ok_or_else(|| {
+            "perfil desaparecio tras crearlo; estado preparing conservado".to_string()
+        })?;
+    solicitud.verificar_observado(&obs).map_err(|e| {
+        format!(
+            "perfil creado no verificado ({}); estado preparing conservado",
+            e
+        )
+    })?;
     let rec_owned = rec_owned_desde(solicitud, &uuid, op_id, &obs);
     let reg_owned = registro_con_perfil(&reg_preparing, rec_owned.clone());
     store.escribir(&reg_owned, Some(&reg_preparing))?;
@@ -1062,19 +1094,21 @@ pub fn reparar_perfil_gestionado(
 ) -> Result<RegistroPerfilNm, String> {
     solicitud.validar()?;
     let reg_actual = store.leer()?;
-    let reg = reg_actual.as_ref().ok_or_else(|| "no existe registro de propiedad".to_string())?;
-    let rec = reg
-        .obtener(solicitud.role)
-        .cloned()
-        .ok_or_else(|| format!("no existe registro de propiedad para {}", solicitud.role.como_texto()))?;
+    let reg = reg_actual
+        .as_ref()
+        .ok_or_else(|| "no existe registro de propiedad".to_string())?;
+    let rec = reg.obtener(solicitud.role).cloned().ok_or_else(|| {
+        format!(
+            "no existe registro de propiedad para {}",
+            solicitud.role.como_texto()
+        )
+    })?;
     rec.validar()?;
     match rec.state {
-        EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing => {
-            return Err(format!(
-                "el perfil tiene una operacion pendiente ({}); use la recuperacion antes de reparar",
-                rec.state.como_texto()
-            ))
-        }
+        EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing => return Err(format!(
+            "el perfil tiene una operacion pendiente ({}); use la recuperacion antes de reparar",
+            rec.state.como_texto()
+        )),
         EstadoRegistroNm::Owned => {}
     }
     let obs = leer_perfil_por_uuid(backend, &rec.uuid)
@@ -1135,10 +1169,7 @@ pub fn preparar_adopcion_legacy(
         }
     }
     let lista = backend.listar()?;
-    let mut cands: Vec<&ConexionNm> = lista
-        .iter()
-        .filter(|c| c.name == solicitud.name)
-        .collect();
+    let mut cands: Vec<&ConexionNm> = lista.iter().filter(|c| c.name == solicitud.name).collect();
     cands.sort_by(|a, b| a.uuid.cmp(&b.uuid));
     cands.dedup_by(|a, b| a.uuid == b.uuid);
     if cands.len() != 1 {
@@ -1205,15 +1236,20 @@ pub fn adoptar_perfil_legacy(
     solicitud
         .verificar_observado(&obs2)
         .map_err(|e| format!("el perfil cambio antes de registrar la adopcion: {}", e))?;
-    if motivos_deriva(&rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2), &cand.observado)
-        .iter()
-        .any(|m| m.contains("propiedades") || m.contains("nombre") || m.contains("interfaz"))
+    if motivos_deriva(
+        &rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2),
+        &cand.observado,
+    )
+    .iter()
+    .any(|m| m.contains("propiedades") || m.contains("nombre") || m.contains("interfaz"))
     {
         return Err("el perfil cambio entre la primera y la segunda verificacion".to_string());
     }
     let rec = rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2);
     rec.validar()?;
-    let base = reg_actual.clone().unwrap_or_else(RegistroPropiedadNm::nuevo);
+    let base = reg_actual
+        .clone()
+        .unwrap_or_else(RegistroPropiedadNm::nuevo);
     let nuevo = base.con_perfil(rec.clone());
     store.escribir(&nuevo, reg_actual.as_ref())?;
     Ok(rec)
@@ -1246,58 +1282,14 @@ pub fn recuperar_perfil_pendiente(
         EstadoRegistroNm::Owned => Ok(RecuperacionNm::SinPendiente),
         EstadoRegistroNm::Creating => {
             let lista = backend.listar()?;
-            let mut cands: Vec<&ConexionNm> = lista
+            let cands: Vec<&ConexionNm> = lista
                 .iter()
-                .filter(|c| {
-                    c.name == rec.temp_name
-                        && c.tipo == solicitud.role.tipo_esperado()
-                })
+                .filter(|c| c.name == rec.temp_name && c.tipo == solicitud.role.tipo_esperado())
                 .collect();
-            cands.sort_by(|a, b| a.uuid.cmp(&b.uuid));
-            cands.dedup_by(|a, b| a.uuid == b.uuid);
-            match cands.len() {
-                0 => {
-                    let reg_limpio = reg.sin_perfil(solicitud.role);
-                    store.escribir(&reg_limpio, reg_actual.as_ref())?;
-                    Ok(RecuperacionNm::CreatingSinPerfilLimpiado)
-                }
-                1 => {
-                    let uuid = cands[0].uuid.clone();
-                    let obs = leer_perfil_por_uuid(backend, &uuid)
-                        .map_err(|e| format!("no se pudo verificar candidato creating: {}", e))?
-                        .ok_or_else(|| "candidato creating desaparecio; registro conservado".to_string())?;
-                    if obs.properties.interface != solicitud.interface {
-                        return Err(
-                            "candidato creating con interfaz distinta; registro conserving para recuperacion explicita"
-                                .to_string(),
-                        );
-                    }
-                    let rec_prep = RegistroPerfilNm {
-                        state: EstadoRegistroNm::Preparing,
-                        uuid: uuid.clone(),
-                        fingerprint: solicitud.huella_deseada(),
-                        ..rec.clone()
-                    };
-                    let reg_prep = registro_con_perfil(reg, rec_prep.clone());
-                    store.escribir(&reg_prep, reg_actual.as_ref())?;
-                    backend
-                        .modificar_uuid(&uuid, &solicitud.modify_args)
-                        .map_err(|e| format!("no se pudo configurar durante recuperacion; preparing conservado: {}", e))?;
-                    let obs2 = leer_perfil_por_uuid(backend, &uuid)?
-                        .ok_or_else(|| "perfil desaparecio durante recuperacion; preparing conservado".to_string())?;
-                    solicitud
-                        .verificar_observado(&obs2)
-                        .map_err(|e| format!("verificacion fallida durante recuperacion ({}); preparing conservado", e))?;
-                    let owned = rec_owned_desde(solicitud, &uuid, &rec.op_id, &obs2);
-                    let reg_owned = registro_con_perfil(&reg_prep, owned.clone());
-                    store.escribir(&reg_owned, Some(&reg_prep))?;
-                    Ok(RecuperacionNm::Completado(owned))
-                }
-                _ => Err(
-                    "varios candidatos para el nombre temporal creating; registro conservado y requiere intervencion manual"
-                        .to_string(),
-                ),
-            }
+            Err(format!(
+                "registro creating pendiente con {} candidato(s) para el nombre temporal; el nombre temporal no es prueba suficiente de propiedad. Registro conservado; requiere recuperacion explicita o intervencion manual",
+                cands.len()
+            ))
         }
         EstadoRegistroNm::Preparing => {
             if rec.uuid.is_empty() {
@@ -1314,9 +1306,12 @@ pub fn recuperar_perfil_pendiente(
                 .map_err(|e| format!("no se pudo completar preparing por UUID: {}", e))?;
             let obs2 = leer_perfil_por_uuid(backend, &rec.uuid)?
                 .ok_or_else(|| "perfil desaparecio completando preparing".to_string())?;
-            solicitud
-                .verificar_observado(&obs2)
-                .map_err(|e| format!("verificacion preparing fallida ({}); registro conservado", e))?;
+            solicitud.verificar_observado(&obs2).map_err(|e| {
+                format!(
+                    "verificacion preparing fallida ({}); registro conservado",
+                    e
+                )
+            })?;
             let owned = rec_owned_desde(solicitud, &rec.uuid, &rec.op_id, &obs2);
             let reg_owned = registro_con_perfil(reg, owned.clone());
             store.escribir(&reg_owned, reg_actual.as_ref())?;
@@ -1428,9 +1423,18 @@ mod tests {
         assert_eq!(RolPerfilNm::parse("hotspot"), Ok(RolPerfilNm::Hotspot));
         assert_eq!(RolPerfilNm::parse("ethernet"), Ok(RolPerfilNm::Ethernet));
         assert!(RolPerfilNm::parse("otro").is_err());
-        assert_eq!(EstadoRegistroNm::parse("creating"), Ok(EstadoRegistroNm::Creating));
-        assert_eq!(EstadoRegistroNm::parse("preparing"), Ok(EstadoRegistroNm::Preparing));
-        assert_eq!(EstadoRegistroNm::parse("owned"), Ok(EstadoRegistroNm::Owned));
+        assert_eq!(
+            EstadoRegistroNm::parse("creating"),
+            Ok(EstadoRegistroNm::Creating)
+        );
+        assert_eq!(
+            EstadoRegistroNm::parse("preparing"),
+            Ok(EstadoRegistroNm::Preparing)
+        );
+        assert_eq!(
+            EstadoRegistroNm::parse("owned"),
+            Ok(EstadoRegistroNm::Owned)
+        );
         assert!(EstadoRegistroNm::parse("unknown").is_err());
     }
 
@@ -1474,7 +1478,9 @@ mod tests {
         assert!(parse_registro_propiedad_nm(&texto.replace("schema=1", "schema=x")).is_err());
         assert!(parse_registro_propiedad_nm(&texto.replace("state=owned", "state=bad")).is_err());
         assert!(parse_registro_propiedad_nm(&texto.replace("type=wifi", "type=ethernet")).is_err());
-        assert!(parse_registro_propiedad_nm(&format!("{}hotspot.uuid={}\n", texto, uuid('3'))).is_err());
+        assert!(
+            parse_registro_propiedad_nm(&format!("{}hotspot.uuid={}\n", texto, uuid('3'))).is_err()
+        );
         assert!(parse_registro_propiedad_nm(&format!("{}extra=1\n", texto)).is_err());
         assert!(parse_registro_propiedad_nm(&format!("{}hotspot.extra=1\n", texto)).is_err());
         assert!(parse_registro_propiedad_nm(&texto.replace("op_id=", "op_id=ZZ")).is_err());
@@ -1611,16 +1617,18 @@ mod tests {
                 RolPerfilNm::Hotspot,
                 Ok(None),
                 Ok(None),
-                Ok(&[ConexionNm {
-                    uuid: uuid('4'),
-                    tipo: "wifi".to_string(),
-                    name: "Proxy-Hotspot".to_string()
-                },
-                ConexionNm {
-                    uuid: uuid('5'),
-                    tipo: "wifi".to_string(),
-                    name: "Proxy-Hotspot".to_string()
-                }]),
+                Ok(&[
+                    ConexionNm {
+                        uuid: uuid('4'),
+                        tipo: "wifi".to_string(),
+                        name: "Proxy-Hotspot".to_string()
+                    },
+                    ConexionNm {
+                        uuid: uuid('5'),
+                        tipo: "wifi".to_string(),
+                        name: "Proxy-Hotspot".to_string()
+                    }
+                ]),
                 "Proxy-Hotspot"
             ),
             ResultadoPropiedadNm::Indeterminado { .. }
@@ -1731,14 +1739,26 @@ mod tests {
             Ok(self.activas.lock().unwrap().clone())
         }
         fn campo(&self, _uuid: &str, campo: &str) -> Result<String, String> {
-            Ok(self.campos.lock().unwrap().get(campo).cloned().unwrap_or_default())
+            Ok(self
+                .campos
+                .lock()
+                .unwrap()
+                .get(campo)
+                .cloned()
+                .unwrap_or_default())
         }
         fn crear(&self, args: &[String]) -> Result<(), String> {
-            self.llamadas.lock().unwrap().push(format!("crear {:?}", args));
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("crear {:?}", args));
             Ok(())
         }
         fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String> {
-            self.llamadas.lock().unwrap().push(format!("modificar {} {:?}", uuid, args));
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("modificar {} {:?}", uuid, args));
             if let Some(pos) = args.iter().position(|a| a == "connection.id") {
                 if let Some(nombre) = args.get(pos + 1) {
                     for c in self.lista.lock().unwrap().iter_mut() {
@@ -1751,11 +1771,17 @@ mod tests {
             Ok(())
         }
         fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String> {
-            self.llamadas.lock().unwrap().push(format!("activar {} {:?} {}", uuid, iface, ask));
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("activar {} {:?} {}", uuid, iface, ask));
             Ok(())
         }
         fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
-            self.llamadas.lock().unwrap().push(format!("desactivar {}", uuid));
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("desactivar {}", uuid));
             Ok(())
         }
     }
@@ -1810,20 +1836,35 @@ mod tests {
         let p = props_hotspot();
         let m = mock_con_hotspot(&rec, &p);
         assert!(matches!(
-            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            inspeccionar_perfil(
+                &m,
+                RolPerfilNm::Hotspot,
+                "Proxy-Hotspot",
+                Ok(Some(rec.clone()))
+            ),
             InspeccionPerfilNm::Propio(_, _)
         ));
         let mut mal = p.clone();
         mal.ssid = "Otro".into();
         let m2 = mock_con_hotspot(&rec, &mal);
         assert!(matches!(
-            inspeccionar_perfil(&m2, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            inspeccionar_perfil(
+                &m2,
+                RolPerfilNm::Hotspot,
+                "Proxy-Hotspot",
+                Ok(Some(rec.clone()))
+            ),
             InspeccionPerfilNm::PropioConDeriva(_, _, _)
         ));
         let m3 = mock_con_hotspot(&rec, &p);
         m3.lista.lock().unwrap().clear();
         assert!(matches!(
-            inspeccionar_perfil(&m3, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            inspeccionar_perfil(
+                &m3,
+                RolPerfilNm::Hotspot,
+                "Proxy-Hotspot",
+                Ok(Some(rec.clone()))
+            ),
             InspeccionPerfilNm::Desaparecido(_)
         ));
         assert!(matches!(
@@ -1836,7 +1877,12 @@ mod tests {
             InspeccionPerfilNm::Indeterminado { .. }
         ));
         assert!(matches!(
-            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Err("corrupto".into())),
+            inspeccionar_perfil(
+                &m,
+                RolPerfilNm::Hotspot,
+                "Proxy-Hotspot",
+                Err("corrupto".into())
+            ),
             InspeccionPerfilNm::Indeterminado { .. }
         ));
     }
@@ -1844,7 +1890,10 @@ mod tests {
     #[test]
     fn adaptador_estado_activo_exige_uuid_y_rechaza_ambiguos() {
         let m = MockNm::default();
-        assert_eq!(estado_activo_uuid(&m, &uuid('1')).unwrap(), EstadoActivoNm::Inactivo);
+        assert_eq!(
+            estado_activo_uuid(&m, &uuid('1')).unwrap(),
+            EstadoActivoNm::Inactivo
+        );
         m.activas.lock().unwrap().push(ConexionActivaNm {
             uuid: uuid('1'),
             name: "Proxy-Hotspot".into(),
@@ -1852,7 +1901,9 @@ mod tests {
         });
         assert_eq!(
             estado_activo_uuid(&m, &uuid('1')).unwrap(),
-            EstadoActivoNm::Activo { device: "wlan0".into() }
+            EstadoActivoNm::Activo {
+                device: "wlan0".into()
+            }
         );
         m.activas.lock().unwrap().push(ConexionActivaNm {
             uuid: uuid('1'),
@@ -1864,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn creacion_recuperable_registra_creating_preparing_y_owned_por_uuid() {
+    fn creacion_interrumpida_creating_no_se_adopta_por_nombre_temporal() {
         let p = props_hotspot();
         let rec_base = rec_owned();
         let uuid_n = rec_base.uuid.clone();
@@ -1878,39 +1929,102 @@ mod tests {
             interface: "wlan0".into(),
             properties: props,
             add_args: vec![
-                "type".into(), "wifi".into(), "con-name".into(), NM_TEMP_PLACEHOLDER.into(),
-                "ifname".into(), "wlan0".into(),
+                "type".into(),
+                "wifi".into(),
+                "con-name".into(),
+                NM_TEMP_PLACEHOLDER.into(),
+                "ifname".into(),
+                "wlan0".into(),
             ],
             modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
         };
-        // El mock no crea el perfil: debe conservar creating.
         let err = crear_perfil_gestionado(&m, &store, &solicitud, &"a".repeat(32)).unwrap_err();
         assert!(err.contains("creating") || err.contains("candidatos"));
         let reg = store.leer().unwrap().unwrap();
-        assert_eq!(reg.obtener(RolPerfilNm::Hotspot).unwrap().state, EstadoRegistroNm::Creating);
-        // Simula que el perfil temporal aparecio en NM: recuperacion lo pasa a owned.
+        assert_eq!(
+            reg.obtener(RolPerfilNm::Hotspot).unwrap().state,
+            EstadoRegistroNm::Creating
+        );
+        // Aunque aparezca un candidato con el nombre temporal exacto, no se asume propiedad.
         let temp = nombre_temporal(&"a".repeat(32));
         *m.lista.lock().unwrap() = vec![ConexionNm {
             uuid: uuid_n.clone(),
             tipo: "wifi".into(),
             name: temp,
         }];
-        let mut campos = m.campos.lock().unwrap();
-        campos.insert("connection.interface-name".into(), "wlan0".into());
-        campos.insert("connection.autoconnect".into(), "no".into());
-        campos.insert("802-11-wireless.mode".into(), "ap".into());
-        campos.insert("802-11-wireless.ssid".into(), "P51-Proxy".into());
-        campos.insert("ipv4.method".into(), "shared".into());
-        campos.insert("ipv4.addresses".into(), "10.42.0.1/24".into());
-        campos.insert("ipv6.method".into(), "disabled".into());
-        drop(campos);
-        let res = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap();
-        assert!(matches!(res, RecuperacionNm::Completado(_)));
+        m.llamadas.lock().unwrap().clear();
+        let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+        assert!(err.contains("creating") && err.contains("conservado"));
         let reg2 = store.leer().unwrap().unwrap();
-        assert_eq!(reg2.obtener(RolPerfilNm::Hotspot).unwrap().state, EstadoRegistroNm::Owned);
-        assert!(m.llamadas.lock().unwrap().iter().any(|l| l.contains("modificar") && l.contains(&uuid_n)));
+        assert_eq!(
+            reg2.obtener(RolPerfilNm::Hotspot).unwrap().state,
+            EstadoRegistroNm::Creating
+        );
+        assert!(m.llamadas.lock().unwrap().is_empty());
+        // Repetir sigue siendo conservador e idempotente.
+        assert!(recuperar_perfil_pendiente(&m, &store, &solicitud).is_err());
+        assert_eq!(
+            store
+                .leer()
+                .unwrap()
+                .unwrap()
+                .obtener(RolPerfilNm::Hotspot)
+                .unwrap()
+                .state,
+            EstadoRegistroNm::Creating
+        );
     }
 
+    #[test]
+    fn recuperacion_preparing_completa_por_uuid_y_es_idempotente() {
+        let p = props_hotspot();
+        let rec_base = rec_owned();
+        let uuid_n = rec_base.uuid.clone();
+        let m = mock_con_hotspot(&rec_base, &p);
+        let mut prep = rec_base.clone();
+        prep.state = EstadoRegistroNm::Preparing;
+        prep.temp_name = nombre_temporal(&prep.op_id);
+        let store = MemStore::default();
+        *store.reg.lock().unwrap() = Some(RegistroPropiedadNm::nuevo().con_perfil(prep));
+        let solicitud = SolicitudPerfil {
+            role: RolPerfilNm::Hotspot,
+            name: "Proxy-Hotspot".into(),
+            interface: "wlan0".into(),
+            properties: p.clone(),
+            add_args: vec![
+                "type".into(),
+                "wifi".into(),
+                "con-name".into(),
+                NM_TEMP_PLACEHOLDER.into(),
+            ],
+            modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
+        };
+        let res = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap();
+        assert!(matches!(res, RecuperacionNm::Completado(_)));
+        assert_eq!(
+            store
+                .leer()
+                .unwrap()
+                .unwrap()
+                .obtener(RolPerfilNm::Hotspot)
+                .unwrap()
+                .state,
+            EstadoRegistroNm::Owned
+        );
+        assert!(m
+            .llamadas
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("modificar") && l.contains(&uuid_n)));
+        // Segundo intento: no pending, sin nuevas llamadas.
+        let antes = m.llamadas.lock().unwrap().len();
+        assert_eq!(
+            recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap(),
+            RecuperacionNm::SinPendiente
+        );
+        assert_eq!(m.llamadas.lock().unwrap().len(), antes);
+    }
 
     #[test]
     fn perfil_ajeno_legacy_indeterminado_y_deriva_no_ejecutan_modificaciones() {
@@ -1933,8 +2047,14 @@ mod tests {
         let store = MemStore::default();
         assert!(crear_perfil_gestionado(&m, &store, &sol, &"a".repeat(32)).is_err());
         assert!(m.llamadas.lock().unwrap().is_empty());
-        assert!(inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None))
-            .eq(&InspeccionPerfilNm::Legacy { uuid: uuid('9'), name: "Proxy-Hotspot".into() }));
+        assert!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None)).eq(
+                &InspeccionPerfilNm::Legacy {
+                    uuid: uuid('9'),
+                    name: "Proxy-Hotspot".into()
+                }
+            )
+        );
 
         // Error de consulta: indeterminado, sin llamadas de escritura.
         *m.fallo_listar.lock().unwrap() = true;
@@ -1950,18 +2070,18 @@ mod tests {
         let m2 = mock_con_hotspot(&rec, &p);
         let mut params = p.clone();
         params.ssid = "Cambiado".into();
-        *m2.campos.lock().unwrap().entry("802-11-wireless.ssid".into()).or_default() = "Cambiado".into();
+        *m2.campos
+            .lock()
+            .unwrap()
+            .entry("802-11-wireless.ssid".into())
+            .or_default() = "Cambiado".into();
         let store2 = MemStore::default();
         *store2.reg.lock().unwrap() = Some(RegistroPropiedadNm::nuevo().con_perfil(rec.clone()));
         assert!(reparar_perfil_gestionado(&m2, &store2, &sol, false).is_err());
         assert!(m2.llamadas.lock().unwrap().is_empty());
-        assert!(matches!(
-            m2.activar_uuid(&rec.uuid, None, false),
-            Ok(())
-        )); // operacion directa permitida solo si se invoca con UUID verificado externamente
+        assert!(matches!(m2.activar_uuid(&rec.uuid, None, false), Ok(()))); // operacion directa permitida solo si se invoca con UUID verificado externamente
         let _ = params;
     }
-
 
     #[test]
     fn ethernet_ajeno_y_uuid_desaparecido_no_permiten_modificar() {
@@ -1982,7 +2102,12 @@ mod tests {
             name: "Proxy-Ethernet".into(),
             interface: "eth0".into(),
             properties: props.clone(),
-            add_args: vec!["type".into(), "ethernet".into(), "con-name".into(), NM_TEMP_PLACEHOLDER.into()],
+            add_args: vec![
+                "type".into(),
+                "ethernet".into(),
+                "con-name".into(),
+                NM_TEMP_PLACEHOLDER.into(),
+            ],
             modify_args: vec!["connection.id".into(), "Proxy-Ethernet".into()],
         };
         let m = MockNm::default();
@@ -2016,7 +2141,6 @@ mod tests {
         ));
     }
 
-
     #[test]
     fn adopcion_legacy_exige_confirmacion_uuid_revalidado_y_no_modifica() {
         let p = props_hotspot();
@@ -2039,7 +2163,9 @@ mod tests {
         assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"a".repeat(32), false).is_err());
         assert!(store.leer().unwrap().is_none());
         // UUID distinto no adopta.
-        assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid('9'), &"a".repeat(32), true).is_err());
+        assert!(
+            adoptar_perfil_legacy(&m, &store, &sol, &uuid('9'), &"a".repeat(32), true).is_err()
+        );
         assert!(store.leer().unwrap().is_none());
         // Confirmada: registra owned sin modificar propiedades.
         let rec = adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"a".repeat(32), true).unwrap();
@@ -2048,15 +2174,23 @@ mod tests {
         // Repeticion idempotente rechazada por registro existente.
         assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"b".repeat(32), true).is_err());
         // Perfil invalido no se adopta.
-        let p2 = PropiedadesGestionadas { mode: "infrastructure".into(), ..p.clone() };
-        let rec2 = RegistroPerfilNm { fingerprint: huella_propiedades(RolPerfilNm::Hotspot, &p2), ..rec_base.clone() };
+        let p2 = PropiedadesGestionadas {
+            mode: "infrastructure".into(),
+            ..p.clone()
+        };
+        let rec2 = RegistroPerfilNm {
+            fingerprint: huella_propiedades(RolPerfilNm::Hotspot, &p2),
+            ..rec_base.clone()
+        };
         let m2 = mock_con_hotspot(&rec2, &p2);
         let s2 = MemStore::default();
         assert!(preparar_adopcion_legacy(&m2, &s2, &sol).is_err());
         // Duplicado ambiguo rechazado.
         let m3 = mock_con_hotspot(&rec_base, &p);
         m3.lista.lock().unwrap().push(ConexionNm {
-            uuid: uuid('8'), tipo: "wifi".into(), name: "Proxy-Hotspot".into(),
+            uuid: uuid('8'),
+            tipo: "wifi".into(),
+            name: "Proxy-Hotspot".into(),
         });
         assert!(preparar_adopcion_legacy(&m3, &MemStore::default(), &sol).is_err());
         // Error de consulta rechazado.
@@ -2066,17 +2200,34 @@ mod tests {
         *m3.fallo_listar.lock().unwrap() = false;
         struct StoreFalla;
         impl NmRegistry for StoreFalla {
-            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> { Ok(None) }
-            fn escribir(&self, _: &RegistroPropiedadNm, _: Option<&RegistroPropiedadNm>) -> Result<(), String> { Err("fallo persistencia".into()) }
+            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> {
+                Ok(None)
+            }
+            fn escribir(
+                &self,
+                _: &RegistroPropiedadNm,
+                _: Option<&RegistroPropiedadNm>,
+            ) -> Result<(), String> {
+                Err("fallo persistencia".into())
+            }
         }
-        assert!(adoptar_perfil_legacy(&m, &StoreFalla, &sol, &uuid_n, &"d".repeat(32), true).is_err());
+        assert!(
+            adoptar_perfil_legacy(&m, &StoreFalla, &sol, &uuid_n, &"d".repeat(32), true).is_err()
+        );
         // Registro corrupto no autoriza.
         struct StoreCorrupto;
         impl NmRegistry for StoreCorrupto {
-            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> { Err("registro corrupto".into()) }
-            fn escribir(&self, _: &RegistroPropiedadNm, _: Option<&RegistroPropiedadNm>) -> Result<(), String> { Ok(()) }
+            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> {
+                Err("registro corrupto".into())
+            }
+            fn escribir(
+                &self,
+                _: &RegistroPropiedadNm,
+                _: Option<&RegistroPropiedadNm>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
         }
         assert!(preparar_adopcion_legacy(&m, &StoreCorrupto, &sol).is_err());
     }
-
 }

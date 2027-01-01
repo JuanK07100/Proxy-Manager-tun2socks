@@ -63,24 +63,34 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 
 ### NM-01. Propiedad de perfiles NetworkManager
 
-- Estado: PENDIENTE.
+- Estado: COMPLETADA E IMPLEMENTADA (VALIDACION REAL DE NETWORKMANAGER PENDIENTE).
 - Prioridad: ALTA.
-- Descripción: `repair_hotspot_profile()` y `repair_ethernet_profile()`
-  localizan perfiles mediante el nombre configurado y pueden ejecutar
-  `nmcli connection modify` sobre un perfil existente. La coincidencia de nombre
-  no demuestra que el perfil pertenezca a Proxy Manager.
-- Evidencia: `src/main.rs`, funciones `repair_hotspot_profile()` y
-  `repair_ethernet_profile()`.
-- Objetivo:
-  - definir una identificación verificable de propiedad mediante UUID y/o
-    manifiesto;
-  - registrar UUID y procedencia de perfiles creados por la aplicación;
-  - no modificar perfiles de propiedad desconocida;
-  - definir adopción segura y explícita de perfiles legacy.
-- Criterio de resolución: existen pruebas que demuestran que un perfil ajeno con
-  el nombre esperado no se modifica, que un perfil propio se identifica por su
-  UUID/manifiesto y que la adopción legacy requiere confirmación explícita.
-- Progreso de implementación:
+- Descripción: creación, reparación, adopción, activación, desactivación,
+  estado, rollback y diagnósticos de perfiles NetworkManager utilizan UUID
+  verificado y el registro `/etc/proxy-manager/nm-ownership`; la coincidencia de
+  nombre no demuestra propiedad.
+- Evidencia: `src/core/nm.rs`, `src/main.rs`, `src/gui.rs`, `src/cli.rs`.
+- Diseño final:
+  - registro dedicado `schema=1` con roles hotspot/ethernet, estados
+    `creating`/`preparing`/`owned`, `op_id`, UUID, nombre, nombre temporal,
+    tipo, interfaz y huella SHA-256 de propiedades no secretas;
+  - persistencia root `0600` en directorio `0700`, bloqueo `flock`, rechazo de
+    symlink/no regular/permisos inseguros, escritura atómica con
+    `fsync`/`renameat` y comprobación condicional;
+  - adaptador tipado único (`NmBackend`/`RealNmBackend`) con selector explícito
+    `uuid <uuid>`, ausencia confirmada distinta de error y rechazo de ambigüedad;
+  - creación recuperable `creating` -> `preparing` -> `owned`; una interrupción
+    en `creating` se conserva y requiere recuperación explícita (el nombre
+    temporal no prueba propiedad);
+  - adopción legacy explícita en CLI/GUI con confirmación vinculada al UUID y
+    revalidación previa; sin ruta en `--internal-action`;
+  - deriva externa detectada y reparación distinta, confirmada con
+    `REPARAR <UUID>`;
+  - estado Ethernet v2 con UUID/tipo/interfaz previos; estados legacy solo con
+    nombre se conservan y exigen recuperación manual;
+  - `run_doctor`, GUI y estados CLI distinguen propio, deriva, legacy, ajeno,
+    ausente, desaparecido, pendiente e indeterminado.
+- Subfases:
   - NM-01A: modelo puro de propiedad y registro en `src/core/nm.rs` (completado).
   - NM-01B: persistencia atómica con bloqueo exclusivo en `src/main.rs` (completado).
   - NM-01C: adaptador tipado `NmBackend`/`NmRegistry` y `RealNmBackend` (completado, probado con mocks).
@@ -88,7 +98,12 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   - NM-01E: proteccion del perfil Ethernet reutilizando el modelo comun (completado).
   - NM-01F: adopcion legacy explicita con confirmacion en CLI/GUI y revalidacion previa al registro (completado, pruebas con mocks).
   - NM-01G: ciclo de vida por UUID verificado, estado Ethernet v2 y restauracion conservadora (completado, pruebas con mocks).
-  - NM-01H: pendiente.
+  - NM-01H: recuperacion conservadora de `creating`/`preparing`/`owned`, pruebas de regresion, README y Graphify (completado).
+- Validación: pruebas automatizadas con mocks y directorios temporales
+  (`cargo test`, 69 pruebas de librería y 118 del binario en la validación
+  final); `cargo check` y `cargo build --release`; `git diff --check`.
+  No se validó NetworkManager real ni se modificaron perfiles, rutas, DNS o
+  nftables del host. Clippy no está disponible (`cargo-clippy` no instalado).
 
 ### DNS-01. Clasificación de errores al consultar systemd-resolved
 
