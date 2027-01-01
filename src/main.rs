@@ -5547,7 +5547,9 @@ fn capturar_conexion_previa(iface: &str) -> Result<Option<proxy_manager::core::n
     Ok(en_iface.pop())
 }
 
-fn restaurar_perfil_previo_ethernet(
+fn restaurar_perfil_previo_ethernet_con(
+    backend: &dyn NmBackend,
+    eth: &str,
     prev: Option<&EstadoEthernetRuntime>,
 ) -> Result<(), String> {
     let prev = match prev {
@@ -5564,8 +5566,7 @@ fn restaurar_perfil_previo_ethernet(
         Some(u) => u.clone(),
         None => return Ok(()),
     };
-    let eth = ethernet_iface();
-    let lista = RealNmBackend.listar()?;
+    let lista = backend.listar()?;
     let encontrado = lista.iter().find(|c| c.uuid == uuid);
     let conn = match encontrado {
         Some(c) => c,
@@ -5574,17 +5575,26 @@ fn restaurar_perfil_previo_ethernet(
     if !prev.prev_tipo.is_empty() && conn.tipo != prev.prev_tipo {
         return Err("el tipo de la conexion previa cambio; no se restaura".to_string());
     }
-    match estado_activo_uuid(&RealNmBackend, &uuid)? {
+    match estado_activo_uuid(backend, &uuid)? {
         proxy_manager::core::nm::EstadoActivoNm::Activo { device } if device == eth => return Ok(()),
         _ => {}
     }
-    RealNmBackend
-        .activar_uuid(&uuid, Some(&eth), false)
+    backend
+        .activar_uuid(&uuid, Some(eth), false)
         .map_err(|e| format!("no se pudo restaurar la conexion previa por UUID: {}", e))?;
-    match estado_activo_uuid(&RealNmBackend, &uuid)? {
+    match estado_activo_uuid(backend, &uuid)? {
         proxy_manager::core::nm::EstadoActivoNm::Activo { device } if device == eth => Ok(()),
-        _ => Err("la restauracion de la conexion previa no se pudo confirmar en la interfaz".to_string()),
+        _ => Err(
+            "la restauracion de la conexion previa no se pudo confirmar en la interfaz"
+                .to_string(),
+        ),
     }
+}
+
+fn restaurar_perfil_previo_ethernet(
+    prev: Option<&EstadoEthernetRuntime>,
+) -> Result<(), String> {
+    restaurar_perfil_previo_ethernet_con(&RealNmBackend, &ethernet_iface(), prev)
 }
 
 fn rollback_ethernet(
@@ -14103,6 +14113,138 @@ basura=1
         assert_eq!(unsafe { libc::flock(f2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
         assert_eq!(fs::read(&ruta).unwrap(), b"contenido-previo\n");
         let _ = fs::remove_dir_all(&base);
+    }
+
+
+    struct MockRestoreNm {
+        lista: std::sync::Mutex<Result<Vec<proxy_manager::core::nm::ConexionNm>, String>>,
+        activas: std::sync::Mutex<Vec<proxy_manager::core::nm::ConexionActivaNm>>,
+        llamadas: std::sync::Mutex<Vec<String>>,
+        activar_error: std::sync::Mutex<Option<String>>,
+        activar_no_activa: std::sync::Mutex<bool>,
+    }
+    impl MockRestoreNm {
+        fn nueva(tipo: &str) -> Self {
+            Self {
+                lista: std::sync::Mutex::new(Ok(vec![proxy_manager::core::nm::ConexionNm {
+                    uuid: "22222222-2222-2222-2222-222222222222".into(),
+                    tipo: tipo.into(),
+                    name: "PerfilUsuario".into(),
+                }])),
+                activas: std::sync::Mutex::new(Vec::new()),
+                llamadas: std::sync::Mutex::new(Vec::new()),
+                activar_error: std::sync::Mutex::new(None),
+                activar_no_activa: std::sync::Mutex::new(false),
+            }
+        }
+    }
+    impl NmBackend for MockRestoreNm {
+        fn listar(&self) -> Result<Vec<proxy_manager::core::nm::ConexionNm>, String> {
+            self.llamadas.lock().unwrap().push("listar".into());
+            self.lista.lock().unwrap().clone()
+        }
+        fn activas(&self) -> Result<Vec<proxy_manager::core::nm::ConexionActivaNm>, String> {
+            self.llamadas.lock().unwrap().push("activas".into());
+            Ok(self.activas.lock().unwrap().clone())
+        }
+        fn campo(&self, _: &str, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn crear(&self, _: &[String], _: Option<&SecretoWpa>) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push("crear".into()); Ok(())
+        }
+        fn modificar_uuid(&self, _: &str, _: &[String]) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push("modificar".into()); Ok(())
+        }
+        fn activar_uuid(&self, uuid: &str, iface: Option<&str>, _ask: bool) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!("activar:{}:{:?}", uuid, iface));
+            if let Some(e) = self.activar_error.lock().unwrap().clone() { return Err(e); }
+            if !*self.activar_no_activa.lock().unwrap() {
+                self.activas.lock().unwrap().push(proxy_manager::core::nm::ConexionActivaNm {
+                    uuid: uuid.into(), name: "PerfilUsuario".into(), device: iface.unwrap_or("").into(),
+                });
+            }
+            Ok(())
+        }
+        fn desactivar_uuid(&self, _: &str) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push("desactivar".into()); Ok(())
+        }
+    }
+
+    fn prev_eth_prueba(uuid: Option<&str>, tipo: &str, nombre_legacy: Option<&str>) -> EstadoEthernetRuntime {
+        EstadoEthernetRuntime {
+            ip_forward: "0".into(),
+            prev_uuid: uuid.map(|s| s.to_string()),
+            prev_tipo: tipo.into(),
+            prev_iface: "eth0".into(),
+            prev_nombre_legacy: nombre_legacy.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn stab02_restauracion_ethernet_previa_usa_uuid_y_conserva_errores() {
+        let uuid = "22222222-2222-2222-2222-222222222222";
+        let prev = prev_eth_prueba(Some(uuid), "ethernet", None);
+        let mock = MockRestoreNm::nueva("ethernet");
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).is_ok());
+        let llamadas = mock.llamadas.lock().unwrap().clone();
+        assert_eq!(llamadas.iter().filter(|l| l.starts_with("activar:")).count(), 1);
+        assert!(llamadas.iter().any(|l| l.starts_with(&format!("activar:{}:Some(\"eth0\")", uuid))));
+        assert!(!llamadas.iter().any(|l| l == "modificar" || l == "crear" || l == "desactivar"));
+
+        // UUID desaparecido: no activa y devuelve error.
+        let mock = MockRestoreNm::nueva("ethernet");
+        *mock.lista.lock().unwrap() = Ok(Vec::new());
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).unwrap_err().contains("no existe"));
+        assert!(!mock.llamadas.lock().unwrap().iter().any(|l| l.starts_with("activar:")));
+
+        // Tipo inesperado: no activa.
+        let mock = MockRestoreNm::nueva("wifi");
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).unwrap_err().contains("tipo"));
+        assert!(!mock.llamadas.lock().unwrap().iter().any(|l| l.starts_with("activar:")));
+
+        // Error de consulta no se interpreta como ausencia.
+        let mock = MockRestoreNm::nueva("ethernet");
+        *mock.lista.lock().unwrap() = Err("nmcli fallo".into());
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).is_err());
+        assert!(!mock.llamadas.lock().unwrap().iter().any(|l| l.starts_with("activar:")));
+
+        // Fallo de activación y verificación posterior no confirmada.
+        let mock = MockRestoreNm::nueva("ethernet");
+        *mock.activar_error.lock().unwrap() = Some("up fallo".into());
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).unwrap_err().contains("up fallo"));
+        let mock = MockRestoreNm::nueva("ethernet");
+        *mock.activar_no_activa.lock().unwrap() = true;
+        assert!(restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&prev)).unwrap_err().contains("no se pudo confirmar"));
+
+        // Legacy solo con nombre: no usa nombre ni activa.
+        let legacy = prev_eth_prueba(None, "", Some("PerfilUsuario"));
+        let mock = MockRestoreNm::nueva("ethernet");
+        let err = restaurar_perfil_previo_ethernet_con(&mock, "eth0", Some(&legacy)).unwrap_err();
+        assert!(err.contains("legacy") && err.contains("manual"));
+        assert!(mock.llamadas.lock().unwrap().iter().all(|l| l != "listar" && !l.starts_with("activar:")));
+    }
+
+    #[test]
+    fn stab02_diagnostico_perfiles_es_solo_lectura() {
+        let rec = proxy_manager::core::nm::RegistroPerfilNm {
+            state: proxy_manager::core::nm::EstadoRegistroNm::Owned,
+            role: RolPerfilNm::Hotspot,
+            op_id: "a".repeat(32),
+            uuid: "11111111-1111-1111-1111-111111111111".into(),
+            name: "Proxy-Hotspot".into(),
+            temp_name: String::new(),
+            profile_type: "wifi".into(),
+            interface: "wlan0".into(),
+            fingerprint: "0".repeat(64),
+        };
+        let mock = MockRestoreNm::nueva("wifi");
+        let _ = inspeccionar_perfil(
+            &mock,
+            RolPerfilNm::Hotspot,
+            "Proxy-Hotspot",
+            Ok(Some(rec)),
+        );
+        let llamadas = mock.llamadas.lock().unwrap();
+        assert!(!llamadas.iter().any(|l| l == "crear" || l == "modificar" || l == "desactivar" || l.starts_with("activar:")));
     }
 
 }

@@ -436,7 +436,21 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   - STAB-04 (posterior): evaluar DNS-02, EST-01, resolución explícita de `creating`, supervisión y desinstalador.
 - V-01 sigue bloqueado por entorno y V-02 pendiente; DNS-02 y EST-01 no se declaran resueltos.
 
-## 9. Criterio de actualización
+## 9. STAB-02 — Pruebas de orquestación de ciclo de vida y recuperación
+
+- Estado: COMPLETADA (pruebas y punto de inyección mínimo; sin cambios de comportamiento).
+- Fecha: 2027-01-01.
+- Cambios realizados:
+  - Extraída `restaurar_perfil_previo_ethernet_con(backend, eth, prev)` para ejercitar la orquestación real de restauración con `NmBackend` falso; `restaurar_perfil_previo_ethernet()` mantiene la llamada de producción con `RealNmBackend` y la interfaz configurada.
+  - Añadido `MockRestoreNm` en tests de `src/main.rs`, con registro de llamadas, resultados de lista/activación y simulación de fallos.
+- Tests nuevos:
+  - `stab02_restauracion_ethernet_previa_usa_uuid_y_conserva_errores`: restauración por UUID sin modificar/crear/desactivar propiedades; UUID ausente; tipo inesperado; error de consulta; fallo de activación; activación no confirmada; estado legacy solo con nombre rechazado sin activar por nombre.
+  - `stab02_diagnostico_perfiles_es_solo_lectura`: la inspección de propiedad/diagnóstico con `NmBackend` falso no ejecuta crear/modificar/activar/desactivar.
+- Cobertura existente reutilizada: F3-03 para activación/limpieza/rollback/kill switch/indeterminados; NM-01 para propiedad, adopción y creación/preparing/owned; SEC-01/SEC-01V y DNS-01/DNS-01R.
+- Validaciones STAB-02: `cargo check --locked` correcto; `cargo test --locked` 71 librería + 130 binario = 201 aprobadas, 0 fallidas; `cargo build --release --locked` correcto; `cargo clippy --all-targets --all-features --locked` sin errores y con warnings heredados (no se limpia Clippy); `git diff --check` correcto.
+- Limitaciones: la validación real de NetworkManager/systemd-resolved/nftables/TUN/rutas/DNS sigue pendiente (V-01/V-02); `--doctor` completo depende de adaptadores de ejecución que no se refactorizaron en STAB-02; no se añadieron pruebas que toquen servicios reales.
+
+## 10. Criterio de actualización
 
 Actualizar este documento cuando:
 - Se resuelva un incumplimiento o limitación.
