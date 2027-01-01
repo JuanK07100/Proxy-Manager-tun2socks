@@ -8530,15 +8530,19 @@ fn current_exe() -> PathBuf {
     env::current_exe().unwrap_or_else(|_| PathBuf::from("proxy-manager"))
 }
 
-fn acquire_lock() -> Option<File> {
-    let _ = fs::create_dir_all("/run/lock");
-    let lock_file = match OpenOptions::new()
+fn abrir_archivo_bloqueo(ruta: &str) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
-        .open(LOCKFILE)
-    {
+        .open(ruta)
+}
+
+fn acquire_lock() -> Option<File> {
+    let _ = fs::create_dir_all("/run/lock");
+    let lock_file = match abrir_archivo_bloqueo(LOCKFILE) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("No se pudo abrir {}: {}", LOCKFILE, e);
@@ -14076,6 +14080,29 @@ basura=1
         assert!(fx.state.exists());
         assert!(fx.pidfile.exists());
         let _ = fs::remove_dir_all(&fx.base);
+    }
+
+
+    #[test]
+    fn qa02_lockfile_no_se_trunca_y_conserva_exclusion_flock() {
+        use std::os::unix::io::AsRawFd;
+        let base = dir_temporal_u1a2("qa02-lock");
+        let ruta = base.join("proxy-manager.lock");
+        let ruta_s = ruta.to_str().unwrap();
+        assert!(!ruta.exists());
+        let f1 = abrir_archivo_bloqueo(ruta_s).unwrap();
+        assert!(ruta.exists());
+        drop(f1);
+        fs::write(&ruta, b"contenido-previo\n").unwrap();
+        let f1 = abrir_archivo_bloqueo(ruta_s).unwrap();
+        assert_eq!(fs::read(&ruta).unwrap(), b"contenido-previo\n");
+        assert_eq!(unsafe { libc::flock(f1.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let f2 = abrir_archivo_bloqueo(ruta_s).unwrap();
+        assert_ne!(unsafe { libc::flock(f2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        drop(f1);
+        assert_eq!(unsafe { libc::flock(f2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(fs::read(&ruta).unwrap(), b"contenido-previo\n");
+        let _ = fs::remove_dir_all(&base);
     }
 
 }

@@ -393,6 +393,14 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   3. corregir `unused_mut` de prueba en `src/core/nm.rs`;
   4. abordar formato global en una unidad dedicada si se decide normalizar el repositorio (sin mezclar con cambios funcionales).
 
+### QA-02 — Resolución acotada de suspicious_open_options y unused_mut
+
+- Fecha: 2027-01-01.
+- `clippy::suspicious_open_options` confirmado en `acquire_lock()` de `src/main.rs`: abría `/run/lock/proxy-manager.lock` con `read(true)`, `write(true)`, `create(true)`, `mode(0o600)`. La intención es conservar el inode para `flock` sin truncar. Se añadió `.truncate(false)` y se extrajo `abrir_archivo_bloqueo(ruta)` para pruebas con ruta temporal; `acquire_lock()` mantiene el resto de comportamiento (creación del directorio, `FD_CLOEXEC`, `flock` no bloqueante).
+- Prueba añadida `qa02_lockfile_no_se_trunca_y_conserva_exclusion_flock`: archivo inexistente se crea; archivo existente con contenido no se trunca; un segundo descriptor no obtiene `flock` mientras el primero lo retiene; al liberar el primero, el segundo obtiene el bloqueo; el contenido sigue intacto. No se tocó el lockfile real del sistema.
+- `unused_mut` corregido en `src/core/nm.rs` eliminando `mut` innecesario en la prueba `evaluacion_psk_...` sin cambiar lógica.
+- Validaciones QA-02: `cargo check --locked` correcto; `cargo test --locked` 71 librería + 128 binario = 199 aprobadas, 0 fallidas; `cargo build --release --locked` correcto (5 advertencias de compilación heredadas); `cargo clippy --all-targets --all-features --locked` código 0 con **69 warnings** (0 errores), 3 menos que QA-01: desaparecen 2 apariciones de `clippy::suspicious_open_options` y 1 `unused_mut`; permanecen los 69 diagnósticos de baseline (incluidos `dead_code`, `unused_imports`, `unused_variables` y lints de estilo/complejidad). No se declara Clippy limpio ni se corrigieron los warnings heredados.
+
 ## 7. Pruebas manuales y validación sobre el sistema real
 
 - Estado: PENDIENTE.

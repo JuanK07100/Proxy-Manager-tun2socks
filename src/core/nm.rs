@@ -2369,7 +2369,7 @@ mod tests {
                 .unwrap_err()
                 .contains("preparing")
         );
-        let mut m = MockNm::default();
+        let m = MockNm::default();
         *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Absent);
         assert_eq!(m.verificar_psk_establecida(&uuid('1')), EstadoPsk::Absent);
         *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Indeterminate("timeout".into()));
