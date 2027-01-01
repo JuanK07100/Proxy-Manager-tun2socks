@@ -1,0 +1,243 @@
+# ROADMAP — Proxy Manager
+
+Estado de referencia: commit `429d8bfc3d1102363a5b3a0f164bc0d5ed170b62`.
+Fecha de revisión: 2027-01-01.
+
+Este documento registra fases arquitectónicas, unidades funcionales completadas,
+deuda técnica, limitaciones, prioridades y estado de validación.
+No sustituye las invariantes de seguridad de `AGENTS.md`.
+
+Las fases arquitectónicas generales descritas en `AGENTS.md` (sección 21) y las
+unidades concretas de trabajo de seguridad (por ejemplo F3-00, F3-02 y F3-03)
+son planificaciones distintas. Completar una unidad no implica dar por completada
+una fase arquitectónica entera.
+
+## 1. Unidades funcionales completadas
+
+Los hashes siguientes fueron verificados en el repositorio local y en
+`origin/main` durante esta revisión.
+
+### F3-00 — Preservar el kill switch durante la recuperación
+
+- Estado: COMPLETADO.
+- Commit: `2fcfcf813bc8c9037319d878d611b086b9abba6b`.
+- Resultado: la recuperación de sesiones residuales limpia restos sin retirar
+  el kill switch existente; la actualización de reglas usa un único batch
+  transaccional y contempla fallos entre nftables y la persistencia del registro
+  de propiedad; la desactivación explícita mantiene la retirada protegida por
+  verificación de propiedad.
+- Validación: pruebas unitarias con `MockNft` y conectividad inyectada; no se
+  ejecutaron pruebas contra nftables real.
+
+### F3-02 — Bloquear forwarding no contemplado con policy drop
+
+- Estado: COMPLETADO.
+- Commit: `719ece28e5e7e817083f02e7558a2728afba21a2`.
+- Resultado: `forward_guard` usa
+  `type filter hook forward priority -5; policy drop;`, permite únicamente
+  IPv4 de redes cliente configuradas hacia el TUN y el retorno
+  establecido/relacionado hacia la red cliente, y bloquea forwarding desde
+  interfaces no contempladas.
+- Validación: tests del generador, validador estructural y evaluador de reglas
+  con mocks. No se validó sobre nftables real.
+
+### F3-03 — Limpieza verificable y recuperación ante fallos parciales
+
+- Estado: IMPLEMENTADO Y PUBLICADO, PENDIENTE DE VALIDACIÓN REAL.
+- Commit: `429d8bfc3d1102363a5b3a0f164bc0d5ed170b62`.
+- Resultado:
+  - resultados explícitos de limpieza (`Ausente`, `Limpiado`, `Fallo`,
+    `Indeterminado`);
+  - verificación posterior de rutas, TUN y DNS mediante `LimpiezaSistema`;
+  - conservación de `PIDFILE`/`STATE` ante fallos o estados indeterminados;
+  - la recuperación residual no retira el kill switch;
+  - la desactivación explícita verifica la limpieza de recursos antes de
+    retirar la protección y conserva el estado si la retirada falla;
+  - las rutas de aborto no eliminan `PIDFILE` anticipadamente.
+- Validación: 161 tests con mocks (`MockLimpieza` y `MockNft`), `cargo check`,
+  `cargo test` y `cargo build --release` en el entorno de desarrollo.
+- Limitación de validación: no se probaron rutas, TUN, DNS ni nftables sobre la
+  red real del host.
+
+## 2. Incumplimientos y deuda técnica pendiente
+
+### NM-01. Propiedad de perfiles NetworkManager
+
+- Estado: PENDIENTE.
+- Prioridad: ALTA.
+- Descripción: `repair_hotspot_profile()` y `repair_ethernet_profile()`
+  localizan perfiles mediante el nombre configurado y pueden ejecutar
+  `nmcli connection modify` sobre un perfil existente. La coincidencia de nombre
+  no demuestra que el perfil pertenezca a Proxy Manager.
+- Evidencia: `src/main.rs`, funciones `repair_hotspot_profile()` y
+  `repair_ethernet_profile()`.
+- Objetivo:
+  - definir una identificación verificable de propiedad mediante UUID y/o
+    manifiesto;
+  - registrar UUID y procedencia de perfiles creados por la aplicación;
+  - no modificar perfiles de propiedad desconocida;
+  - definir adopción segura y explícita de perfiles legacy.
+- Criterio de resolución: existen pruebas que demuestran que un perfil ajeno con
+  el nombre esperado no se modifica, que un perfil propio se identifica por su
+  UUID/manifiesto y que la adopción legacy requiere confirmación explícita.
+
+### DNS-01. Clasificación de errores al consultar systemd-resolved
+
+- Estado: PENDIENTE.
+- Prioridad: MEDIA.
+- Descripción: en `LimpiezaReal::consultar_dns()`, un resultado no
+  satisfactorio de `systemctl is-active --quiet systemd-resolved` se interpreta
+  como servicio inactivo y termina devolviendo `EstadoDns::Ausente`. Eso mezcla
+  un servicio inactivo confirmado con posibles errores de consulta.
+- Evidencia: `src/main.rs`, `LimpiezaReal::consultar_dns()` y la llamada a
+  `systemctl is-active --quiet systemd-resolved`.
+- Objetivo:
+  - distinguir servicio activo, servicio inactivo confirmado y error de
+    consulta;
+  - devolver estado indeterminado cuando no se pueda determinar la condición
+    real;
+  - no permitir que una consulta fallida se interprete como limpieza DNS
+    confirmada.
+- Criterio de resolución: existen pruebas con salida controlada de
+  `systemctl`/consulta que distinguen los tres casos y demuestran que un error
+  de consulta conserva `PIDFILE`/`STATE`, impide retirar protección y no se
+  declara `Ausente`.
+
+## 3. Limitaciones conocidas
+
+### EST-01. STATE corrupto o incompleto durante la limpieza
+
+- Estado: LIMITACIÓN CONOCIDA.
+- Prioridad: BAJA.
+- Descripción: cuando `STATE` no puede leerse o validarse, o falta con
+  `PIDFILE` presente, la limpieza no escribe ni corrige `STATE`. El flujo
+  registra el fallo en `fallos` y continúa intentando operaciones cuya
+  identificación no depende de los campos corruptos.
+- Comportamiento actual verificado en `limpiar_sesion_proxy_con()`:
+  - intenta consultar/eliminar las rutas default IPv4 e IPv6 usando la
+    interfaz TUN y la métrica de configuración (`tun_dev` y `route_metric`);
+  - no construye ni elimina la ruta `/32` al servidor SOCKS5 porque los campos
+    `ip`, `upstream_iface` y `upstream_gw` no son fiables o faltan;
+  - consulta la existencia del TUN configurado; si no está ausente, intenta la
+    restauración DNS sobre ese dispositivo con `LimpiezaSistema` y solo elimina
+    y verifica el TUN si el DNS queda satisfactorio;
+  - el fallo de `STATE` permanece acumulado, por lo que no se eliminan
+    `PIDFILE`/`STATE` y, en desactivación explícita, no se retira el kill switch;
+  - en desactivación explícita el preflight de propiedad nftables se ejecuta
+    antes; una tabla ajena o indeterminada impide iniciar estas operaciones.
+- Esta limitación no está demostrada como fuga de tráfico: la protección se
+  conserva cuando el fallo impide declarar completada la limpieza. Queda
+  pendiente evaluar si la identificación del TUN y las rutas default mediante
+  configuración es suficiente o si se requiere un registro independiente de
+  propiedad.
+- Criterio de resolución: existe una estrategia verificable para identificar
+  todos los recursos sin depender de un `STATE` corrupto, o una restricción
+  explícita que impida tocar recursos no verificables, acompañada de pruebas
+  sobre llamadas realizadas, archivos conservados y protección mantenida.
+
+### DNS-02. Restauración DNS
+
+- Estado: LIMITACIÓN CONOCIDA.
+- Prioridad: MEDIA.
+- Descripción: el formato actual de `STATE` no conserva toda la configuración
+  DNS previa del enlace TUN.
+- `LimpiezaReal::consultar_dns()` usa las marcas que expone `resolvectl status`
+  para el enlace administrado y solo ejecuta la restauración si detecta
+  configuración atribuible a la aplicación. La aplicación revierte las
+  propiedades que administra en el TUN que crea y administra, pero no puede
+  reconstruir configuraciones DNS ajenas o previas que no persistió.
+- Si `resolvectl` no está disponible, `systemd-resolved` no está activo o la
+  salida no permite verificar el estado, la limpieza no debe declarar una
+  restauración completa. No se tocan otros enlaces.
+- Criterio de resolución: si se decide conservar el estado DNS previo, debe
+  documentarse compatibilidad con estados antiguos/corruptos y probarse la
+  restauración sin modificar configuración ajena; mientras tanto debe
+  mantenerse el comportamiento conservador y la limitación documentada.
+
+## 4. Invariantes verificadas en la referencia
+
+### 4.1. Forwarding restrictivo
+
+- Estado: IMPLEMENTADO.
+- Referencia: commit
+  `719ece28e5e7e817083f02e7558a2728afba21a2` (F3-02).
+- `forward_guard` utiliza:
+  `type filter hook forward priority -5; policy drop;`.
+- Evidencia: generador `generar_reglas_nft()` en
+  `src/core/firewall/rules.rs`, validador en
+  `src/core/firewall/validation.rs` y tests asociados.
+- No existe un pendiente de cambio de `policy accept` en la referencia actual:
+  esa política ya fue corregida por F3-02.
+
+### 4.2. Limpieza verificable y recuperación residual
+
+- Estado: IMPLEMENTADO Y PUBLICADO; pruebas simuladas.
+- Referencia: commit
+  `429d8bfc3d1102363a5b3a0f164bc0d5ed170b62` (F3-03).
+- La recuperación residual no retira el kill switch; la desactivación explícita
+  solo retira protección tras confirmar la limpieza de red y verifica propiedad;
+  los fallos parciales conservan estado para reintentar.
+- Evidencia: `LimpiezaSistema`, `LimpiezaReal`, `limpiar_sesion_proxy_con()` y
+  tests F3-03 en `src/main.rs`.
+- Las pruebas de red son con mocks; no sustituyen validación real del host.
+
+## 5. Baseline de formato
+
+- Estado: EXCEPCIÓN DOCUMENTADA.
+- `cargo fmt --check` global presenta diferencias preexistentes en 13 archivos
+  ajenos a las unidades F3-00/F3-02/F3-03:
+  - `src/core/config.rs`
+  - `src/core/curl_config.rs`
+  - `src/core/dns.rs`
+  - `src/core/ethernet.rs`
+  - `src/core/firewall/ownership.rs`
+  - `src/core/interfaces.rs`
+  - `src/core/proxy.rs`
+  - `src/core/socks5.rs`
+  - `src/core/state.rs`
+  - `src/core/tun2socks.rs`
+  - `src/gui.rs`
+  - `src/pidfile.rs`
+  - `src/process_identity.rs`
+- No formatear esos archivos como parte de una unidad que no los modifica.
+- Las comprobaciones individuales deben limitarse realmente a los archivos
+  objetivo. No asumir que `skip_children=true` es una garantía estable de
+  `rustfmt`; es una opción inestable.
+
+## 6. Baseline de Clippy
+
+- Estado: PENDIENTE DE ESTABLECER.
+- No hay salida verificable registrada para la referencia actual.
+- Debe ejecutarse en una unidad adecuada:
+  `cargo clippy --all-targets --all-features`.
+- Deben guardarse commit, fecha, `rustc --version`,
+  `cargo clippy --version`, comando exacto y salida completa.
+- No clasificar advertencias como preexistentes sin esta ejecución de
+  referencia.
+
+## 7. Pruebas manuales y validación sobre el sistema real
+
+- Estado: PENDIENTE.
+- Las pruebas con mocks no demuestran el funcionamiento real de:
+  - nftables;
+  - rutas;
+  - interfaces TUN;
+  - NetworkManager;
+  - systemd-resolved y configuración DNS;
+  - conectividad a través de SOCKS5/tun2socks;
+  - suspensión y reanudación.
+- Debe validarse en un entorno aislado o equipo autorizado, sin convertir las
+  pruebas simuladas en afirmaciones de validación real.
+
+## 8. Criterio de actualización
+
+Actualizar este documento cuando:
+- Se resuelva un incumplimiento o limitación.
+- Se descubra una discrepancia nueva entre código e invariantes.
+- Cambie una limitación técnica.
+- Se establezca o actualice un baseline real de validación.
+
+No eliminar un pendiente solo porque una implementación nueva compile.
+Verificar que la invariante correspondiente se cumple y que existen pruebas
+adecuadas; no marcar como COMPLETADO algo que solo tiene pruebas simuladas
+cuando la afirmación requiera validación real.

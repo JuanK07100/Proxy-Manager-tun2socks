@@ -30,6 +30,7 @@ Incluye GUI (eframe/egui) y CLI. Detecta automáticamente el soporte `UDP ASSOCI
 - [Seguridad](#seguridad)
 - [Compilar desde fuente](#compilar-desde-fuente)
 - [Limitaciones conocidas](#limitaciones-conocidas)
+- [Estado del proyecto y ROADMAP](#estado-del-proyecto-y-roadmap)
 - [Fase 0 y documentación de desarrollo](#fase-0-y-documentación-de-desarrollo)
 - [Estructura del proyecto](#estructura-del-proyecto)
 - [Licencia](#licencia)
@@ -722,6 +723,20 @@ strip = true
 
 ---
 
+## Estado del proyecto y ROADMAP
+
+- [docs/ROADMAP.md](docs/ROADMAP.md) es el registro de fases arquitectónicas,
+  unidades funcionales completadas, deuda técnica, limitaciones, prioridades y
+  estado de validación.
+- `AGENTS.md` define las reglas, invariantes de seguridad y arquitectura
+  objetivo; el ROADMAP no sustituye esas invariantes.
+- El ROADMAP distingue las fases arquitectónicas generales de `AGENTS.md` de las
+  unidades concretas ya completadas (F3-00, F3-02 y F3-03). Completar esas
+  unidades no implica completar una fase arquitectónica entera.
+- Las pruebas de red actuales usan mocks. Las validaciones reales pendientes
+  (nftables, rutas, TUN, NetworkManager, DNS, conectividad y suspensión) están
+  registradas en el ROADMAP y no deben presentarse como ya verificadas.
+
 ## Fase 0 y documentación de desarrollo
 
 La Fase 0 dejó documentados el baseline reproducible, la auditoría estructural
@@ -733,6 +748,10 @@ aislados de TUN/SOCKS5 sin modificar la red del host:
   toolchain usado).
 - [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md): hallazgos, comparación de
   alternativas TUN, sonda UDP, evaluación de skills y pendientes para Fase 1.
+- [docs/FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md](docs/FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md):
+  auditoría del logging de `tun2socks` y de la exposición de la URI SOCKS5.
+- [docs/ROADMAP.md](docs/ROADMAP.md): estado de fases, unidades completadas,
+  deuda técnica, limitaciones y validaciones pendientes.
 - [docs/prototypes/](docs/prototypes/README.md): scripts reproducibles para
   namespaces desechables (`unshare -Urn`), con credenciales ficticias y sin
   rutas personales.
@@ -755,11 +774,13 @@ Herramientas de desarrollo incluidas en el repositorio:
   temporales quedan ignorados. `.graphifyignore` excluye artefactos de
   compilación, dependencias locales, temporales de contexto, archivos sensibles
   y archivos locales no versionados, sin excluir `src/`, `README.md`,
-  `AGENTS.md` ni `docs/`. Para regenerar el grafo tras cambios de código se
-  utilizó Graphify `0.9.137` con `graphify update . --force` (sin coste de
-  API/LLM); si el ejecutable no está en `PATH`, en este entorno está disponible
-  en `~/.local/bin/graphify`. El análisis usa fuentes y documentación
-  versionadas, sin `target/` ni binarios, y no sustituye a `cargo test`.
+  `AGENTS.md` ni `docs/`. Para regenerar el grafo cuando cambian la estructura,
+  módulos o documentación estructural se utiliza Graphify (`graphify update .
+  --force`, sin coste de API/LLM); si el ejecutable no está en `PATH`, en este
+  entorno está disponible en `~/.local/bin/graphify`. El análisis usa fuentes y
+  documentación versionadas, sin `target/` ni binarios, y no sustituye a
+  `cargo test`. Deben mantenerse sincronizados `graphify-out/graph.json` y
+  `graphify-out/GRAPH_REPORT.md`.
 
 ---
 
@@ -781,8 +802,10 @@ proxy-manager-rust/
 ├── docs/
 │   ├── BASELINE.md
 │   ├── FASE_0_INFORME.md
+│   ├── FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md
+│   ├── ROADMAP.md         # estado de fases, unidades, deuda técnica y pendientes
 │   └── prototypes/        # prototipos aislados saneados de Fase 0
-├── graphify-out/          # grafo y reporte de Graphify (cachés ignoradas)
+├── graphify-out/          # graph.json y GRAPH_REPORT.md (cachés ignoradas)
 └── src/
     ├── main.rs            # ejecutable principal: coordinación de la aplicación, acciones internas, persistencia y operaciones del sistema
     ├── lib.rs             # raíz de la biblioteca compartida

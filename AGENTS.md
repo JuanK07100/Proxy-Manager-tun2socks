@@ -25,6 +25,26 @@ El proyecto es personal y de código abierto. Se permiten correcciones de bugs, 
 
 No realizar reescrituras completas por preferencia estilística.
 
+### Fuente de verdad y documentación de referencia
+
+- El código de la rama y el commit que se están modificando determinan qué está implementado realmente.
+- `AGENTS.md` y la documentación de arquitectura definen las reglas, restricciones e invariantes que deben respetarse.
+- No modifiques una regla de seguridad para hacerla coincidir con un comportamiento incorrecto del código.
+- Si el código contradice una invariante, trátalo como un defecto que debe informarse y corregirse, no como una razón para debilitar la invariante.
+- Si la documentación describe una función que el código no implementa, informa la discrepancia. No afirmes que la función existe.
+- Distingue entre funcionalidad implementada, deuda técnica, limitaciones y propuestas futuras.
+- No reutilices SHA, números de línea ni resultados de auditorías o pruebas antiguas sin verificarlos.
+- No inventes hashes, rutas, archivos, comandos ni resultados de pruebas.
+
+Documentación de referencia existente:
+- `README.md`: descripción, instalación, configuración, uso, limitaciones y estructura general.
+- `AGENTS.md`: reglas, invariantes y arquitectura objetivo.
+- `docs/ROADMAP.md`: fases, unidades completadas, deuda técnica, pendientes, prioridades y estado de validación.
+- `docs/BASELINE.md`, `docs/FASE_0_INFORME.md`, `docs/FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md` y `docs/prototypes/`: evidencias y prototipos históricos.
+- `graphify-out/graph.json` y `graphify-out/GRAPH_REPORT.md`: artefactos versionados del análisis estructural.
+
+Comprueba que las rutas existan antes de utilizarlas. No inventes ni dupliques documentos para resolver una discrepancia de rutas.
+
 ## 2. Estado actual del proyecto
 
 La última revisión del repositorio realizada el 29 de diciembre de 2026 identificó:
@@ -61,8 +81,12 @@ proxy-manager/
 ├── docs/
 │   ├── BASELINE.md
 │   ├── FASE_0_INFORME.md
+│   ├── FASE_1_AUDITORIA_LOGGING_TUN2SOCKS.md
+│   ├── ROADMAP.md
 │   └── prototypes/
 ├── graphify-out/
+│   ├── graph.json
+│   └── GRAPH_REPORT.md
 └── src/
     ├── main.rs
     ├── lib.rs
@@ -102,6 +126,30 @@ El flujo de trabajo habitual es:
 3. El resultado se revisa mediante compilación, pruebas y auditoría independiente.
 
 Por ello, el agente de implementación debe trabajar con un alcance controlado.
+
+### Roles de trabajo
+
+- DeepSeek en OpenCode es el agente ejecutor: inspecciona, modifica archivos, ejecuta comandos, realiza pruebas y gestiona commits y push conforme a este documento.
+- Claude en el navegador puede actuar como revisor o herramienta de contraste, pero no ejecuta comandos en el repositorio.
+- No atribuyas a Claude pruebas, cambios, commits ni operaciones que no haya ejecutado.
+- Los resultados que se reporten deben proceder de comandos realmente ejecutados por el agente o de evidencias verificables.
+
+### Operaciones prohibidas sobre el sistema anfitrión
+
+Durante las tareas de desarrollo:
+
+- No ejecutes `sudo` ni `pkexec`.
+- No ejecutes comandos que modifiquen la red real del equipo.
+- No instales, elimines ni modifiques servicios, paquetes, binarios, reglas de firewall o políticas de PolicyKit.
+- No modifiques perfiles reales de NetworkManager.
+- No cambies rutas, interfaces, DNS, sysctl ni reglas nftables del equipo anfitrión.
+- No habilites ni deshabilites servicios del sistema.
+- No realices pruebas que puedan interrumpir la conectividad del usuario.
+- No ejecutes operaciones destructivas para intentar reproducir un fallo.
+
+Las pruebas relacionadas con red deben utilizar mocks, dobles de prueba o entornos aislados que no alteren la configuración real del anfitrión. Si una prueba necesita privilegios, modificar el sistema anfitrión o afectar la conectividad, no la ejecutes; informa la limitación y deja esa validación pendiente.
+
+No uses `sh -c` ni construcciones que interpolen argumentos en una cadena de shell cuando puedas invocar el programa directamente con sus argumentos separados.
 
 ### Reglas de implementación
 
@@ -143,6 +191,8 @@ Mientras el proxy está activo, ningún tráfico que deba atravesarlo puede sali
 - Si la activación falla parcialmente, debe ejecutarse una recuperación segura.
 - Si no se puede comprobar el estado real de la protección, no se debe declarar activa.
 - No se debe retirar una protección mientras todavía exista una ruta o modo de compartición que pueda filtrar tráfico.
+- Un fallo de detección, configuración o recuperación no debe convertirse en una salida directa no protegida.
+- Un estado indeterminado nunca debe tratarse como una operación exitosa.
 
 Una red sin conectividad es preferible a una red expuesta accidentalmente.
 
@@ -208,6 +258,45 @@ La validación del kill switch debe comprobar:
 - Ausencia de reglas de clientes aplicadas al upstream.
 
 No basta con encontrar fragmentos de texto en la salida de `nft list table`.
+
+### 4.6. Propiedad de recursos y modificación/eliminación
+
+- Solo se pueden modificar o eliminar recursos cuya propiedad haya sido verificada.
+- La coincidencia por nombre de una tabla, cadena, perfil o interfaz no constituye por sí sola una prueba suficiente de propiedad.
+- Antes de crear un recurso debe comprobarse que no existe un conflicto con recursos ajenos.
+- No modifiques recursos de NetworkManager, nftables o del sistema que puedan pertenecer a otras aplicaciones o al usuario.
+- No elimines recursos ante una identificación ambigua.
+- Si no se puede demostrar que un recurso pertenece a la aplicación, conserva el recurso y reporta la situación.
+
+### 4.7. Estado indeterminado
+
+- Un estado indeterminado nunca debe tratarse como éxito.
+- No elimines recursos cuya identidad, propiedad o estado no se pueda verificar.
+- No elimines el estado persistente asociado a recursos cuya limpieza no se haya confirmado.
+- No retires el kill switch mientras exista una condición indeterminada que pueda comprometer la protección.
+- Solo se permite limpiar de forma independiente un recurso cuya identidad, propiedad y estado se hayan verificado sin depender de la información indeterminada.
+- Distingue entre recurso ausente, recurso inactivo, error de consulta y estado desconocido.
+- No conviertas cualquier código de salida distinto de cero en una confirmación de que un servicio o recurso está ausente.
+
+### 4.8. Forwarding y output_guard
+
+- El forwarding debe mantener una política restrictiva por defecto: `drop`.
+- Las excepciones deben ser explícitas y limitarse al tráfico necesario.
+- No introduzcas reglas de forwarding que permitan tráfico no previsto entre interfaces o redes.
+- No añadas reglas de cliente sobre la interfaz upstream.
+- `output_guard` respeta las excepciones necesarias para el funcionamiento del host: loopback, tráfico hacia el TUN, comunicación con el upstream SOCKS5, DHCPv4 y tráfico del host hacia las redes de clientes configuradas.
+- El tráfico del host hacia las redes de clientes configuradas no debe describirse como exclusivamente respuestas: incluye tráfico iniciado por el host hacia esas redes, sin convertirlo en un permiso general de salida por la interfaz física.
+- Con el proxy activo, el resto del tráfico que deba estar protegido no puede eludir el túnel.
+
+### 4.9. Recuperación y persistencia
+
+- La recuperación debe ser conservadora cuando no pueda determinar el estado real de los recursos.
+- No borres `PIDFILE`, `STATE` ni otros elementos persistentes cuando todavía puedan ser necesarios para identificar o proteger recursos residuales.
+- No declares una recuperación completa si solo se ha podido realizar una limpieza parcial.
+- Un archivo `STATE` corrupto o incompleto no autoriza a retirar el kill switch.
+- La limpieza basada en configuración puede ser parcial; informa exactamente qué recursos pudieron verificarse y cuáles quedaron pendientes.
+- La recuperación residual nunca debe retirar el kill switch.
+- La desactivación explícita solo puede retirar la protección después de limpiar y verificar los recursos de red correspondientes.
 
 ## 5. Protección de credenciales y secretos
 
@@ -929,12 +1018,24 @@ Antes de una fase significativa, registrar:
 cargo fmt --check
 cargo check
 cargo test
+cargo build --release
 ./proxy-manager --doctor
 ```
 
 Si el binario no existe, compilarlo primero según el procedimiento del proyecto.
 
 Registrar los resultados reales, incluidos fallos preexistentes. Si `cargo fmt --check` o `cargo clippy` no están disponibles porque faltan componentes del toolchain, documentarlo como limitación del entorno sin instalarlos sin autorización.
+
+Diferenciar siempre:
+- pruebas unitarias con mocks o lógica pura;
+- pruebas de integración en entornos aislados;
+- inspecciones o validaciones reales del sistema anfitrión.
+
+Las pruebas con mocks no demuestran el comportamiento real de nftables, rutas, TUN, NetworkManager, DNS, conectividad ni suspensión/reanudación.
+
+La comprobación individual de formato debe limitarse realmente a los archivos modificados por la unidad. No asumir que `skip_children=true` es una garantía estable de `rustfmt`; es una opción inestable. No reformatees archivos Rust ajenos a la unidad para hacer pasar una comprobación global.
+
+Registrar el baseline de Clippy únicamente a partir de una ejecución real. Si no existe registro de ejecución, indicar que está pendiente de establecer y no clasificar advertencias como preexistentes sin evidencia.
 
 ### Pruebas unitarias
 
@@ -988,7 +1089,7 @@ Cuando sea viable, usar:
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-Diferenciar advertencias nuevas de las preexistentes.
+Diferenciar advertencias nuevas de las preexistentes. Si el baseline de Clippy no está establecido, registrar el commit, fecha, versiones de `rustc`/`cargo clippy`, comando y salida real antes de clasificar advertencias.
 
 ## 20. Dependencias y compatibilidad del sistema
 
@@ -1122,3 +1223,71 @@ No convertir hallazgos históricos en hechos actuales sin revisar el repositorio
 No ampliar el alcance de una tarea sin necesidad.
 
 Cuando una tarea esté terminada, entregar un informe breve, preciso y verificable.
+
+## 24. Git: inspección, commits y publicación automática
+
+El agente ejecutor realiza las validaciones, crea el commit local y publica automáticamente en `origin/main` cuando se cumplan todas las condiciones de esta sección. No es necesario añadir un script de publicación.
+
+### 24.1. Inspección obligatoria antes de editar
+
+1. Comprueba la rama actual.
+2. Comprueba el HEAD actual.
+3. Actualiza la referencia remota mediante `git fetch origin`.
+4. Actualiza o verifica explícitamente la referencia de seguimiento de `main` con un refspec adecuado.
+5. Comprueba el SHA remoto de `refs/heads/main`.
+6. Comprueba si la rama local está sincronizada con `origin/main` y si existe divergencia.
+7. Inspecciona `git status --short`, los cambios rastreados y los archivos sin seguimiento.
+8. Inspecciona los diffs y el estado del índice (`git diff --cached`).
+
+Para publicar automáticamente, la tarea debe comenzar sobre `main`, con HEAD sincronizado con `origin/main` y sin commits locales pendientes de publicación. Si estas condiciones no se cumplen, no cambies de rama, no hagas pull, merge, rebase ni reset, no sobrescribas cambios existentes y detén la publicación informando la situación.
+
+### 24.2. Protección de cambios ajenos
+
+- Preserva todos los cambios preexistentes del usuario.
+- No modifiques, elimines, muevas, leas ni añadas al staging el archivo sin seguimiento `reset`.
+- No sobrescribas modificaciones que no pertenezcan a la tarea.
+- Si un archivo que necesitas modificar contiene cambios previos ajenos, detente y reporta el conflicto.
+- No incluyas archivos ajenos en el commit.
+- Añade al staging únicamente rutas explícitas y revisadas.
+
+Está prohibido utilizar `git add -A`, `git add .`, `git reset`, `git rebase`, `git commit --amend`, `git push --force` y `git push --force-with-lease`. No descartes cambios del usuario para conseguir un estado limpio.
+
+### 24.3. Commit local
+
+- Crea un commit local por cada unidad de trabajo completada.
+- El commit debe incluir exclusivamente los archivos necesarios para esa unidad.
+- Revisa el diff completo antes de añadir archivos al staging.
+- Revisa el staging completo (`git diff --cached`) antes de confirmar.
+- No incluyas archivos temporales, binarios accidentales, secretos ni archivos ajenos.
+- Usa un mensaje de commit descriptivo y coherente con el cambio.
+- No modifiques ni reemplaces commits anteriores.
+
+### 24.4. Push automático y verificación
+
+Cuando todas las validaciones aplicables hayan pasado:
+
+1. Comprueba que el commit contiene únicamente los cambios de la tarea.
+2. Comprueba que el árbol de trabajo no contiene cambios ajenos que comprometan la publicación.
+3. Comprueba que la rama sigue siendo `main`.
+4. Comprueba que el remoto corresponde al repositorio esperado y que `origin/main` no avanzó ni divergió.
+5. Ejecuta un push normal a `origin/main`.
+6. Comprueba el SHA remoto con `git ls-remote origin refs/heads/main`.
+7. Verifica que el SHA remoto coincide exactamente con el commit local publicado.
+
+La publicación está autorizada sin confirmación adicional cuando se cumplen todas las condiciones. No publiques si alguna validación obligatoria falla, hay cambios ajenos mezclados, el estado Git no es el esperado, el remoto avanzó o existe divergencia, no se puede comprobar el resultado, el commit contiene archivos no autorizados o la documentación/artefactos obligatorios están desactualizados. Si el push es rechazado porque el remoto avanzó, no lo fuerces ni resuelvas la divergencia automáticamente: conserva el commit local e informa.
+
+Nunca afirmes que el push fue exitoso sin comprobar que el SHA remoto coincide con el commit local.
+
+## 25. Documentación, README y Graphify
+
+- `README.md` debe actualizarse cuando cambie el comportamiento observable, la configuración, la instalación, la arquitectura, las limitaciones o la estructura del proyecto.
+- `docs/ROADMAP.md` registra fases, unidades completadas, deuda técnica, prioridades, limitaciones, evidencias y estado de validación. No sustituye las invariantes de `AGENTS.md` y no debe confundir fases arquitectónicas generales con unidades concretas de trabajo.
+- Los pendientes del ROADMAP deben indicar identificador, estado, prioridad justificada, descripción, evidencia (archivo/función), objetivo y criterio verificable de resolución.
+- No marques como completado algo que solo compila o tiene pruebas simuladas.
+- Graphify debe regenerarse cuando se añadan, eliminen, renombren o muevan archivos o módulos, o cuando cambien significativamente sus responsabilidades o dependencias. Utiliza el procedimiento documentado en `README.md`.
+- Comprueba que `graphify-out/graph.json` y `graphify-out/GRAPH_REPORT.md` representan la estructura actual; incluye los artefactos generados en la unidad documental correspondiente.
+- No es necesario regenerar Graphify por cambios funcionales que no alteren la estructura ni las relaciones arquitectónicas relevantes.
+- Actualiza también el árbol de archivos y las responsabilidades de los módulos en `README.md`.
+- No escribas manualmente `graph.json` ni `GRAPH_REPORT.md` ni sustituyas la herramienta por contenido inventado.
+- Si Graphify no está disponible o falla, informa y no declares Graphify actualizado.
+- El informe de Graphify puede registrar como referencia el HEAD anterior al commit documental que aún no existe; comprueba que se generó después de los cambios y sobre los archivos actuales.
