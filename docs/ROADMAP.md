@@ -146,6 +146,29 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   - El editor podría requerir ajustes de sintaxis/prompt en versiones concretas de NetworkManager; queda incluido en V-02.
   - Limpiar `String` no garantiza borrado físico de memoria; no se afirma zeroización.
 
+### SEC-01V. Verificacion de PSK tras crear el perfil NetworkManager
+
+- Estado: IMPLEMENTADO CON PRUEBAS AUTOMATIZADAS; VALIDACION REAL PENDIENTE (V-02).
+- Prioridad: MEDIA-ALTA.
+- Problema investigado: `verificar_psk_establecida()` consultaba `nmcli -g 802-11-wireless-security.psk connection show uuid` sin `--show-secrets`. La documentación instalada de NetworkManager (`org.freedesktop.NetworkManager.Settings.Connection.xml`) confirma que `GetSettings` nunca incluye secretos y que `nmcli` sin `--show-secrets` oculta contraseñas; por tanto `--`, `<hidden>` o vacío no demuestran ausencia de PSK y podían producir una falsa negativa dejando el perfil en `preparing`.
+- Semántica comprobada en documentación/XML instalados (no validada contra NetworkManager real):
+  - `GetSettings`/`nmcli connection show` no devuelven secretos;
+  - `GetSecrets(setting_name)` devuelve secretos de almacenamiento persistente o agente de la sesión sin pedir interacción;
+  - `psk-flags` admite `none(0)`, `agent-owned(1)`, `not-saved(2)`, `not-required(4)`;
+  - `nmcli --show-secrets` expone secretos y no se adopta.
+- Alternativas evaluadas:
+  - `nmcli --show-secrets` capturado por pipe privado: descartado por riesgo de exposición accidental del valor en memoria/salida y porque el requisito prefiere no recuperar el secreto.
+  - D-Bus `GetSecrets` mediante `busctl` (herramienta de systemd ya asumida en el entorno, sin crates nuevos ni daemon): elegido únicamente como respaldo cuando la consulta normal devuelve oculto/`--`/vacío; el valor se inspecciona en memoria y nunca se imprime, registra ni persiste.
+  - Archivo keyfile/agente permanente: descartados por acoplamiento a plugin/seguridad y complejidad.
+- Máquina de estados implementada (`EstadoPsk`):
+  - `Present`: solo permite `preparing` → `owned`;
+  - `Absent`: impide completar y conserva `preparing`;
+  - `Indeterminate(motivo sanitizado)`: impide completar y conserva `preparing`; errores de `nmcli`/`busctl`, permisos, respuesta incompleta o `psk-flags` de agente/not-saved quedan aquí.
+- Flujo: comprobar `key-mgmt == wpa-psk`; comprobar `psk-flags == 0/none`; consultar PSK normal sin `--show-secrets`; si es visible no vacía → `Present`; si es oculta/`--`/vacío → `busctl --json=short` `GetConnectionByUuid` + `GetSecrets("802-11-wireless-security")` e inspeccionar solo presencia en memoria. No se usa `--show-secrets`.
+- Archivos afectados: `src/core/nm.rs`, `src/main.rs`.
+- Pruebas: parser de respuesta `GetSecrets` (presente, ausente, vacía, `{}`, malformada/truncada), máquina de estados `Present`/`Absent`/`Indeterminate`, conservación de `preparing`, y regresión SEC-01/NM-01. No se ejecutó contra NetworkManager real.
+- Limitación pendiente: la estructura JSON exacta de `busctl --json=short` y el comportamiento de `GetSecrets` bajo root/permisos deben comprobarse en VM aislada; si la verificación no resulta fiable, el perfil permanece en `preparing` y no pasa a `owned`. No se declara validado NetworkManager real.
+
 ### V-01. Validacion real de la version publicada anterior a SEC-01
 
 - Estado: BLOQUEADO POR ENTORNO.

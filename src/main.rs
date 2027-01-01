@@ -1749,6 +1749,168 @@ impl NmRegistry for StoreNmArchivo {
     }
 }
 
+use proxy_manager::core::nm::EstadoPsk;
+
+fn ejecutar_busctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("busctl")
+        .args(args)
+        .output()
+        .map_err(|_| "no se pudo ejecutar busctl".to_string())?;
+    if !out.status.success() {
+        return Err("busctl fallo".to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn psk_presente_en_json_secrets(texto: &str) -> EstadoPsk {
+    let Some(pos) = texto.find("\"802-11-wireless-security\"") else {
+        if texto.contains("{}") {
+            return EstadoPsk::Absent;
+        }
+        return EstadoPsk::Indeterminate("respuesta GetSecrets sin setting esperado".to_string());
+    };
+    let resto = &texto[pos..];
+    let Some(pos_psk) = resto.find("\"psk\"") else {
+        if texto.contains('}') {
+            return EstadoPsk::Absent;
+        }
+        return EstadoPsk::Indeterminate("respuesta GetSecrets truncada".to_string());
+    };
+    let tras = &resto[pos_psk + 5..];
+    let Some(comilla_tipo) = tras.find('"') else {
+        return EstadoPsk::Indeterminate("respuesta GetSecrets sin valor de psk".to_string());
+    };
+    let despues_tipo = &tras[comilla_tipo + 1..];
+    let Some(fin_tipo) = despues_tipo.find('"') else {
+        return EstadoPsk::Indeterminate("respuesta GetSecrets truncada".to_string());
+    };
+    let tras_tipo = &despues_tipo[fin_tipo + 1..];
+    let Some(comilla_valor) = tras_tipo.find('"') else {
+        return EstadoPsk::Indeterminate("respuesta GetSecrets sin valor de psk".to_string());
+    };
+    let valor = &tras_tipo[comilla_valor + 1..];
+    let Some(fin) = valor.find('"') else {
+        return EstadoPsk::Indeterminate("respuesta GetSecrets truncada".to_string());
+    };
+    if fin == 0 {
+        EstadoPsk::Absent
+    } else {
+        EstadoPsk::Present
+    }
+}
+
+fn verificar_psk_por_dbus(uuid: &str) -> EstadoPsk {
+    let out = match ejecutar_busctl(&[
+        "--json=short",
+        "call",
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager/Settings",
+        "org.freedesktop.NetworkManager.Settings",
+        "GetConnectionByUuid",
+        "s",
+        uuid,
+    ]) {
+        Ok(s) => s,
+        Err(e) => return EstadoPsk::Indeterminate(format!("GetConnectionByUuid: {}", e)),
+    };
+    let Some(pos) = out.find("/org/freedesktop/NetworkManager/Settings/") else {
+        return EstadoPsk::Indeterminate("GetConnectionByUuid sin ruta".to_string());
+    };
+    let ruta: String = out[pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '/' || *c == '_')
+        .collect();
+    if ruta.is_empty() || ruta.contains("//") {
+        return EstadoPsk::Indeterminate("ruta de conexion invalida".to_string());
+    }
+    let out = match ejecutar_busctl(&[
+        "--json=short",
+        "call",
+        "org.freedesktop.NetworkManager",
+        &ruta,
+        "org.freedesktop.NetworkManager.Settings.Connection",
+        "GetSecrets",
+        "s",
+        "802-11-wireless-security",
+    ]) {
+        Ok(s) => s,
+        Err(e) => return EstadoPsk::Indeterminate(format!("GetSecrets: {}", e)),
+    };
+    psk_presente_en_json_secrets(&out)
+}
+
+fn verificar_psk_establecida_real(uuid: &str) -> EstadoPsk {
+    if !proxy_manager::core::nm::validar_uuid(uuid) {
+        return EstadoPsk::Indeterminate("UUID invalido".to_string());
+    }
+    let keymgmt = match ejecutar_nmcli(
+        "verificar key-mgmt",
+        &[
+            "-t",
+            "-g",
+            "802-11-wireless-security.key-mgmt",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ],
+    ) {
+        Ok(o) => match parse_valor_terse(&out_text(o)) {
+            Ok(v) => v,
+            Err(_) => return EstadoPsk::Indeterminate("respuesta key-mgmt invalida".to_string()),
+        },
+        Err(_) => return EstadoPsk::Indeterminate("consulta key-mgmt fallo".to_string()),
+    };
+    if keymgmt.trim() != "wpa-psk" {
+        return EstadoPsk::Absent;
+    }
+    let flags = match ejecutar_nmcli(
+        "verificar psk-flags",
+        &[
+            "-t",
+            "-g",
+            "802-11-wireless-security.psk-flags",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ],
+    ) {
+        Ok(o) => match parse_valor_terse(&out_text(o)) {
+            Ok(v) => v,
+            Err(_) => return EstadoPsk::Indeterminate("respuesta psk-flags invalida".to_string()),
+        },
+        Err(_) => return EstadoPsk::Indeterminate("consulta psk-flags fallo".to_string()),
+    };
+    let fl = flags.trim();
+    if fl != "0" && fl != "none" {
+        return EstadoPsk::Indeterminate("psk no almacenada por NetworkManager".to_string());
+    }
+    let psk = match ejecutar_nmcli(
+        "verificar presencia psk",
+        &[
+            "-t",
+            "-g",
+            "802-11-wireless-security.psk",
+            "connection",
+            "show",
+            "uuid",
+            uuid,
+        ],
+    ) {
+        Ok(o) => match parse_valor_terse(&out_text(o)) {
+            Ok(v) => v,
+            Err(_) => return verificar_psk_por_dbus(uuid),
+        },
+        Err(_) => return EstadoPsk::Indeterminate("consulta psk fallo".to_string()),
+    };
+    let v = psk.trim();
+    if v.is_empty() || v == "--" || v == "<hidden>" {
+        return verificar_psk_por_dbus(uuid);
+    }
+    EstadoPsk::Present
+}
+
 struct RealNmBackend;
 
 fn ejecutar_nmcli_programa(
@@ -1953,36 +2115,8 @@ impl NmBackend for RealNmBackend {
         ejecutar_nmcli("activar perfil por UUID", &full).map(|_| ())
     }
 
-    fn verificar_psk_establecida(&self, uuid: &str) -> Result<(), String> {
-        if !proxy_manager::core::nm::validar_uuid(uuid) {
-            return Err("UUID invalido para verificar PSK".to_string());
-        }
-        let keymgmt = ejecutar_nmcli(
-            "verificar key-mgmt",
-            &["-t", "-g", "802-11-wireless-security.key-mgmt", "connection", "show", "uuid", uuid],
-        )?;
-        let kg = parse_valor_terse(&out_text(keymgmt))?;
-        if kg.trim() != "wpa-psk" {
-            return Err("key-mgmt no es wpa-psk".to_string());
-        }
-        let flags = ejecutar_nmcli(
-            "verificar psk-flags",
-            &["-t", "-g", "802-11-wireless-security.psk-flags", "connection", "show", "uuid", uuid],
-        )?;
-        let fl = parse_valor_terse(&out_text(flags))?;
-        if fl.trim() != "0" && fl.trim() != "none" {
-            return Err("psk-flags no indica secreto almacenado".to_string());
-        }
-        let psk = ejecutar_nmcli(
-            "verificar presencia psk",
-            &["-t", "-g", "802-11-wireless-security.psk", "connection", "show", "uuid", uuid],
-        )?;
-        let valor = parse_valor_terse(&out_text(psk))?;
-        let v = valor.trim();
-        if v.is_empty() || v == "--" || v == "<hidden>" {
-            return Err("la PSK no aparece almacenada en el perfil".to_string());
-        }
-        Ok(())
+    fn verificar_psk_establecida(&self, uuid: &str) -> proxy_manager::core::nm::EstadoPsk {
+        verificar_psk_establecida_real(uuid)
     }
 
     fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
@@ -13642,6 +13776,34 @@ basura=1
         assert!(bloque.contains("--secret-stdin"));
         assert!(bloque.contains("no se acepta por argv"));
         assert!(!bloque.contains("args.get(1).map(String::as_str);\n            if repair_hotspot_profile"));
+    }
+
+
+    #[test]
+    fn verificacion_psk_dbus_distingue_presente_ausente_vacia_y_malformada() {
+        let marker = "WPA_SECRET_MARKER_SEC01_7F39";
+        let presente = format!(
+            "{{\"type\":\"a{{sa{{sv}}}}\",\"data\":[[[\"802-11-wireless-security\",[[\"psk\",[\"s\",\"{}\"]]]]]]}}",
+            marker
+        );
+        assert_eq!(psk_presente_en_json_secrets(&presente), EstadoPsk::Present);
+        assert_eq!(
+            psk_presente_en_json_secrets("{\"data\":[[[\"802-11-wireless-security\",[]]]]}"),
+            EstadoPsk::Absent
+        );
+        assert_eq!(
+            psk_presente_en_json_secrets("{\"data\":[[[\"802-11-wireless-security\",[[\"psk\",[\"s\",\"\"]]]]]]}"),
+            EstadoPsk::Absent
+        );
+        assert_eq!(psk_presente_en_json_secrets("{}"), EstadoPsk::Absent);
+        assert!(matches!(
+            psk_presente_en_json_secrets("respuesta basura"),
+            EstadoPsk::Indeterminate(_)
+        ));
+        assert!(matches!(
+            psk_presente_en_json_secrets("{\"802-11-wireless-security\": trunca"),
+            EstadoPsk::Indeterminate(_)
+        ));
     }
 
 }

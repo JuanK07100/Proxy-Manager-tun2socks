@@ -714,13 +714,33 @@ impl std::fmt::Debug for SecretoWpa {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EstadoPsk {
+    Present,
+    Absent,
+    Indeterminate(String),
+}
+
+pub fn evaluar_estado_psk(estado: &EstadoPsk) -> Result<(), String> {
+    match estado {
+        EstadoPsk::Present => Ok(()),
+        EstadoPsk::Absent => {
+            Err("la PSK WPA no esta presente en el perfil; estado preparing conservado".to_string())
+        }
+        EstadoPsk::Indeterminate(motivo) => Err(format!(
+            "no se pudo confirmar la PSK WPA en el perfil ({}); estado preparing conservado",
+            motivo
+        )),
+    }
+}
+
 pub trait NmBackend {
     fn listar(&self) -> Result<Vec<ConexionNm>, String>;
     fn activas(&self) -> Result<Vec<ConexionActivaNm>, String>;
     fn campo(&self, uuid: &str, campo: &str) -> Result<String, String>;
     fn crear(&self, args: &[String], secreto_wpa: Option<&SecretoWpa>) -> Result<(), String>;
-    fn verificar_psk_establecida(&self, _uuid: &str) -> Result<(), String> {
-        Ok(())
+    fn verificar_psk_establecida(&self, _uuid: &str) -> EstadoPsk {
+        EstadoPsk::Indeterminate("backend sin verificacion de PSK".to_string())
     }
     fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String>;
     fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String>;
@@ -1133,12 +1153,7 @@ pub fn crear_perfil_gestionado_con_secreto(
         )
     })?;
     if solicitud.role == RolPerfilNm::Hotspot && secreto_wpa.is_some() {
-        backend.verificar_psk_establecida(&uuid).map_err(|e| {
-            format!(
-                "no se pudo confirmar la PSK WPA en el perfil ({}); estado preparing conservado",
-                e
-            )
-        })?;
+        evaluar_estado_psk(&backend.verificar_psk_establecida(&uuid))?;
     }
     let rec_owned = rec_owned_desde(solicitud, &uuid, op_id, &obs);
     let reg_owned = registro_con_perfil(&reg_preparing, rec_owned.clone());
@@ -1788,6 +1803,7 @@ mod tests {
         campos: std::sync::Mutex<std::collections::HashMap<String, String>>,
         llamadas: std::sync::Mutex<Vec<String>>,
         fallo_listar: std::sync::Mutex<bool>,
+        estado_psk: std::sync::Mutex<Option<EstadoPsk>>,
     }
 
     impl NmBackend for MockNm {
@@ -1832,6 +1848,13 @@ mod tests {
                 }
             }
             Ok(())
+        }
+        fn verificar_psk_establecida(&self, _uuid: &str) -> EstadoPsk {
+            self.estado_psk
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| EstadoPsk::Indeterminate("mock sin estado psk".into()))
         }
         fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String> {
             self.llamadas
@@ -2333,5 +2356,28 @@ mod tests {
         )
         .unwrap();
         assert!(!texto.contains(marker));
+    }
+
+    #[test]
+    fn evaluacion_psk_solo_acepta_presente_y_mantiene_preparing_ante_ausente_o_indeterminado() {
+        assert!(evaluar_estado_psk(&EstadoPsk::Present).is_ok());
+        assert!(evaluar_estado_psk(&EstadoPsk::Absent)
+            .unwrap_err()
+            .contains("preparing"));
+        assert!(
+            evaluar_estado_psk(&EstadoPsk::Indeterminate("error dbus".into()))
+                .unwrap_err()
+                .contains("preparing")
+        );
+        let mut m = MockNm::default();
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Absent);
+        assert_eq!(m.verificar_psk_establecida(&uuid('1')), EstadoPsk::Absent);
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Indeterminate("timeout".into()));
+        assert!(matches!(
+            m.verificar_psk_establecida(&uuid('1')),
+            EstadoPsk::Indeterminate(_)
+        ));
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
+        assert_eq!(m.verificar_psk_establecida(&uuid('1')), EstadoPsk::Present);
     }
 }
