@@ -48,7 +48,7 @@ use proxy_manager::core::interfaces::{
 use proxy_manager::core::nm::{
     parse_conexiones_activas, parse_listado_conexiones, parse_registro_propiedad_nm,
     parse_valor_terse, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
-    adoptar_perfil_legacy, inspeccionar_perfil, preparar_adopcion_legacy, AdopcionLegacy,
+    adoptar_perfil_legacy, estado_activo_uuid, inspeccionar_perfil, preparar_adopcion_legacy, AdopcionLegacy,
     InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas, RecuperacionNm,
     RegistroPerfilNm, RegistroPropiedadNm, ResultadoPropiedadNm, RolPerfilNm, SolicitudPerfil,
     NM_TEMP_PLACEHOLDER,
@@ -2719,53 +2719,56 @@ fn imprimir_aislamiento_clientes() {
     println!("  Nota: ct state established,related permite continuar conexiones ya establecidas antes de aplicar las reglas.");
 }
 
-fn nmcli_active_connections() -> Vec<(String, String)> {
-    let o = match Command::new("nmcli")
-        .args(["-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    let s = out_text(o);
-    let mut list = Vec::new();
-    for line in s.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, dev)) = line.split_once(':') {
-            list.push((name.to_string(), dev.to_string()));
-        } else {
-            list.push((line.to_string(), String::new()));
-        }
-    }
-    list
+fn perfil_verificado_para_operacion(
+    role: RolPerfilNm,
+) -> Result<(RegistroPerfilNm, proxy_manager::core::nm::PerfilNmObservado), String> {
+    proxy_manager::core::nm::verificar_owned_para_operacion(
+        &RealNmBackend,
+        nm_registro_por_rol(role),
+        role,
+    )
 }
 
-fn connection_activa(conn: &str) -> bool {
-    nmcli_active_connections().iter().any(|(n, _)| n == conn)
+fn estado_activo_rol(role: RolPerfilNm) -> Result<(String, proxy_manager::core::nm::EstadoActivoNm), String> {
+    let (rec, _) = perfil_verificado_para_operacion(role)?;
+    let estado = proxy_manager::core::nm::estado_activo_uuid(&RealNmBackend, &rec.uuid)?;
+    Ok((rec.uuid, estado))
 }
 
-fn connection_en_interfaz(conn: &str, iface: &str) -> bool {
-    nmcli_active_connections()
-        .iter()
-        .any(|(n, d)| n == conn && d == iface)
+fn hotspot_activo_resultado() -> Result<(String, proxy_manager::core::nm::EstadoActivoNm), String> {
+    estado_activo_rol(RolPerfilNm::Hotspot)
+}
+
+fn ethernet_activo_resultado() -> Result<(String, proxy_manager::core::nm::EstadoActivoNm), String> {
+    estado_activo_rol(RolPerfilNm::Ethernet)
 }
 
 fn hotspot_activo() -> bool {
-    connection_activa(&hotspot_conn())
+    matches!(
+        hotspot_activo_resultado(),
+        Ok((_, proxy_manager::core::nm::EstadoActivoNm::Activo { .. }))
+    )
 }
 
 fn hotspot_en_interfaz_correcta() -> bool {
-    connection_en_interfaz(&hotspot_conn(), &hotspot_iface())
+    matches!(
+        hotspot_activo_resultado(),
+        Ok((_, proxy_manager::core::nm::EstadoActivoNm::Activo { device })) if device == hotspot_iface()
+    )
 }
 
 fn ethernet_activo() -> bool {
-    connection_activa(&ethernet_conn())
+    matches!(
+        ethernet_activo_resultado(),
+        Ok((_, proxy_manager::core::nm::EstadoActivoNm::Activo { .. }))
+    )
 }
 
 fn ethernet_en_interfaz_correcta() -> bool {
-    connection_en_interfaz(&ethernet_conn(), &ethernet_iface())
+    matches!(
+        ethernet_activo_resultado(),
+        Ok((_, proxy_manager::core::nm::EstadoActivoNm::Activo { device })) if device == ethernet_iface()
+    )
 }
 
 // ------------------------- IP del proxy -------------------------
@@ -4591,13 +4594,6 @@ where
 }
 
 // ------------------------- Hotspot -------------------------
-fn nmcli_get(conn: &str, field: &str) -> String {
-    let o = Command::new("nmcli")
-        .args(["-g", field, "connection", "show", conn])
-        .output();
-    o.map(|o| out_text(o).trim().to_string())
-        .unwrap_or_default()
-}
 
 fn inspeccion_perfil_hotspot() -> InspeccionPerfilNm {
     let role = RolPerfilNm::Hotspot;
@@ -4687,6 +4683,36 @@ fn describir_inspeccion_perfil(role: RolPerfilNm, insp: &InspeccionPerfilNm) -> 
             "Estado indeterminado para perfil {}: {}; no se modifica.",
             etiqueta, motivo
         )),
+    }
+}
+
+fn diagnostico_perfil_texto(role: RolPerfilNm, insp: &InspeccionPerfilNm) -> (bool, String) {
+    match insp {
+        InspeccionPerfilNm::Propio(rec, obs) => {
+            let val = match role {
+                RolPerfilNm::Hotspot => perfil_hotspot_validado(obs),
+                RolPerfilNm::Ethernet => perfil_ethernet_validado(obs),
+            };
+            match val {
+                Ok(()) => (true, format!("perfil propio valido (UUID {})", rec.uuid)),
+                Err(e) => (true, format!("perfil propio con configuracion a revisar (UUID {}): {}", rec.uuid, e)),
+            }
+        }
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => (true, format!("perfil propio con deriva externa (UUID {}): {}", rec.uuid, motivos.join("; "))),
+        InspeccionPerfilNm::Pendiente(rec) => (true, format!("perfil con operacion pendiente {} (UUID {})", rec.state.como_texto(), rec.uuid)),
+        InspeccionPerfilNm::Desaparecido(rec) => (false, format!("perfil desaparecido: UUID registrado {} no existe", rec.uuid)),
+        InspeccionPerfilNm::Legacy { uuid, .. } => (false, format!("perfil legacy sin registro de propiedad (UUID {})", uuid)),
+        InspeccionPerfilNm::AjenoNombre { uuid, motivo, .. } => (false, format!("perfil ajeno con nombre en conflicto (UUID {}): {}", uuid, motivo)),
+        InspeccionPerfilNm::Ausente => (false, "perfil ausente".to_string()),
+        InspeccionPerfilNm::Indeterminado { motivo } => (false, format!("estado indeterminado: {}", motivo)),
+    }
+}
+
+fn diagnostico_conexion_texto(res: &Result<(String, proxy_manager::core::nm::EstadoActivoNm), String>) -> String {
+    match res {
+        Ok((uuid, proxy_manager::core::nm::EstadoActivoNm::Activo { device })) => format!("ACTIVADO (UUID {}, dispositivo {})", uuid, device),
+        Ok((_, proxy_manager::core::nm::EstadoActivoNm::Inactivo)) => "INACTIVO confirmado".to_string(),
+        Err(e) => format!("INDETERMINADO ({})", e),
     }
 }
 
@@ -4793,19 +4819,33 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
     if !validar_perfil_hotspot() {
         return false;
     }
+    let uuid_hot = match perfil_verificado_para_operacion(RolPerfilNm::Hotspot) {
+        Ok((rec, _)) => rec.uuid,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
     let hot = hotspot_iface();
     let conn = hotspot_conn();
     let ssid = hotspot_ssid();
     let hot_net = hotspot_network();
     let tun_dev = tun();
 
-    if hotspot_activo() {
-        if !hotspot_en_interfaz_correcta() {
-            println!("El perfil esta activo, pero no aparece sobre {}.", hot);
+    match estado_activo_uuid(&RealNmBackend, &uuid_hot) {
+        Err(e) => {
+            println!("No se puede comprobar el estado activo del hotspot: {}", e);
             return false;
         }
-        println!("El hotspot ya esta activo y protegido por el kill switch global.");
-        return true;
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Activo { device }) => {
+            if device != hot {
+                println!("El perfil esta activo, pero no aparece sobre {}.", hot);
+                return false;
+            }
+            println!("El hotspot ya esta activo y protegido por el kill switch global.");
+            return true;
+        }
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Inactivo) => {}
     }
 
     let ip_forward_previo = sysctl_get_ip_forward();
@@ -4819,20 +4859,12 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
         return false;
     }
 
-    let up_ok = Command::new("nmcli")
-        .args(["connection", "up", conn.as_str()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let up_ok = RealNmBackend.activar_uuid(&uuid_hot, None, false).is_ok();
     if !up_ok {
         println!(
             "No se pudo activar el hotspot sin interaccion. Intentando con solicitud de clave..."
         );
-        let ask_ok = Command::new("nmcli")
-            .args(["--ask", "connection", "up", conn.as_str()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ask_ok = RealNmBackend.activar_uuid(&uuid_hot, None, true).is_ok();
         if !ask_ok {
             let _ = sysctl_set_ip_forward(&ip_forward_previo);
             let _ = fs::remove_file(HOTSPOT_STATE);
@@ -4841,11 +4873,13 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
         }
     }
 
-    if !hotspot_activo() || !hotspot_en_interfaz_correcta() {
+    let activo_ok = matches!(
+        estado_activo_uuid(&RealNmBackend, &uuid_hot),
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Activo { device }) if device == hot
+    );
+    if !activo_ok {
         println!("NetworkManager no activo el perfil en la interfaz esperada.");
-        let _ = Command::new("nmcli")
-            .args(["connection", "down", conn.as_str()])
-            .status();
+        let _ = RealNmBackend.desactivar_uuid(&uuid_hot);
         let _ = sysctl_set_ip_forward(&ip_forward_previo);
         let _ = fs::remove_file(HOTSPOT_STATE);
         return false;
@@ -4868,20 +4902,35 @@ fn activar_hotspot(cfg: &mut Config) -> bool {
 
 fn desactivar_hotspot() -> bool {
     let estado_previo = read_first_line(HOTSPOT_STATE).unwrap_or_default();
-    let conn = hotspot_conn();
-    if hotspot_activo() {
-        let ok = Command::new("nmcli")
-            .args(["connection", "down", conn.as_str()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            println!("No se pudo desactivar el hotspot; se conserva la proteccion y el estado.");
+    let uuid_hot = match perfil_verificado_para_operacion(RolPerfilNm::Hotspot) {
+        Ok((rec, _)) => rec.uuid,
+        Err(e) => {
+            println!("No se puede identificar el perfil hotspot administrado: {}", e);
             return false;
         }
-        println!("Hotspot desactivado.");
-    } else {
-        println!("El hotspot ya estaba desactivado (incluido apagado desde KDE).");
+    };
+    match estado_activo_uuid(&RealNmBackend, &uuid_hot) {
+        Err(e) => {
+            println!("No se puede comprobar el estado activo del hotspot: {}", e);
+            return false;
+        }
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Activo { .. }) => {
+            if let Err(e) = RealNmBackend.desactivar_uuid(&uuid_hot) {
+                println!("No se pudo desactivar el hotspot ({}); se conserva la proteccion y el estado.", e);
+                return false;
+            }
+            if !matches!(
+                estado_activo_uuid(&RealNmBackend, &uuid_hot),
+                Ok(proxy_manager::core::nm::EstadoActivoNm::Inactivo)
+            ) {
+                println!("No se pudo confirmar la desactivacion del hotspot; se conserva el estado.");
+                return false;
+            }
+            println!("Hotspot desactivado.");
+        }
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Inactivo) => {
+            println!("El hotspot ya estaba desactivado (incluido apagado desde KDE).");
+        }
     }
 
     if estado_previo == "0" || estado_previo == "1" {
@@ -4906,16 +4955,10 @@ fn estado_hotspot() {
     let hot = hotspot_iface();
     let conn = hotspot_conn();
     println!("========== HOTSPOT ==========");
-    if hotspot_activo() {
-        println!("Estado: ACTIVADO");
-        if hotspot_en_interfaz_correcta() {
-            println!("Interfaz activa: {}", hot);
-        } else {
-            println!("ADVERTENCIA: interfaz activa distinta de la esperada.");
-        }
-    } else {
-        println!("Estado: DESACTIVADO");
-    }
+    let insp = inspeccion_perfil_hotspot();
+    let (_, prop_txt) = diagnostico_perfil_texto(RolPerfilNm::Hotspot, &insp);
+    println!("Propiedad del perfil: {}", prop_txt);
+    println!("Conexion: {}", diagnostico_conexion_texto(&hotspot_activo_resultado()));
     println!("Perfil: {}", conn);
     println!("Interfaz configurada: {}", hot);
     println!("Red esperada: {}", hotspot_network());
@@ -4981,58 +5024,168 @@ fn estado_hotspot() {
 }
 
 // ------------------------- Comparticion Ethernet -------------------------
-fn nmcli_device_connection(iface: &str) -> String {
-    let o = Command::new("nmcli")
-        .args(["-g", "GENERAL.CONNECTION", "device", "show", iface])
-        .output();
-    o.map(|o| out_text(o).trim().to_string())
-        .unwrap_or_default()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EstadoEthernetRuntime {
+    ip_forward: String,
+    prev_uuid: Option<String>,
+    prev_tipo: String,
+    prev_iface: String,
+    prev_nombre_legacy: Option<String>,
 }
 
-fn restaurar_perfil_previo_ethernet(previous_connection: &str) -> bool {
-    let eth_conn = ethernet_conn();
-    if previous_connection.is_empty()
-        || previous_connection == "--"
-        || previous_connection == eth_conn
-    {
-        return true;
+fn parse_estado_ethernet(content: &str) -> Result<EstadoEthernetRuntime, String> {
+    if content.contains('=') {
+        let mut version = None;
+        let mut ip_forward = None;
+        let mut prev_uuid = None;
+        let mut prev_tipo = None;
+        let mut prev_iface = None;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() { continue; }
+            let (k, v) = line.split_once('=').ok_or_else(|| "estado Ethernet invalido".to_string())?;
+            match k {
+                "version" => version = Some(v.to_string()),
+                "ip_forward" => ip_forward = Some(v.to_string()),
+                "prev_uuid" => prev_uuid = Some(v.to_string()),
+                "prev_type" => prev_tipo = Some(v.to_string()),
+                "prev_iface" => prev_iface = Some(v.to_string()),
+                _ => return Err(format!("campo desconocido en estado Ethernet: {}", k)),
+            }
+        }
+        if version.as_deref() != Some("2") {
+            return Err("version de estado Ethernet no soportada".to_string());
+        }
+        let ip_forward = ip_forward.ok_or_else(|| "falta ip_forward en estado Ethernet".to_string())?;
+        if ip_forward != "0" && ip_forward != "1" {
+            return Err("ip_forward invalido en estado Ethernet".to_string());
+        }
+        let uuid_s = prev_uuid.unwrap_or_default();
+        let uuid = if uuid_s.is_empty() || uuid_s == "-" {
+            None
+        } else {
+            if !proxy_manager::core::nm::validar_uuid(&uuid_s) {
+                return Err("UUID previo invalido en estado Ethernet".to_string());
+            }
+            Some(uuid_s)
+        };
+        let tipo = prev_tipo.unwrap_or_default();
+        let iface = prev_iface.unwrap_or_default();
+        if uuid.is_some() && (tipo.is_empty() || !valid_iface(&iface)) {
+            return Err("estado Ethernet v2 con conexion previa incompleta".to_string());
+        }
+        return Ok(EstadoEthernetRuntime {
+            ip_forward,
+            prev_uuid: uuid,
+            prev_tipo: tipo,
+            prev_iface: iface,
+            prev_nombre_legacy: None,
+        });
     }
+    let mut lines = content.lines();
+    let ip = lines.next().unwrap_or("").trim().to_string();
+    if ip != "0" && ip != "1" {
+        return Err("estado Ethernet legacy con ip_forward invalido".to_string());
+    }
+    let nombre = lines.next().unwrap_or("").trim().to_string();
+    if nombre.is_empty() || nombre == "--" {
+        return Err("estado Ethernet legacy sin conexion previa identificable".to_string());
+    }
+    Ok(EstadoEthernetRuntime {
+        ip_forward: ip,
+        prev_uuid: None,
+        prev_tipo: String::new(),
+        prev_iface: String::new(),
+        prev_nombre_legacy: Some(nombre),
+    })
+}
+
+fn serializar_estado_ethernet(est: &EstadoEthernetRuntime) -> String {
+    format!(
+        "version=2\nip_forward={}\nprev_uuid={}\nprev_type={}\nprev_iface={}\n",
+        est.ip_forward,
+        est.prev_uuid.as_deref().unwrap_or("-"),
+        est.prev_tipo,
+        est.prev_iface
+    )
+}
+
+fn leer_estado_ethernet() -> Result<Option<EstadoEthernetRuntime>, String> {
+    if !Path::new(ETHERNET_STATE).is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(ETHERNET_STATE)
+        .map_err(|e| format!("no se pudo leer el estado Ethernet: {}", e))?;
+    parse_estado_ethernet(&content).map(Some)
+}
+
+fn capturar_conexion_previa(iface: &str) -> Result<Option<proxy_manager::core::nm::ConexionActivaNm>, String> {
+    let activas = RealNmBackend.activas()?;
+    let mut en_iface: Vec<_> = activas.into_iter().filter(|a| a.device == iface).collect();
+    if en_iface.len() > 1 {
+        return Err("varias conexiones activas en la interfaz Ethernet".to_string());
+    }
+    Ok(en_iface.pop())
+}
+
+fn restaurar_perfil_previo_ethernet(
+    prev: Option<&EstadoEthernetRuntime>,
+) -> Result<(), String> {
+    let prev = match prev {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    if let Some(nombre) = &prev.prev_nombre_legacy {
+        return Err(format!(
+            "estado Ethernet legacy solo contiene el nombre '{}'; no se activa un perfil por nombre. Se requiere recuperacion manual; estado conservado.",
+            nombre
+        ));
+    }
+    let uuid = match &prev.prev_uuid {
+        Some(u) => u.clone(),
+        None => return Ok(()),
+    };
     let eth = ethernet_iface();
-    let current = nmcli_device_connection(&eth);
-    if current == previous_connection {
-        return true;
+    let lista = RealNmBackend.listar()?;
+    let encontrado = lista.iter().find(|c| c.uuid == uuid);
+    let conn = match encontrado {
+        Some(c) => c,
+        None => return Err(format!("la conexion previa con UUID {} ya no existe", uuid)),
+    };
+    if !prev.prev_tipo.is_empty() && conn.tipo != prev.prev_tipo {
+        return Err("el tipo de la conexion previa cambio; no se restaura".to_string());
     }
-    let ok = Command::new("nmcli")
-        .args([
-            "--wait",
-            "8",
-            "connection",
-            "up",
-            previous_connection,
-            "ifname",
-            eth.as_str(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        println!(
-            "Aviso: no se pudo restaurar el perfil anterior '{}'.",
-            previous_connection
-        );
-        println!("Si el DHCP del Askey sigue desactivado, puede no obtener una concesion.");
-        return false;
+    match estado_activo_uuid(&RealNmBackend, &uuid)? {
+        proxy_manager::core::nm::EstadoActivoNm::Activo { device } if device == eth => return Ok(()),
+        _ => {}
     }
-    true
+    RealNmBackend
+        .activar_uuid(&uuid, Some(&eth), false)
+        .map_err(|e| format!("no se pudo restaurar la conexion previa por UUID: {}", e))?;
+    match estado_activo_uuid(&RealNmBackend, &uuid)? {
+        proxy_manager::core::nm::EstadoActivoNm::Activo { device } if device == eth => Ok(()),
+        _ => Err("la restauracion de la conexion previa no se pudo confirmar en la interfaz".to_string()),
+    }
 }
 
-fn rollback_ethernet(previous_connection: &str, ip_forward_previo: &str) {
-    let _ = Command::new("nmcli")
-        .args(["connection", "down", &ethernet_conn()])
-        .status();
-    let _ = restaurar_perfil_previo_ethernet(previous_connection);
+fn rollback_ethernet(
+    uuid_propio: &str,
+    previous: Option<&EstadoEthernetRuntime>,
+    ip_forward_previo: &str,
+) -> bool {
+    let _ = RealNmBackend.desactivar_uuid(uuid_propio);
+    let restaurado = restaurar_perfil_previo_ethernet(previous);
     let _ = sysctl_set_ip_forward(ip_forward_previo);
-    let _ = fs::remove_file(ETHERNET_STATE);
+    match restaurado {
+        Ok(()) => {
+            let _ = fs::remove_file(ETHERNET_STATE);
+            true
+        }
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
 }
 
 fn interface_has_address(iface: &str, address: &str) -> bool {
@@ -5069,7 +5222,30 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     if !validar_perfil_ethernet() {
         return false;
     }
-    if Path::new(ETHERNET_STATE).is_file() && !ethernet_activo() {
+    let uuid_eth = match perfil_verificado_para_operacion(RolPerfilNm::Ethernet) {
+        Ok((rec, _)) => rec.uuid,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    let estado_activo_previo = match estado_activo_uuid(&RealNmBackend, &uuid_eth) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("No se puede comprobar el estado activo de Ethernet: {}", e);
+            return false;
+        }
+    };
+    let estado_guardado = match leer_estado_ethernet() {
+        Ok(e) => e,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    if estado_guardado.is_some()
+        && !matches!(estado_activo_previo, proxy_manager::core::nm::EstadoActivoNm::Activo { .. })
+    {
         println!("Existe un estado Ethernet anterior, pero el perfil no esta activo.");
         println!("Ejecuta la opcion 13 para limpiar y restaurar el estado anterior.");
         return false;
@@ -5085,9 +5261,9 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         return false;
     }
 
-    if ethernet_activo() {
-        if ethernet_en_interfaz_correcta()
-            && Path::new(ETHERNET_STATE).is_file()
+    if let proxy_manager::core::nm::EstadoActivoNm::Activo { device } = &estado_activo_previo {
+        if device == &eth_check
+            && estado_guardado.is_some()
             && ruta_por_tunel()
         {
             println!("El modo Ethernet ya esta activo y protegido.");
@@ -5126,13 +5302,48 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
     let eth_net = ethernet_network();
     let tun_dev = tun();
     let ip_forward_previo = sysctl_get_ip_forward();
-    let mut previous_connection = nmcli_device_connection(&eth);
-    if previous_connection.is_empty() {
-        previous_connection = "--".to_string();
-    }
+    let previa_activa = match capturar_conexion_previa(&eth) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("No se puede identificar la conexion previa de {}: {}", eth, e);
+            return false;
+        }
+    };
+    let previous_state = match previa_activa {
+        Some(a) => {
+            let lista = match RealNmBackend.listar() {
+                Ok(l) => l,
+                Err(e) => {
+                    println!("No se pudo consultar el tipo de la conexion previa: {}", e);
+                    return false;
+                }
+            };
+            let tipo = match lista.iter().find(|c| c.uuid == a.uuid) {
+                Some(c) => c.tipo.clone(),
+                None => {
+                    println!("La conexion previa activa desaparecio de NetworkManager.");
+                    return false;
+                }
+            };
+            EstadoEthernetRuntime {
+                ip_forward: ip_forward_previo.clone(),
+                prev_uuid: Some(a.uuid),
+                prev_tipo: tipo,
+                prev_iface: eth.clone(),
+                prev_nombre_legacy: None,
+            }
+        }
+        None => EstadoEthernetRuntime {
+            ip_forward: ip_forward_previo.clone(),
+            prev_uuid: None,
+            prev_tipo: String::new(),
+            prev_iface: eth.clone(),
+            prev_nombre_legacy: None,
+        },
+    };
     if let Err(e) = write_private(
         ETHERNET_STATE,
-        &format!("{}\n{}\n", ip_forward_previo, previous_connection),
+        &serializar_estado_ethernet(&previous_state),
     ) {
         println!("No se pudo escribir el estado Ethernet: {}", e);
         return false;
@@ -5143,37 +5354,25 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
         return false;
     }
 
-    let up_ok = Command::new("nmcli")
-        .args([
-            "connection",
-            "up",
-            eth_conn.as_str(),
-            "ifname",
-            eth.as_str(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !up_ok {
-        let _ = restaurar_perfil_previo_ethernet(&previous_connection);
-        let _ = sysctl_set_ip_forward(&ip_forward_previo);
-        let _ = fs::remove_file(ETHERNET_STATE);
-        println!(
-            "No se pudo activar {}. El kill switch permanece activo.",
-            eth_conn
-        );
+    if let Err(e) = RealNmBackend.activar_uuid(&uuid_eth, Some(&eth), false) {
+        println!("No se pudo activar {}. El kill switch permanece activo: {}", eth_conn, e);
+        let _ = rollback_ethernet(&uuid_eth, Some(&previous_state), &ip_forward_previo);
         return false;
     }
 
-    if !ethernet_activo() || !ethernet_en_interfaz_correcta() {
+    let activo_ok = matches!(
+        estado_activo_uuid(&RealNmBackend, &uuid_eth),
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Activo { device }) if device == eth
+    );
+    if !activo_ok {
         println!("NetworkManager no activo el perfil en {}.", eth);
-        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        rollback_ethernet(&uuid_eth, Some(&previous_state), &ip_forward_previo);
         return false;
     }
 
     if !interface_has_address(&eth, &eth_addr) {
         println!("La interfaz no recibio la direccion esperada {}.", eth_addr);
-        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        rollback_ethernet(&uuid_eth, Some(&previous_state), &ip_forward_previo);
         return false;
     }
 
@@ -5182,7 +5381,7 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
             "La ruta predeterminada dejo de utilizar {}. Se desactiva el modo Ethernet.",
             tun_dev
         );
-        rollback_ethernet(&previous_connection, &ip_forward_previo);
+        rollback_ethernet(&uuid_eth, Some(&previous_state), &ip_forward_previo);
         return false;
     }
 
@@ -5205,32 +5404,53 @@ fn activar_ethernet(cfg: &mut Config, confirmacion_previa: Option<&str>) -> bool
 }
 
 fn desactivar_ethernet() -> bool {
-    let mut ip_forward_previo = String::new();
-    let mut previous_connection = String::new();
-    if Path::new(ETHERNET_STATE).is_file() {
-        if let Ok(content) = fs::read_to_string(ETHERNET_STATE) {
-            let mut lines = content.lines();
-            ip_forward_previo = lines.next().unwrap_or("").trim().to_string();
-            previous_connection = lines.next().unwrap_or("").trim().to_string();
-        }
-    }
-
-    if ethernet_activo() {
-        let ok = Command::new("nmcli")
-            .args(["connection", "down", &ethernet_conn()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            println!("No se pudo desactivar Ethernet; se conserva la proteccion y el estado.");
+    let estado = match leer_estado_ethernet() {
+        Ok(e) => e,
+        Err(e) => {
+            println!("{}; no se modifica el estado Ethernet.", e);
             return false;
         }
-        println!("Comparticion Ethernet desactivada.");
-    } else {
-        println!("La comparticion Ethernet ya estaba desactivada.");
+    };
+    let ip_forward_previo = estado
+        .as_ref()
+        .map(|e| e.ip_forward.clone())
+        .unwrap_or_default();
+    let uuid_eth = match perfil_verificado_para_operacion(RolPerfilNm::Ethernet) {
+        Ok((rec, _)) => rec.uuid,
+        Err(e) => {
+            println!("No se puede identificar el perfil Ethernet administrado: {}", e);
+            return false;
+        }
+    };
+    match estado_activo_uuid(&RealNmBackend, &uuid_eth) {
+        Err(e) => {
+            println!("No se puede comprobar el estado activo de Ethernet: {}", e);
+            return false;
+        }
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Activo { .. }) => {
+            if let Err(e) = RealNmBackend.desactivar_uuid(&uuid_eth) {
+                println!("No se pudo desactivar Ethernet ({}); se conserva la proteccion y el estado.", e);
+                return false;
+            }
+            if !matches!(
+                estado_activo_uuid(&RealNmBackend, &uuid_eth),
+                Ok(proxy_manager::core::nm::EstadoActivoNm::Inactivo)
+            ) {
+                println!("No se pudo confirmar la desactivacion de Ethernet; se conserva el estado.");
+                return false;
+            }
+            println!("Comparticion Ethernet desactivada.");
+        }
+        Ok(proxy_manager::core::nm::EstadoActivoNm::Inactivo) => {
+            println!("La comparticion Ethernet ya estaba desactivada.");
+        }
     }
 
-    let _ = restaurar_perfil_previo_ethernet(&previous_connection);
+    let mut restauracion_ok = true;
+    if let Err(e) = restaurar_perfil_previo_ethernet(estado.as_ref()) {
+        println!("{}", e);
+        restauracion_ok = false;
+    }
 
     if ip_forward_previo == "0" || ip_forward_previo == "1" {
         if !sysctl_set_ip_forward(&ip_forward_previo) {
@@ -5241,11 +5461,14 @@ fn desactivar_ethernet() -> bool {
             return false;
         }
         println!("Reenvio IPv4 restaurado a: {}", ip_forward_previo);
-    } else if Path::new(ETHERNET_STATE).is_file() {
-        println!("Estado ip_forward invalido; no se modifico el valor actual.");
+    }
+    if !restauracion_ok {
+        println!("Se conserva el estado Ethernet para recuperacion manual.");
         return false;
     }
-    let _ = fs::remove_file(ETHERNET_STATE);
+    if estado.is_some() {
+        let _ = fs::remove_file(ETHERNET_STATE);
+    }
     true
 }
 
@@ -5255,16 +5478,10 @@ fn estado_ethernet() {
     let eth_addr = ethernet_address();
     let eth_dhcp = ethernet_dhcp_range();
     println!("========== ETHERNET COMPARTIDO ==========");
-    if ethernet_activo() {
-        println!("Estado: ACTIVADO");
-        if ethernet_en_interfaz_correcta() {
-            println!("Interfaz activa: {}", eth);
-        } else {
-            println!("ADVERTENCIA: perfil activo en una interfaz inesperada.");
-        }
-    } else {
-        println!("Estado: DESACTIVADO");
-    }
+    let insp = inspeccion_perfil_ethernet();
+    let (_, prop_txt) = diagnostico_perfil_texto(RolPerfilNm::Ethernet, &insp);
+    println!("Propiedad del perfil: {}", prop_txt);
+    println!("Conexion: {}", diagnostico_conexion_texto(&ethernet_activo_resultado()));
     println!("Perfil: {}", conn);
     println!("Interfaz configurada: {}", eth);
     println!("IP esperada: {}", eth_addr);
@@ -7103,27 +7320,10 @@ fn run_doctor() -> i32 {
         ethernet_dhcp_range()
     );
     if command_exists("nmcli") {
-        let conn_eth = ethernet_conn();
-        if ok_cmd("nmcli", &["connection", "show", conn_eth.as_str()]) {
-            match check_perfil_ethernet() {
-                Ok(()) => println!("    Perfil: existe y pasa validacion (shared, IPv6 desactivado, never-default)"),
-                Err(e) => println!("    Perfil: existe pero requiere revision: {}", e),
-            }
-        } else {
-            println!("    Perfil: no existe (se puede crear/reparar antes de activar Ethernet)");
-        }
-        if ethernet_activo() {
-            if ethernet_en_interfaz_correcta() {
-                println!(
-                    "    Conexion activa: si (perfil Ethernet activo en {})",
-                    eth
-                );
-            } else {
-                println!("    Conexion activa: perfil activo en otra interfaz");
-            }
-        } else {
-            println!("    Conexion activa: no");
-        }
+        let insp_e = inspeccion_perfil_ethernet();
+        let (_, txt_e) = diagnostico_perfil_texto(RolPerfilNm::Ethernet, &insp_e);
+        println!("    Perfil: {}", txt_e);
+        println!("    Conexion: {}", diagnostico_conexion_texto(&ethernet_activo_resultado()));
     }
     if !eth_existe {
         println!(
@@ -7158,26 +7358,10 @@ fn run_doctor() -> i32 {
         ipv4_sin_prefijo(&hot_gw)
     );
     if command_exists("nmcli") {
-        let conn_hot = hotspot_conn();
-        if ok_cmd("nmcli", &["connection", "show", conn_hot.as_str()]) {
-            match check_perfil_hotspot() {
-                Ok(()) => {
-                    println!("    Perfil: existe y pasa validacion (AP, shared, IPv6 desactivado)")
-                }
-                Err(e) => println!("    Perfil: existe pero requiere revision: {}", e),
-            }
-        } else {
-            println!("    Perfil: no existe (se puede crear/reparar antes de activar hotspot)");
-        }
-        if hotspot_activo() {
-            if hotspot_en_interfaz_correcta() {
-                println!("    Conexion activa: si (perfil hotspot activo en {})", hot);
-            } else {
-                println!("    Conexion activa: perfil activo en otra interfaz");
-            }
-        } else {
-            println!("    Conexion activa: no");
-        }
+        let insp_h = inspeccion_perfil_hotspot();
+        let (_, txt_h) = diagnostico_perfil_texto(RolPerfilNm::Hotspot, &insp_h);
+        println!("    Perfil: {}", txt_h);
+        println!("    Conexion: {}", diagnostico_conexion_texto(&hotspot_activo_resultado()));
     }
     if !hot_existe {
         println!(
@@ -7396,66 +7580,22 @@ fn run_doctor() -> i32 {
     }
     if command_exists("nmcli") {
         let conn_eth = ethernet_conn();
-        if ok_cmd("nmcli", &["connection", "show", conn_eth.as_str()]) {
-            let method = nmcli_get(&conn_eth, "ipv4.method");
-            if method == "shared" {
-                println!(
-                    "    [OK] Perfil Ethernet '{}': ipv4.method=shared (NetworkManager presta DHCP y DNS con dnsmasq al activarlo)",
-                    conn_eth
-                );
-            } else {
-                println!(
-                    "    [AVISO] Perfil Ethernet '{}': ipv4.method='{}' (se esperaba shared); revisar con reparacion de perfil",
-                    conn_eth, method
-                );
-                push_unico(
-                    &mut advertencias,
-                    format!("Perfil Ethernet '{}' no usa ipv4.method=shared", conn_eth),
-                );
-            }
+        let insp_e = inspeccion_perfil_ethernet();
+        let (_, txt_e) = diagnostico_perfil_texto(RolPerfilNm::Ethernet, &insp_e);
+        if matches!(&insp_e, InspeccionPerfilNm::Propio(_, obs) if perfil_ethernet_validado(obs).is_ok()) {
+            println!("    [OK] Perfil Ethernet '{}': ipv4.method=shared (UUID verificado)", conn_eth);
         } else {
-            println!(
-                "    [AVISO] Perfil Ethernet '{}': no existe (crear/reparar antes de activar; no critico si no se usa)",
-                conn_eth
-            );
-            push_unico(
-                &mut advertencias,
-                format!(
-                    "Perfil Ethernet '{}' no existe (no critico si no se usa)",
-                    conn_eth
-                ),
-            );
+            println!("    [AVISO] Perfil Ethernet '{}': {}", conn_eth, txt_e);
+            push_unico(&mut advertencias, format!("Perfil Ethernet '{}': {}", conn_eth, txt_e));
         }
         let conn_hot = hotspot_conn();
-        if ok_cmd("nmcli", &["connection", "show", conn_hot.as_str()]) {
-            let method = nmcli_get(&conn_hot, "ipv4.method");
-            if method == "shared" {
-                println!(
-                    "    [OK] Perfil hotspot '{}': ipv4.method=shared (NetworkManager presta DHCP y DNS con dnsmasq al activarlo)",
-                    conn_hot
-                );
-            } else {
-                println!(
-                    "    [AVISO] Perfil hotspot '{}': ipv4.method='{}' (se esperaba shared); revisar con reparacion de perfil",
-                    conn_hot, method
-                );
-                push_unico(
-                    &mut advertencias,
-                    format!("Perfil hotspot '{}' no usa ipv4.method=shared", conn_hot),
-                );
-            }
+        let insp_h = inspeccion_perfil_hotspot();
+        let (_, txt_h) = diagnostico_perfil_texto(RolPerfilNm::Hotspot, &insp_h);
+        if matches!(&insp_h, InspeccionPerfilNm::Propio(_, obs) if perfil_hotspot_validado(obs).is_ok()) {
+            println!("    [OK] Perfil hotspot '{}': ipv4.method=shared (UUID verificado)", conn_hot);
         } else {
-            println!(
-                "    [AVISO] Perfil hotspot '{}': no existe (crear/reparar antes de activar; no critico si no se usa)",
-                conn_hot
-            );
-            push_unico(
-                &mut advertencias,
-                format!(
-                    "Perfil hotspot '{}' no existe (no critico si no se usa)",
-                    conn_hot
-                ),
-            );
+            println!("    [AVISO] Perfil hotspot '{}': {}", conn_hot, txt_h);
+            push_unico(&mut advertencias, format!("Perfil hotspot '{}': {}", conn_hot, txt_h));
         }
     }
     if ethernet_activo() {
@@ -13007,6 +13147,54 @@ basura=1
         assert!(!bloque.contains("confirmar_deriva: true"));
         assert!(!bloque.contains("reparar_hotspot_interactivo"));
         assert!(!bloque.contains("reparar_ethernet_interactivo"));
+    }
+
+
+    #[test]
+    fn estado_ethernet_versionado_y_legacy_conservan_compatibilidad() {
+        let est = EstadoEthernetRuntime {
+            ip_forward: "0".into(),
+            prev_uuid: Some("11111111-1111-1111-1111-111111111111".into()),
+            prev_tipo: "ethernet".into(),
+            prev_iface: "eth0".into(),
+            prev_nombre_legacy: None,
+        };
+        let txt = serializar_estado_ethernet(&est);
+        assert!(txt.contains("version=2"));
+        assert_eq!(parse_estado_ethernet(&txt).unwrap(), est);
+        let sin_prev = EstadoEthernetRuntime {
+            ip_forward: "1".into(),
+            prev_uuid: None,
+            prev_tipo: String::new(),
+            prev_iface: "eth0".into(),
+            prev_nombre_legacy: None,
+        };
+        let txt2 = serializar_estado_ethernet(&sin_prev);
+        assert_eq!(parse_estado_ethernet(&txt2).unwrap(), sin_prev);
+
+        // Formato legacy de dos lineas con nombre: se conserva como legacy, no como UUID.
+        let legacy = parse_estado_ethernet("0\nMiConexion\n").unwrap();
+        assert_eq!(legacy.ip_forward, "0");
+        assert!(legacy.prev_uuid.is_none());
+        assert_eq!(legacy.prev_nombre_legacy.as_deref(), Some("MiConexion"));
+        assert!(parse_estado_ethernet("2\nMiConexion\n").is_err());
+        assert!(parse_estado_ethernet("basura\nMiConexion\n").is_err());
+        assert!(parse_estado_ethernet("0\n").is_err());
+        assert!(parse_estado_ethernet("version=2\nip_forward=0\nprev_uuid=no-uuid\nprev_type=ethernet\nprev_iface=eth0\n").is_err());
+        assert!(parse_estado_ethernet("version=2\nip_forward=0\nprev_uuid=-\nprev_type=\nprev_iface=\n").is_ok());
+        assert!(parse_estado_ethernet("version=3\nip_forward=0\nprev_uuid=-\nprev_type=\nprev_iface=\n").is_err());
+        assert!(parse_estado_ethernet("version=2\nip_forward=0\nprev_uuid=-\nprev_type=\nprev_iface=\nextra=1\n").is_err());
+    }
+
+    #[test]
+    fn auditoria_nmcli_critico_solo_usa_adaptador_uuid() {
+        let main_src = include_str!("main.rs");
+        let sin_tests = main_src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(sin_tests.matches("Command::new(\"nmcli\")").count(), 1);
+        assert!(!sin_tests.contains("nmcli_device_connection"));
+        assert!(!sin_tests.contains("nmcli_active_connections"));
+        assert!(!sin_tests.contains("\"connection\", \"up\", conn"));
+        assert!(!sin_tests.contains("\"connection\", \"down\", &ethernet_conn()"));
     }
 
 }
