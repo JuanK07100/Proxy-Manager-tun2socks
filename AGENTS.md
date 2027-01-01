@@ -166,14 +166,15 @@ Los pasos pueden cambiar durante una refactorización únicamente si se demuestr
 ### 4.3. Orden de desactivación
 
 - Detener primero los modos de compartición.
-- Retirar las rutas del túnel.
-- Restaurar DNS y configuración anterior.
-- Detener tun2socks verificando la identidad del proceso.
-- Retirar recursos TUN y rutas propias.
-- Eliminar archivos de estado correspondientes.
-- Retirar el kill switch al final, únicamente cuando la restauración sea segura.
+- En desactivación explícita, ejecutar el preflight de propiedad nftables; una tabla ajena o indeterminada impide modificar recursos.
+- Detener tun2socks verificando la identidad del proceso y limpiar el YAML asociado solo tras confirmar su terminación.
+- Limpiar y verificar las rutas propias del túnel y, si existe, la ruta `/32` del servidor SOCKS5.
+- Restaurar y verificar el DNS administrado por la aplicación en el enlace TUN.
+- Retirar el recurso TUN propio y verificar su ausencia posterior.
+- Retirar el kill switch únicamente después de confirmar la limpieza de red (solo en desactivación explícita); la recuperación residual nunca lo retira.
+- Eliminar `PIDFILE` y `STATE` únicamente cuando todos los recursos y, en desactivación explícita, la protección han sido confirmados como limpios.
 
-Si no se puede restaurar la red, conservar la protección y ofrecer recuperación explícita.
+Si no se puede confirmar la limpieza o la restauración, conservar la protección, conservar `PIDFILE`/`STATE` para reintentar e informar de los recursos pendientes. La ausencia de un recurso se considera limpieza satisfecha; los fallos e indeterminaciones nunca se convierten en éxito.
 
 ### 4.4. Rollback
 

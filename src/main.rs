@@ -1698,21 +1698,6 @@ fn quitar_killswitch_con<N: NftBackend>(
     }
 }
 
-fn quitar_killswitch() -> bool {
-    match quitar_killswitch_con(
-        &NftReal,
-        &killswitch_table(),
-        Path::new(NFT_OWNER_DIR),
-        UID_ROOT,
-    ) {
-        Ok(()) => true,
-        Err(e) => {
-            println!("{}", e);
-            false
-        }
-    }
-}
-
 fn instalar_killswitch_con<N, FId, FTok>(
     nft: &N,
     spec: &KillswitchSpec,
@@ -2591,18 +2576,669 @@ fn configurar_dns_tunel(udp_supported: bool) -> bool {
     evaluar_estado_resolved(&status).dns_configurado
 }
 
-fn restaurar_dns() {
-    if command_exists("resolvectl")
-        && ok_cmd("systemctl", &["is-active", "--quiet", "systemd-resolved"])
-    {
-        let tun_dev = tun();
-        let _ = ok_cmd("resolvectl", &["dnsovertls", tun_dev.as_str(), "no"]);
-        let _ = Command::new("resolvectl")
-            .args(["revert", tun_dev.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FamiliaRuta {
+    V4,
+    V6,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RutaAdministrada {
+    DefaultTun {
+        familia: FamiliaRuta,
+        dev: String,
+        metric: String,
+    },
+    ServidorProxy {
+        ip: String,
+        via: Option<String>,
+        dev: String,
+    },
+}
+
+impl RutaAdministrada {
+    fn descripcion(&self) -> String {
+        match self {
+            RutaAdministrada::DefaultTun {
+                familia,
+                dev,
+                metric,
+            } => format!(
+                "ruta default {} dev {} metric {}",
+                match familia {
+                    FamiliaRuta::V4 => "IPv4",
+                    FamiliaRuta::V6 => "IPv6",
+                },
+                dev,
+                metric
+            ),
+            RutaAdministrada::ServidorProxy { ip, via, dev } => match via {
+                Some(gw) => format!("ruta {}/32 via {} dev {}", ip, gw, dev),
+                None => format!("ruta {}/32 dev {}", ip, dev),
+            },
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Presencia {
+    Presente,
+    Ausente,
+    Indeterminada(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstadoDns {
+    Aplicada,
+    Ausente,
+    Indeterminada(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstadoRecurso {
+    Ausente,
+    Limpiado,
+    Fallo(String),
+    Indeterminado(String),
+}
+
+impl EstadoRecurso {
+    fn es_satisfactorio(&self) -> bool {
+        matches!(self, EstadoRecurso::Ausente | EstadoRecurso::Limpiado)
+    }
+}
+
+trait LimpiezaSistema {
+    fn consultar_ruta(&self, ruta: &RutaAdministrada) -> Presencia;
+    fn eliminar_ruta(&self, ruta: &RutaAdministrada) -> Result<(), String>;
+    fn consultar_tun(&self, dev: &str) -> Presencia;
+    fn eliminar_tun(&self, dev: &str) -> Result<(), String>;
+    fn consultar_dns(&self, dev: &str) -> EstadoDns;
+    fn desactivar_dot_dns(&self, dev: &str) -> Result<(), String>;
+    fn revertir_dns(&self, dev: &str) -> Result<(), String>;
+}
+
+fn valor_opcion_ruta<'a>(tokens: &'a [&str], clave: &str) -> Option<&'a str> {
+    tokens
+        .windows(2)
+        .find_map(|w| if w[0] == clave { Some(w[1]) } else { None })
+}
+
+fn linea_ruta_coincide(linea: &str, ruta: &RutaAdministrada) -> bool {
+    let tokens: Vec<&str> = linea.split_whitespace().collect();
+    let first = match tokens.first() {
+        Some(v) => *v,
+        None => return false,
+    };
+    match ruta {
+        RutaAdministrada::DefaultTun { dev, metric, .. } => {
+            first == "default"
+                && valor_opcion_ruta(&tokens, "dev") == Some(dev.as_str())
+                && valor_opcion_ruta(&tokens, "metric") == Some(metric.as_str())
+        }
+        RutaAdministrada::ServidorProxy { ip, via, dev } => {
+            let destino = format!("{}/32", ip);
+            if first != ip.as_str() && first != destino.as_str() {
+                return false;
+            }
+            if valor_opcion_ruta(&tokens, "dev") != Some(dev.as_str()) {
+                return false;
+            }
+            match via {
+                Some(gw) => valor_opcion_ruta(&tokens, "via") == Some(gw.as_str()),
+                None => valor_opcion_ruta(&tokens, "via").is_none(),
+            }
+        }
+    }
+}
+
+fn ruta_presente_en_salida(salida: &str, ruta: &RutaAdministrada) -> bool {
+    salida.lines().any(|linea| linea_ruta_coincide(linea, ruta))
+}
+
+fn parsear_nombres_enlaces(salida: &str) -> Result<Vec<String>, String> {
+    let mut nombres = Vec::new();
+    for linea in salida.lines() {
+        if linea.trim().is_empty() {
+            continue;
+        }
+        let (_, resto) = linea
+            .split_once(':')
+            .ok_or_else(|| format!("linea de enlace inesperada: '{}'", linea))?;
+        let nombre = resto
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("");
+        if nombre.is_empty() {
+            return Err(format!("linea de enlace sin nombre: '{}'", linea));
+        }
+        nombres.push(nombre.to_string());
+    }
+    Ok(nombres)
+}
+
+fn salida_dns_indica_config_app(salida: &str) -> bool {
+    let servidores_app = salida.contains("1.1.1.1") && salida.contains("8.8.8.8");
+    let dominio_app = salida.lines().any(|linea| {
+        let t = linea.trim_start();
+        t.starts_with("DNS Domain:") && t.contains("~.")
+    });
+    let dot_app = salida.contains("+DNSOverTLS");
+    servidores_app || dominio_app || dot_app
+}
+
+fn stderr_resumido(o: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if stderr.is_empty() {
+        format!("codigo {:?}", o.status.code())
+    } else {
+        stderr
+    }
+}
+
+fn ejecutar_ip(args: &[&str]) -> Result<(), String> {
+    let o = Command::new("ip")
+        .args(args)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar ip: {}", e))?;
+    if !o.status.success() {
+        return Err(format!(
+            "ip {} fallo: {}",
+            args.join(" "),
+            stderr_resumido(&o)
+        ));
+    }
+    Ok(())
+}
+
+fn ejecutar_resolvectl(args: &[&str]) -> Result<(), String> {
+    let o = Command::new("resolvectl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar resolvectl: {}", e))?;
+    if !o.status.success() {
+        return Err(format!(
+            "resolvectl {} fallo: {}",
+            args.join(" "),
+            stderr_resumido(&o)
+        ));
+    }
+    Ok(())
+}
+
+struct LimpiezaReal;
+
+impl LimpiezaSistema for LimpiezaReal {
+    fn consultar_ruta(&self, ruta: &RutaAdministrada) -> Presencia {
+        let familia = match ruta {
+            RutaAdministrada::DefaultTun {
+                familia: FamiliaRuta::V6,
+                ..
+            } => "-6",
+            _ => "-4",
+        };
+        match ip_output(&[familia, "route", "show"]) {
+            Ok(salida) => {
+                if ruta_presente_en_salida(&salida, ruta) {
+                    Presencia::Presente
+                } else {
+                    Presencia::Ausente
+                }
+            }
+            Err(e) => Presencia::Indeterminada(format!(
+                "no se pudo consultar {}: {}",
+                ruta.descripcion(),
+                e
+            )),
+        }
+    }
+
+    fn eliminar_ruta(&self, ruta: &RutaAdministrada) -> Result<(), String> {
+        match ruta {
+            RutaAdministrada::DefaultTun {
+                familia,
+                dev,
+                metric,
+            } => {
+                let familia_arg = match familia {
+                    FamiliaRuta::V4 => "-4",
+                    FamiliaRuta::V6 => "-6",
+                };
+                ejecutar_ip(&[
+                    familia_arg,
+                    "route",
+                    "del",
+                    "default",
+                    "dev",
+                    dev.as_str(),
+                    "metric",
+                    metric.as_str(),
+                ])
+            }
+            RutaAdministrada::ServidorProxy { ip, via, dev } => {
+                let destino = format!("{}/32", ip);
+                let mut args: Vec<&str> = vec!["-4", "route", "del", &destino];
+                if let Some(gw) = via {
+                    args.push("via");
+                    args.push(gw.as_str());
+                }
+                args.push("dev");
+                args.push(dev.as_str());
+                ejecutar_ip(&args)
+            }
+        }
+    }
+
+    fn consultar_tun(&self, dev: &str) -> Presencia {
+        let o = match Command::new("ip").args(["-o", "link", "show"]).output() {
+            Ok(o) => o,
+            Err(e) => {
+                return Presencia::Indeterminada(format!(
+                    "no se pudo ejecutar ip -o link show: {}",
+                    e
+                ))
+            }
+        };
+        if !o.status.success() {
+            return Presencia::Indeterminada(format!(
+                "ip -o link show fallo: {}",
+                stderr_resumido(&o)
+            ));
+        }
+        match parsear_nombres_enlaces(&out_text(o)) {
+            Ok(nombres) => {
+                if nombres.iter().any(|n| n == dev) {
+                    Presencia::Presente
+                } else {
+                    Presencia::Ausente
+                }
+            }
+            Err(e) => Presencia::Indeterminada(e),
+        }
+    }
+
+    fn eliminar_tun(&self, dev: &str) -> Result<(), String> {
+        ejecutar_ip(&["link", "del", dev])
+    }
+
+    fn consultar_dns(&self, dev: &str) -> EstadoDns {
+        if !command_exists("resolvectl") {
+            return EstadoDns::Indeterminada(
+                "resolvectl no disponible; no se puede verificar el DNS del tunel".to_string(),
+            );
+        }
+        let resolved = match Command::new("systemctl")
+            .args(["is-active", "--quiet", "systemd-resolved"])
+            .output()
+        {
+            Ok(o) if o.status.success() => true,
+            Ok(_) => false,
+            Err(e) => {
+                return EstadoDns::Indeterminada(format!(
+                    "no se pudo comprobar systemd-resolved: {}",
+                    e
+                ))
+            }
+        };
+        if !resolved {
+            return EstadoDns::Ausente;
+        }
+        let o = match Command::new("resolvectl").args(["status", dev]).output() {
+            Ok(o) => o,
+            Err(e) => {
+                return EstadoDns::Indeterminada(format!(
+                    "no se pudo ejecutar resolvectl status {}: {}",
+                    dev, e
+                ))
+            }
+        };
+        if !o.status.success() {
+            return EstadoDns::Indeterminada(format!(
+                "resolvectl status {} fallo: {}",
+                dev,
+                stderr_resumido(&o)
+            ));
+        }
+        let salida = String::from_utf8_lossy(&o.stdout);
+        if salida_dns_indica_config_app(&salida) {
+            EstadoDns::Aplicada
+        } else {
+            EstadoDns::Ausente
+        }
+    }
+
+    fn desactivar_dot_dns(&self, dev: &str) -> Result<(), String> {
+        ejecutar_resolvectl(&["dnsovertls", dev, "no"])
+    }
+
+    fn revertir_dns(&self, dev: &str) -> Result<(), String> {
+        ejecutar_resolvectl(&["revert", dev])
+    }
+}
+
+fn sufijo_error_operacion(resultado: &Result<(), String>) -> String {
+    match resultado {
+        Ok(()) => String::new(),
+        Err(e) => format!(" ({})", e),
+    }
+}
+
+fn limpiar_ruta_con<S: LimpiezaSistema>(sistema: &S, ruta: &RutaAdministrada) -> EstadoRecurso {
+    let descripcion = ruta.descripcion();
+    match sistema.consultar_ruta(ruta) {
+        Presencia::Ausente => EstadoRecurso::Ausente,
+        Presencia::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+            "{}: no se pudo consultar su estado: {}",
+            descripcion, motivo
+        )),
+        Presencia::Presente => {
+            let eliminacion = sistema.eliminar_ruta(ruta);
+            match sistema.consultar_ruta(ruta) {
+                Presencia::Ausente => EstadoRecurso::Limpiado,
+                Presencia::Presente => EstadoRecurso::Fallo(format!(
+                    "{} sigue presente tras intentar eliminarla{}",
+                    descripcion,
+                    sufijo_error_operacion(&eliminacion)
+                )),
+                Presencia::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+                    "{}: no se pudo verificar su ausencia posterior: {}",
+                    descripcion, motivo
+                )),
+            }
+        }
+    }
+}
+
+fn limpiar_tun_desde_estado_con<S: LimpiezaSistema>(
+    sistema: &S,
+    dev: &str,
+    estado_inicial: Presencia,
+) -> EstadoRecurso {
+    match estado_inicial {
+        Presencia::Ausente => EstadoRecurso::Ausente,
+        Presencia::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+            "interfaz TUN {}: no se pudo consultar su estado: {}",
+            dev, motivo
+        )),
+        Presencia::Presente => {
+            let eliminacion = sistema.eliminar_tun(dev);
+            match sistema.consultar_tun(dev) {
+                Presencia::Ausente => EstadoRecurso::Limpiado,
+                Presencia::Presente => EstadoRecurso::Fallo(format!(
+                    "interfaz TUN {} sigue presente tras intentar eliminarla{}",
+                    dev,
+                    sufijo_error_operacion(&eliminacion)
+                )),
+                Presencia::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+                    "interfaz TUN {}: no se pudo verificar su ausencia posterior: {}",
+                    dev, motivo
+                )),
+            }
+        }
+    }
+}
+
+fn limpiar_dns_con<S: LimpiezaSistema>(sistema: &S, dev: &str) -> EstadoRecurso {
+    match sistema.consultar_dns(dev) {
+        EstadoDns::Ausente => EstadoRecurso::Ausente,
+        EstadoDns::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+            "DNS de {}: no se pudo verificar su estado: {}",
+            dev, motivo
+        )),
+        EstadoDns::Aplicada => {
+            let dot = sistema.desactivar_dot_dns(dev);
+            let revert = sistema.revertir_dns(dev);
+            match sistema.consultar_dns(dev) {
+                EstadoDns::Ausente => EstadoRecurso::Limpiado,
+                EstadoDns::Aplicada => EstadoRecurso::Fallo(format!(
+                    "DNS de {} sigue configurado por la aplicacion tras intentar restaurarlo (dnsovertls{}) (revert{})",
+                    dev,
+                    sufijo_error_operacion(&dot),
+                    sufijo_error_operacion(&revert)
+                )),
+                EstadoDns::Indeterminada(motivo) => EstadoRecurso::Indeterminado(format!(
+                    "DNS de {}: no se pudo verificar la restauracion posterior: {}",
+                    dev, motivo
+                )),
+            }
+        }
+    }
+}
+
+fn eliminar_archivo_estado(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("no se pudo eliminar {}: {}", path.display(), e)),
+    }
+}
+
+fn acumular_fallo_limpieza(fallos: &mut Vec<String>, nombre: &str, resultado: &EstadoRecurso) {
+    match resultado {
+        EstadoRecurso::Ausente | EstadoRecurso::Limpiado => {}
+        EstadoRecurso::Fallo(motivo) => fallos.push(format!("{}: {}", nombre, motivo)),
+        EstadoRecurso::Indeterminado(motivo) => {
+            fallos.push(format!("{} (indeterminado): {}", nombre, motivo))
+        }
+    }
+}
+
+struct DatosLimpieza<'a> {
+    state: &'a Path,
+    pidfile: &'a Path,
+    tun_dev: &'a str,
+    route_metric: &'a str,
+    tabla_nft: &'a str,
+    nft_dir: &'a Path,
+    uid_nft: u32,
+}
+
+/// Limpieza verificable e idempotente. El orden es:
+/// proceso -> YAML -> rutas -> DNS -> TUN -> proteccion (si explicita) -> archivos.
+/// Cualquier fallo o estado indeterminado conserva PIDFILE/STATE y, en modo
+/// explicito, impide retirar el kill switch.
+fn limpiar_sesion_proxy_con<S, N, P, Y>(
+    retirar_proteccion: bool,
+    datos: &DatosLimpieza,
+    sistema: &S,
+    nft: &N,
+    preparar_proceso: P,
+    limpiar_yaml: Y,
+) -> bool
+where
+    S: LimpiezaSistema,
+    N: NftBackend,
+    P: FnOnce() -> Result<Option<String>, String>,
+    Y: FnOnce(&str) -> bool,
+{
+    if retirar_proteccion {
+        match preflight_retirada_killswitch_con(datos.tabla_nft, datos.nft_dir, datos.uid_nft, nft)
+        {
+            Ok(PropiedadTabla::Propia(_)) | Ok(PropiedadTabla::Ausente { .. }) => {}
+            Ok(PropiedadTabla::Ajena { motivo }) => {
+                println!(
+                    "la tabla inet {} existe pero no es propiedad verificable de Proxy Manager ({}); no se modifica nada",
+                    datos.tabla_nft, motivo
+                );
+                return false;
+            }
+            Err(e) => {
+                println!(
+                    "Preflight de propiedad nftables fallido (desactivar proxy); no se modifica nada: {}",
+                    e
+                );
+                return false;
+            }
+        }
+    }
+
+    let yaml_config = match preparar_proceso() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            println!("No se completa la limpieza; se conservan estado, YAML, tun y proteccion.");
+            return false;
+        }
+    };
+    if let Some(nombre) = yaml_config {
+        if !limpiar_yaml(&nombre) {
+            println!(
+                "No se pudo eliminar el YAML {}; se conservan estado y proteccion para reintentar.",
+                nombre
+            );
+            return false;
+        }
+    }
+
+    let state_existe = datos.state.is_file();
+    let pid_existe = datos.pidfile.is_file();
+    if !state_existe && !pid_existe {
+        if retirar_proteccion {
+            match quitar_killswitch_con(nft, datos.tabla_nft, datos.nft_dir, datos.uid_nft) {
+                Ok(()) => {
+                    println!("El proxy ya esta desactivado.");
+                    return true;
+                }
+                Err(e) => {
+                    println!("No se pudo retirar la proteccion residual: {}", e);
+                    return false;
+                }
+            }
+        } else {
+            println!(
+                "No hay sesion tun2socks activa; se conserva la proteccion nftables existente."
+            );
+            return true;
+        }
+    }
+
+    let mut fallos: Vec<String> = Vec::new();
+    let mut ruta_proxy: Option<RutaAdministrada> = None;
+
+    if state_existe {
+        let estado = fs::read_to_string(datos.state)
+            .map_err(|e| format!("no se pudo leer STATE: {}", e))
+            .and_then(|texto| {
+                parse_proxy_state(&texto).ok_or_else(|| "STATE ilegible o corrupto".to_string())
+            });
+        match estado {
+            Err(e) => {
+                fallos.push(format!(
+                    "STATE: {}; se conserva para recuperacion manual",
+                    e
+                ));
+            }
+            Ok(st) => match validar_estado_proxy(&st, datos.tun_dev) {
+                Err(e) => fallos.push(format!("STATE invalido: {}", e)),
+                Ok(()) => {
+                    if st.route_added != "0" && st.route_added != "1" {
+                        fallos.push(format!("STATE: route_added invalido '{}'", st.route_added));
+                    } else if st.route_added == "1" {
+                        if !st.upstream_gw.is_empty() && !validar_ip(&st.upstream_gw) {
+                            fallos.push(format!("STATE: gateway invalido '{}'", st.upstream_gw));
+                        } else {
+                            ruta_proxy = Some(RutaAdministrada::ServidorProxy {
+                                ip: st.ip.clone(),
+                                via: if st.upstream_gw.is_empty() {
+                                    None
+                                } else {
+                                    Some(st.upstream_gw.clone())
+                                },
+                                dev: st.upstream_iface.clone(),
+                            });
+                        }
+                    }
+                }
+            },
+        }
+    } else {
+        fallos.push(
+            "STATE ausente con PIDFILE presente; no se puede verificar la ruta /32 al proxy"
+                .to_string(),
+        );
+    }
+
+    let mut rutas = vec![
+        RutaAdministrada::DefaultTun {
+            familia: FamiliaRuta::V4,
+            dev: datos.tun_dev.to_string(),
+            metric: datos.route_metric.to_string(),
+        },
+        RutaAdministrada::DefaultTun {
+            familia: FamiliaRuta::V6,
+            dev: datos.tun_dev.to_string(),
+            metric: datos.route_metric.to_string(),
+        },
+    ];
+    if let Some(ruta) = ruta_proxy {
+        rutas.push(ruta);
+    }
+    for ruta in &rutas {
+        let resultado = limpiar_ruta_con(sistema, ruta);
+        acumular_fallo_limpieza(&mut fallos, &ruta.descripcion(), &resultado);
+    }
+
+    let tun_inicial = sistema.consultar_tun(datos.tun_dev);
+    let dns_resultado = match &tun_inicial {
+        Presencia::Ausente => EstadoRecurso::Ausente,
+        _ => limpiar_dns_con(sistema, datos.tun_dev),
+    };
+    acumular_fallo_limpieza(&mut fallos, "DNS", &dns_resultado);
+
+    let tun_resultado =
+        if matches!(tun_inicial, Presencia::Presente) && !dns_resultado.es_satisfactorio() {
+            println!(
+                "No se elimina la interfaz TUN {} hasta confirmar la restauracion DNS.",
+                datos.tun_dev
+            );
+            EstadoRecurso::Fallo(format!(
+                "interfaz TUN {} no eliminada porque el DNS no se restauro",
+                datos.tun_dev
+            ))
+        } else {
+            limpiar_tun_desde_estado_con(sistema, datos.tun_dev, tun_inicial)
+        };
+    acumular_fallo_limpieza(&mut fallos, "interfaz TUN", &tun_resultado);
+
+    if !fallos.is_empty() {
+        for fallo in &fallos {
+            println!("Recurso pendiente de limpieza: {}", fallo);
+        }
+        println!("Limpieza incompleta; se conservan PIDFILE y STATE para reintentar.");
+        return false;
+    }
+
+    if retirar_proteccion {
+        if let Err(e) = quitar_killswitch_con(nft, datos.tabla_nft, datos.nft_dir, datos.uid_nft) {
+            println!("No se pudo retirar el kill switch: {}", e);
+            println!("Se conservan PIDFILE y STATE para reintentar.");
+            return false;
+        }
+    }
+
+    if let Err(e) = eliminar_archivo_estado(datos.pidfile) {
+        println!("No se pudo eliminar PIDFILE: {}", e);
+        println!("Se conserva STATE para reintentar la limpieza.");
+        return false;
+    }
+    if let Err(e) = eliminar_archivo_estado(datos.state) {
+        println!("No se pudo eliminar STATE: {}", e);
+        println!("Los recursos de red estan limpios; se reintentara la retirada de archivos.");
+        return false;
+    }
+
+    if retirar_proteccion {
+        println!("Proxy DESACTIVADO.");
+        println!("DNS restaurado o ya ausente; tunel y rutas retirados.");
+        println!("Conexion normal restaurada; kill switch desactivado por solicitud.");
+    } else {
+        println!("Sesion residual limpiada; se conserva el kill switch existente.");
+    }
+    true
 }
 
 // ------------------------- Proxy tun2socks -------------------------
@@ -2684,15 +3320,30 @@ fn abortar_activacion_sin_pidfile(
                 );
                 return false;
             }
-            if !limpiar_yaml_si_libre(cfg, yaml_nombre) {
-                println!(
-                    "No se pudo eliminar el YAML {}; se conservan el estado y los recursos.",
-                    yaml_nombre
-                );
+            if !detener_comparticion_para_limpieza() {
                 return false;
             }
-            let _ = fs::remove_file(PIDFILE);
-            abortar_activacion_tras_preflight(cfg, retirar_proteccion);
+            let tun_dev = tun();
+            let route_metric = metric().to_string();
+            let tabla_nft = killswitch_table();
+            let datos = DatosLimpieza {
+                state: Path::new(STATE),
+                pidfile: Path::new(PIDFILE),
+                tun_dev: &tun_dev,
+                route_metric: &route_metric,
+                tabla_nft: &tabla_nft,
+                nft_dir: Path::new(NFT_OWNER_DIR),
+                uid_nft: UID_ROOT,
+            };
+            let yaml_nombre = yaml_nombre.to_string();
+            let _ = limpiar_sesion_proxy_con(
+                retirar_proteccion,
+                &datos,
+                &LimpiezaReal,
+                &NftReal,
+                || Ok(Some(yaml_nombre)),
+                |nombre| limpiar_yaml_si_libre(cfg, nombre),
+            );
             false
         },
     )
@@ -3283,16 +3934,6 @@ fn preparar_desactivacion_en<F: FuenteProcesos>(
     }
 }
 
-fn preparar_desactivacion(cfg: &Config) -> Result<Option<String>, String> {
-    preparar_desactivacion_en(
-        cfg,
-        Path::new(PIDFILE),
-        Path::new(RUNTIME_DIR),
-        &tun(),
-        &ProcFs,
-    )
-}
-
 fn desactivar_proxy(cfg: &mut Config) -> bool {
     ejecutar_si_preflight_ok(
         "desactivar proxy",
@@ -3305,14 +3946,7 @@ fn desactivar_proxy_tras_preflight(cfg: &mut Config) -> bool {
     limpiar_sesion_proxy(cfg, true)
 }
 
-/// Limpia una sesion residual o completa una desactivacion explicita.
-/// Con `retirar_proteccion == false` nunca llama a quitar_killswitch: conserva
-/// la tabla nftables existente mientras se reconstruye la sesion.
-fn limpiar_sesion_proxy(cfg: &Config, retirar_proteccion: bool) -> bool {
-    let tun_dev = tun();
-    let route_metric = metric().to_string();
-    // Primero se detienen ambos modos de comparticion; el kill switch permanece
-    // instalado hasta retirar el tunel y sus rutas.
+fn detener_comparticion_para_limpieza() -> bool {
     if hotspot_activo() || Path::new(HOTSPOT_STATE).is_file() {
         if !desactivar_hotspot() {
             println!("No se continua: el hotspot no pudo apagarse/restaurarse con seguridad.");
@@ -3327,137 +3961,44 @@ fn limpiar_sesion_proxy(cfg: &Config, retirar_proteccion: bool) -> bool {
             return false;
         }
     }
+    true
+}
 
-    let yaml_config = match preparar_desactivacion(cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            println!("{}", e);
-            println!("No se completa la limpieza; se conservan estado, YAML, tun y proteccion.");
-            return false;
-        }
-    };
-    if let Some(nombre) = yaml_config {
-        if !limpiar_yaml_si_libre(cfg, &nombre) {
-            println!(
-                "No se pudo eliminar el YAML {}; se conservan estado y proteccion para reintentar.",
-                nombre
-            );
-            return false;
-        }
-    }
-
-    if !Path::new(STATE).is_file() && !Path::new(PIDFILE).is_file() {
-        if retirar_proteccion {
-            match consultar_existencia_tabla(&killswitch_table()) {
-                ExistenciaTabla::Existe { .. } => {
-                    println!(
-                        "No hay sesion tun2socks, pero existe una tabla kill switch residual."
-                    );
-                    if !quitar_killswitch() {
-                        return false;
-                    }
-                }
-                ExistenciaTabla::Ausente => {
-                    println!("El proxy ya esta desactivado.");
-                }
-                ExistenciaTabla::Indeterminada { motivo } => {
-                    println!(
-                        "No se pudo determinar si existe una tabla kill switch residual: {}; no se modifica nada.",
-                        motivo
-                    );
-                    return false;
-                }
-            }
-        } else {
-            println!(
-                "No hay sesion tun2socks activa; se conserva la proteccion nftables existente."
-            );
-        }
-        return true;
-    }
-
-    let mut ip_guardada = String::new();
-    let mut iface = String::new();
-    let mut gw = String::new();
-    let mut ruta_agregada = "1".to_string();
-    if let Some(st) = proxy_state_read() {
-        ip_guardada = st.ip;
-        iface = st.upstream_iface;
-        gw = st.upstream_gw;
-        let _ = st.ipv6;
-        ruta_agregada = st.route_added;
-    } else if Path::new(STATE).is_file() {
-        println!("El archivo de estado esta incompleto; se hara limpieza conservadora.");
-    }
-
-    // El proceso ya se detuvo o se confirmo ausente; ahora se retiran ruta y DNS.
-    let _ = Command::new("ip")
-        .args([
-            "-4",
-            "route",
-            "del",
-            "default",
-            "dev",
-            tun_dev.as_str(),
-            "metric",
-        ])
-        .arg(&route_metric)
-        .status();
-    let _ = Command::new("ip")
-        .args([
-            "-6",
-            "route",
-            "del",
-            "default",
-            "dev",
-            tun_dev.as_str(),
-            "metric",
-        ])
-        .arg(&route_metric)
-        .status();
-    restaurar_dns();
-
-    if ruta_agregada == "1" && !ip_guardada.is_empty() {
-        if !gw.is_empty() && !iface.is_empty() {
-            let _ = Command::new("ip")
-                .args(["-4", "route", "del"])
-                .arg(format!("{}/32", ip_guardada))
-                .args(["via", &gw, "dev", &iface])
-                .status();
-        } else if !iface.is_empty() {
-            let _ = Command::new("ip")
-                .args(["-4", "route", "del"])
-                .arg(format!("{}/32", ip_guardada))
-                .args(["dev", &iface])
-                .status();
-        }
-    }
-
-    let _ = Command::new("ip")
-        .args(["link", "del", tun_dev.as_str()])
-        .status();
-    let _ = fs::remove_file(PIDFILE);
-    let _ = fs::remove_file(STATE);
-
-    if !retirar_proteccion {
-        println!("Sesion residual limpiada; se conserva el kill switch existente.");
-        return true;
-    }
-
-    // La red normal se restaura al final, retirando el guard tras la limpieza.
-    if !quitar_killswitch() {
-        println!("ATENCION: se conserva el kill switch porque no se pudo retirar.");
-        println!(
-            "La conectividad normal podria seguir bloqueada; revisa nft list table inet {}.",
-            killswitch_table()
-        );
+/// Limpia una sesion residual o completa una desactivacion explicita.
+/// Con `retirar_proteccion == false` nunca llama a quitar_killswitch: conserva
+/// la tabla nftables existente mientras se reconstruye la sesion.
+fn limpiar_sesion_proxy(cfg: &Config, retirar_proteccion: bool) -> bool {
+    if !detener_comparticion_para_limpieza() {
         return false;
     }
-
-    println!("Proxy DESACTIVADO.");
-    println!("DNS revertido (DoT restaurado); tunel y rutas retirados.");
-    println!("Conexion normal restaurada; kill switch desactivado por solicitud.");
-    true
+    let tun_dev = tun();
+    let route_metric = metric().to_string();
+    let tabla_nft = killswitch_table();
+    let datos = DatosLimpieza {
+        state: Path::new(STATE),
+        pidfile: Path::new(PIDFILE),
+        tun_dev: &tun_dev,
+        route_metric: &route_metric,
+        tabla_nft: &tabla_nft,
+        nft_dir: Path::new(NFT_OWNER_DIR),
+        uid_nft: UID_ROOT,
+    };
+    limpiar_sesion_proxy_con(
+        retirar_proteccion,
+        &datos,
+        &LimpiezaReal,
+        &NftReal,
+        || {
+            preparar_desactivacion_en(
+                cfg,
+                Path::new(PIDFILE),
+                Path::new(RUNTIME_DIR),
+                &tun_dev,
+                &ProcFs,
+            )
+        },
+        |nombre| limpiar_yaml_si_libre(cfg, nombre),
+    )
 }
 
 fn abortar_activacion_tras_preflight(cfg: &mut Config, retirar_proteccion: bool) -> bool {
@@ -10370,6 +10911,967 @@ mod tests {
         assert_eq!(mock.inner.lock().unwrap().delete_calls, 0);
         assert_eq!(mock.tabla("p51_proxy_guard"), Some(reglas));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn ruta_default_prueba(familia: FamiliaRuta) -> RutaAdministrada {
+        RutaAdministrada::DefaultTun {
+            familia,
+            dev: "tun0".to_string(),
+            metric: "1".to_string(),
+        }
+    }
+
+    fn ruta_proxy_prueba() -> RutaAdministrada {
+        RutaAdministrada::ServidorProxy {
+            ip: "203.0.113.5".to_string(),
+            via: Some("192.168.1.1".to_string()),
+            dev: "wwan0".to_string(),
+        }
+    }
+
+    fn etiqueta_ruta_prueba(ruta: &RutaAdministrada) -> String {
+        match ruta {
+            RutaAdministrada::DefaultTun {
+                familia,
+                dev,
+                metric,
+            } => format!(
+                "default-{}-{}:{}",
+                match familia {
+                    FamiliaRuta::V4 => "v4",
+                    FamiliaRuta::V6 => "v6",
+                },
+                dev,
+                metric
+            ),
+            RutaAdministrada::ServidorProxy { ip, via, dev } => match via {
+                Some(gw) => format!("proxy-{}:via={}:dev={}", ip, gw, dev),
+                None => format!("proxy-{}:dev={}", ip, dev),
+            },
+        }
+    }
+
+    fn buscar_ruta_mock(
+        rutas: &[(RutaAdministrada, Presencia)],
+        ruta: &RutaAdministrada,
+    ) -> Presencia {
+        rutas
+            .iter()
+            .find(|(r, _)| r == ruta)
+            .map(|(_, p)| p.clone())
+            .unwrap_or(Presencia::Ausente)
+    }
+
+    fn fijar_ruta_mock(
+        rutas: &mut Vec<(RutaAdministrada, Presencia)>,
+        ruta: &RutaAdministrada,
+        estado: Presencia,
+    ) {
+        if let Some((_, actual)) = rutas.iter_mut().find(|(r, _)| r == ruta) {
+            *actual = estado;
+        } else {
+            rutas.push((ruta.clone(), estado));
+        }
+    }
+
+    struct MockLimpiezaEstado {
+        rutas: Vec<(RutaAdministrada, Presencia)>,
+        tun: Vec<(String, Presencia)>,
+        dns: EstadoDns,
+        dns_once: Option<EstadoDns>,
+        eliminar_ruta_resultado: Result<(), String>,
+        eliminar_ruta_efecto: Option<Presencia>,
+        eliminar_ruta_por_ruta: Vec<(RutaAdministrada, Result<(), String>, Option<Presencia>)>,
+        eliminar_tun_resultado: Result<(), String>,
+        eliminar_tun_efecto: Option<Presencia>,
+        desactivar_dot_resultado: Result<(), String>,
+        revertir_dns_resultado: Result<(), String>,
+        revertir_dns_efecto: Option<EstadoDns>,
+        dns_post_revertir_once: Option<EstadoDns>,
+        llamadas: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct MockLimpieza {
+        inner: std::sync::Arc<std::sync::Mutex<MockLimpiezaEstado>>,
+    }
+
+    impl MockLimpieza {
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Arc::new(std::sync::Mutex::new(MockLimpiezaEstado {
+                    rutas: vec![
+                        (ruta_default_prueba(FamiliaRuta::V4), Presencia::Ausente),
+                        (ruta_default_prueba(FamiliaRuta::V6), Presencia::Ausente),
+                        (ruta_proxy_prueba(), Presencia::Ausente),
+                    ],
+                    tun: vec![("tun0".to_string(), Presencia::Ausente)],
+                    dns: EstadoDns::Ausente,
+                    dns_once: None,
+                    eliminar_ruta_resultado: Ok(()),
+                    eliminar_ruta_efecto: None,
+                    eliminar_ruta_por_ruta: Vec::new(),
+                    eliminar_tun_resultado: Ok(()),
+                    eliminar_tun_efecto: None,
+                    desactivar_dot_resultado: Ok(()),
+                    revertir_dns_resultado: Ok(()),
+                    revertir_dns_efecto: None,
+                    dns_post_revertir_once: None,
+                    llamadas: Vec::new(),
+                })),
+            }
+        }
+
+        fn set_ruta(&self, ruta: RutaAdministrada, estado: Presencia) {
+            let mut st = self.inner.lock().unwrap();
+            fijar_ruta_mock(&mut st.rutas, &ruta, estado);
+        }
+
+        fn ruta(&self, ruta: &RutaAdministrada) -> Presencia {
+            let st = self.inner.lock().unwrap();
+            buscar_ruta_mock(&st.rutas, ruta)
+        }
+
+        fn set_tun(&self, estado: Presencia) {
+            let mut st = self.inner.lock().unwrap();
+            st.tun = vec![("tun0".to_string(), estado)];
+        }
+
+        fn tun(&self) -> Presencia {
+            let st = self.inner.lock().unwrap();
+            st.tun
+                .iter()
+                .find(|(d, _)| d == "tun0")
+                .map(|(_, p)| p.clone())
+                .unwrap_or(Presencia::Ausente)
+        }
+
+        fn set_dns(&self, estado: EstadoDns) {
+            self.inner.lock().unwrap().dns = estado;
+        }
+
+        fn dns(&self) -> EstadoDns {
+            self.inner.lock().unwrap().dns.clone()
+        }
+
+        fn set_eliminar_ruta(&self, resultado: Result<(), String>, efecto: Option<Presencia>) {
+            let mut st = self.inner.lock().unwrap();
+            st.eliminar_ruta_resultado = resultado;
+            st.eliminar_ruta_efecto = efecto;
+            st.eliminar_ruta_por_ruta.clear();
+        }
+
+        fn set_eliminar_ruta_especifica(
+            &self,
+            ruta: RutaAdministrada,
+            resultado: Result<(), String>,
+            efecto: Option<Presencia>,
+        ) {
+            let mut st = self.inner.lock().unwrap();
+            st.eliminar_ruta_por_ruta.retain(|(r, _, _)| *r != ruta);
+            st.eliminar_ruta_por_ruta.push((ruta, resultado, efecto));
+        }
+
+        fn set_eliminar_tun(&self, resultado: Result<(), String>, efecto: Option<Presencia>) {
+            let mut st = self.inner.lock().unwrap();
+            st.eliminar_tun_resultado = resultado;
+            st.eliminar_tun_efecto = efecto;
+        }
+
+        fn set_revertir_dns(&self, resultado: Result<(), String>, efecto: Option<EstadoDns>) {
+            let mut st = self.inner.lock().unwrap();
+            st.revertir_dns_resultado = resultado;
+            st.revertir_dns_efecto = efecto;
+        }
+
+        fn set_desactivar_dot(&self, resultado: Result<(), String>) {
+            self.inner.lock().unwrap().desactivar_dot_resultado = resultado;
+        }
+
+        fn set_dns_post_revertir_once(&self, estado: Option<EstadoDns>) {
+            self.inner.lock().unwrap().dns_post_revertir_once = estado;
+        }
+
+        fn llamadas(&self) -> Vec<String> {
+            self.inner.lock().unwrap().llamadas.clone()
+        }
+
+        fn contar(&self, prefijo: &str) -> usize {
+            self.llamadas()
+                .iter()
+                .filter(|c| c.starts_with(prefijo))
+                .count()
+        }
+
+        fn activar_sesion_completa(&self) {
+            self.set_ruta(ruta_default_prueba(FamiliaRuta::V4), Presencia::Presente);
+            self.set_ruta(ruta_default_prueba(FamiliaRuta::V6), Presencia::Presente);
+            self.set_ruta(ruta_proxy_prueba(), Presencia::Presente);
+            self.set_tun(Presencia::Presente);
+        }
+    }
+
+    impl LimpiezaSistema for MockLimpieza {
+        fn consultar_ruta(&self, ruta: &RutaAdministrada) -> Presencia {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas
+                .push(format!("consultar_ruta:{}", etiqueta_ruta_prueba(ruta)));
+            buscar_ruta_mock(&st.rutas, ruta)
+        }
+
+        fn eliminar_ruta(&self, ruta: &RutaAdministrada) -> Result<(), String> {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas
+                .push(format!("eliminar_ruta:{}", etiqueta_ruta_prueba(ruta)));
+            let especifica = st
+                .eliminar_ruta_por_ruta
+                .iter()
+                .find(|(r, _, _)| r == ruta)
+                .map(|(_, resultado, efecto)| (resultado.clone(), efecto.clone()));
+            let (resultado, efecto) = match especifica {
+                Some((resultado, efecto)) => (resultado, efecto),
+                None => (
+                    st.eliminar_ruta_resultado.clone(),
+                    st.eliminar_ruta_efecto.clone(),
+                ),
+            };
+            if let Some(efecto) = efecto {
+                fijar_ruta_mock(&mut st.rutas, ruta, efecto);
+            } else if resultado.is_ok() {
+                fijar_ruta_mock(&mut st.rutas, ruta, Presencia::Ausente);
+            }
+            resultado
+        }
+
+        fn consultar_tun(&self, dev: &str) -> Presencia {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas.push(format!("consultar_tun:{}", dev));
+            st.tun
+                .iter()
+                .find(|(d, _)| d == dev)
+                .map(|(_, p)| p.clone())
+                .unwrap_or(Presencia::Ausente)
+        }
+
+        fn eliminar_tun(&self, dev: &str) -> Result<(), String> {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas.push(format!("eliminar_tun:{}", dev));
+            let resultado = st.eliminar_tun_resultado.clone();
+            if let Some(efecto) = st.eliminar_tun_efecto.clone() {
+                if let Some((_, estado)) = st.tun.iter_mut().find(|(d, _)| d == dev) {
+                    *estado = efecto;
+                } else {
+                    st.tun.push((dev.to_string(), efecto));
+                }
+            } else if resultado.is_ok() {
+                if let Some((_, estado)) = st.tun.iter_mut().find(|(d, _)| d == dev) {
+                    *estado = Presencia::Ausente;
+                } else {
+                    st.tun.push((dev.to_string(), Presencia::Ausente));
+                }
+            }
+            resultado
+        }
+
+        fn consultar_dns(&self, dev: &str) -> EstadoDns {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas.push(format!("consultar_dns:{}", dev));
+            if let Some(once) = st.dns_once.take() {
+                return once;
+            }
+            st.dns.clone()
+        }
+
+        fn desactivar_dot_dns(&self, dev: &str) -> Result<(), String> {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas.push(format!("desactivar_dot:{}", dev));
+            st.desactivar_dot_resultado.clone()
+        }
+
+        fn revertir_dns(&self, dev: &str) -> Result<(), String> {
+            let mut st = self.inner.lock().unwrap();
+            st.llamadas.push(format!("revertir_dns:{}", dev));
+            let resultado = st.revertir_dns_resultado.clone();
+            if resultado.is_ok() {
+                st.dns = st.revertir_dns_efecto.clone().unwrap_or(EstadoDns::Ausente);
+                if let Some(once) = st.dns_post_revertir_once.take() {
+                    st.dns_once = Some(once);
+                }
+            }
+            resultado
+        }
+    }
+
+    struct FixtureLimpieza {
+        base: PathBuf,
+        state: PathBuf,
+        pidfile: PathBuf,
+        nft_dir: PathBuf,
+    }
+
+    fn fixture_limpieza(tag: &str) -> FixtureLimpieza {
+        let (base, nft_dir) = dir_propiedad_test(tag);
+        FixtureLimpieza {
+            state: base.join("proxy-toggle.state"),
+            pidfile: base.join("proxy-toggle.pid"),
+            base,
+            nft_dir,
+        }
+    }
+
+    fn escribir_estado_y_pidfile_validos(fx: &FixtureLimpieza) {
+        fs::write(&fx.state, b"203.0.113.5 wwan0 192.168.1.1 0 1 1\n").unwrap();
+        fs::write(&fx.pidfile, b"4242 99 config=proxy-manager-1.yaml\n").unwrap();
+    }
+
+    fn limpiar_prueba<F, Y>(
+        fx: &FixtureLimpieza,
+        mock: &MockLimpieza,
+        nft: &MockNft,
+        retirar_proteccion: bool,
+        preparar_proceso: F,
+        limpiar_yaml: Y,
+    ) -> bool
+    where
+        F: FnOnce() -> Result<Option<String>, String>,
+        Y: FnOnce(&str) -> bool,
+    {
+        let datos = DatosLimpieza {
+            state: &fx.state,
+            pidfile: &fx.pidfile,
+            tun_dev: "tun0",
+            route_metric: "1",
+            tabla_nft: "p51_proxy_guard",
+            nft_dir: &fx.nft_dir,
+            uid_nft: uid_prueba(),
+        };
+        limpiar_sesion_proxy_con(
+            retirar_proteccion,
+            &datos,
+            mock,
+            nft,
+            preparar_proceso,
+            limpiar_yaml,
+        )
+    }
+
+    fn limpiar_prueba_simple(
+        fx: &FixtureLimpieza,
+        mock: &MockLimpieza,
+        nft: &MockNft,
+        retirar_proteccion: bool,
+    ) -> bool {
+        limpiar_prueba(fx, mock, nft, retirar_proteccion, || Ok(None), |_| true)
+    }
+
+    #[test]
+    fn f3_03_rutas_ausentes_y_limpieza_repetida_es_idempotente() {
+        let fx = fixture_limpieza("f3-03-rutas-ausentes");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("consultar_ruta:"), 3);
+        assert_eq!(mock.contar("eliminar_ruta:"), 0);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert_eq!(mock.contar("revertir_dns:"), 0);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        assert!(nft.calls().is_empty());
+
+        let llamadas_antes = mock.llamadas().len();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.llamadas().len(), llamadas_antes);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_elimina_rutas_ipv4_ipv6_y_proxy_y_verifica() {
+        let fx = fixture_limpieza("f3-03-rutas-eliminar");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_dns(EstadoDns::Ausente);
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_ruta:"), 3);
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Ausente
+        );
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V6)),
+            Presencia::Ausente
+        );
+        assert_eq!(mock.ruta(&ruta_proxy_prueba()), Presencia::Ausente);
+        let llamadas = mock.llamadas();
+        let pos_del = llamadas
+            .iter()
+            .position(|c| c == "eliminar_ruta:default-v4-tun0:1")
+            .unwrap();
+        assert!(llamadas[pos_del + 1..]
+            .iter()
+            .any(|c| c == "consultar_ruta:default-v4-tun0:1"));
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_fallo_ruta_presente_conserva_estado_y_otras_rutas_se_limpian() {
+        let fx = fixture_limpieza("f3-03-ruta-fallo-presente");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_eliminar_ruta_especifica(
+            ruta_default_prueba(FamiliaRuta::V4),
+            Err("fallo simulado".to_string()),
+            Some(Presencia::Presente),
+        );
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_ruta:"), 3);
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Presente
+        );
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V6)),
+            Presencia::Ausente
+        );
+        assert_eq!(mock.ruta(&ruta_proxy_prueba()), Presencia::Ausente);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        assert!(nft.calls().is_empty());
+
+        mock.set_eliminar_ruta_especifica(ruta_default_prueba(FamiliaRuta::V4), Ok(()), None);
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Ausente
+        );
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_ruta_indeterminada_por_consulta_no_se_elimina_ni_borra_estado() {
+        let fx = fixture_limpieza("f3-03-ruta-indeterminada");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_ruta(
+            ruta_default_prueba(FamiliaRuta::V4),
+            Presencia::Indeterminada("ip route show fallo".to_string()),
+        );
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_ruta:default-v4-tun0:1"), 0);
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Indeterminada("ip route show fallo".to_string())
+        );
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_error_al_eliminar_pero_verificacion_ausente_es_exito() {
+        let fx = fixture_limpieza("f3-03-ruta-error-verificada");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_ruta(ruta_default_prueba(FamiliaRuta::V4), Presencia::Presente);
+        mock.set_eliminar_ruta(Err("salida no cero".to_string()), Some(Presencia::Ausente));
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_ruta:default-v4-tun0:1"), 1);
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Ausente
+        );
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_tun_ausente_no_se_elimina_ni_toca_dns() {
+        let fx = fixture_limpieza("f3-03-tun-ausente");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_dns(EstadoDns::Aplicada);
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("consultar_tun:tun0"), 1);
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert_eq!(mock.contar("consultar_dns:"), 0);
+        assert_eq!(mock.contar("desactivar_dot:"), 0);
+        assert_eq!(mock.contar("revertir_dns:"), 0);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_tun_eliminado_y_verificado() {
+        let fx = fixture_limpieza("f3-03-tun-eliminar");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("consultar_tun:tun0"), 2);
+        assert_eq!(mock.contar("eliminar_tun:tun0"), 1);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        let llamadas = mock.llamadas();
+        let pos = llamadas
+            .iter()
+            .position(|c| c == "eliminar_tun:tun0")
+            .unwrap();
+        assert_eq!(llamadas[pos + 1], "consultar_tun:tun0");
+        assert_eq!(mock.contar("revertir_dns:"), 0);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_tun_fallo_eliminacion_o_presencia_posterior_e_indeterminado() {
+        // Fallo de eliminación con TUN presente.
+        let fx = fixture_limpieza("f3-03-tun-fallo");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_eliminar_tun(Err("fallo link del".to_string()), None);
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        // Éxito de comando pero la verificación posterior confirma presente.
+        let fx = fixture_limpieza("f3-03-tun-sigue-presente");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_eliminar_tun(Ok(()), Some(Presencia::Presente));
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        // Estado indeterminado.
+        let fx = fixture_limpieza("f3-03-tun-indeterminado");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_tun(Presencia::Indeterminada("ip link show fallo".to_string()));
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_error_tun_pero_verificacion_ausente_es_exito() {
+        let fx = fixture_limpieza("f3-03-tun-error-verificado");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_eliminar_tun(Err("salida no cero".to_string()), Some(Presencia::Ausente));
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_tun:tun0"), 1);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_dns_restauracion_correcta_y_no_modifica_ajeno() {
+        let fx = fixture_limpieza("f3-03-dns-ok");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Aplicada);
+        let nft = MockNft::new();
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("consultar_dns:tun0"), 2);
+        assert_eq!(mock.contar("desactivar_dot:tun0"), 1);
+        assert_eq!(mock.contar("revertir_dns:tun0"), 1);
+        assert_eq!(mock.dns(), EstadoDns::Ausente);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        // DNS ya ausente: no se ejecutan operaciones resolvectl.
+        let fx = fixture_limpieza("f3-03-dns-ausente");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Ausente);
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("consultar_dns:tun0"), 1);
+        assert_eq!(mock.contar("desactivar_dot:"), 0);
+        assert_eq!(mock.contar("revertir_dns:"), 0);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_dns_fallo_resolvectl_y_verificacion_indeterminada_conservan_estado() {
+        let fx = fixture_limpieza("f3-03-dns-fallo");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Aplicada);
+        mock.set_desactivar_dot(Err("dot fallo".to_string()));
+        mock.set_revertir_dns(Err("revert fallo".to_string()), None);
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.dns(), EstadoDns::Aplicada);
+        assert_eq!(mock.contar("desactivar_dot:tun0"), 1);
+        assert_eq!(mock.contar("revertir_dns:tun0"), 1);
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        let fx = fixture_limpieza("f3-03-dns-indeterminada");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Aplicada);
+        mock.set_dns_post_revertir_once(Some(EstadoDns::Indeterminada(
+            "resolvectl status fallo".to_string(),
+        )));
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_dns_reintento_tras_restauracion_parcial() {
+        let fx = fixture_limpieza("f3-03-dns-reintento");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Aplicada);
+        mock.set_revertir_dns(Err("fallo temporal".to_string()), None);
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.dns(), EstadoDns::Aplicada);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let revertir_antes = mock.contar("revertir_dns:");
+
+        mock.set_revertir_dns(Ok(()), None);
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.dns(), EstadoDns::Ausente);
+        assert_eq!(mock.contar("revertir_dns:"), revertir_antes + 1);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_interrupcion_entre_rutas_y_tun_conserva_estado_y_reintenta() {
+        let fx = fixture_limpieza("f3-03-interrupcion");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_eliminar_tun(Err("interrupcion TUN".to_string()), None);
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+            Presencia::Ausente
+        );
+        assert_eq!(
+            mock.ruta(&ruta_default_prueba(FamiliaRuta::V6)),
+            Presencia::Ausente
+        );
+        assert_eq!(mock.ruta(&ruta_proxy_prueba()), Presencia::Ausente);
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let eliminar_antes = mock.contar("eliminar_ruta:");
+
+        mock.set_eliminar_tun(Ok(()), None);
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(mock.contar("eliminar_ruta:"), eliminar_antes);
+        assert_eq!(mock.tun(), Presencia::Ausente);
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_estado_corrupto_y_aborto_sin_pidfile_valido_conservan_estado() {
+        // STATE corrupto: no se elimina silenciosamente.
+        let fx = fixture_limpieza("f3-03-state-corrupto");
+        fs::write(&fx.state, b"estado corrupto\n").unwrap();
+        fs::write(&fx.pidfile, b"pidfile valido 1\n").unwrap();
+        let mock = MockLimpieza::new();
+        let nft = MockNft::new();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert_eq!(fs::read(&fx.state).unwrap(), b"estado corrupto\n");
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        // Aborto con proceso ya confirmado y PIDFILE inválido: no se borra antes de limpiar.
+        let fx = fixture_limpieza("f3-03-aborto-pidfile-invalido");
+        fs::write(&fx.state, b"203.0.113.5 wwan0 192.168.1.1 0 1 1\n").unwrap();
+        fs::write(&fx.pidfile, b"no-es-un-pidfile\n").unwrap();
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_eliminar_tun(Err("fallo TUN".to_string()), None);
+        let nft = MockNft::new();
+        let yaml_limpiado = std::cell::Cell::new(false);
+        let resultado = limpiar_prueba(
+            &fx,
+            &mock,
+            &nft,
+            false,
+            || Ok(Some("proxy-manager-1-0.yaml".to_string())),
+            |_| {
+                yaml_limpiado.set(true);
+                true
+            },
+        );
+        assert!(!resultado);
+        assert!(yaml_limpiado.get());
+        assert_eq!(fs::read(&fx.pidfile).unwrap(), b"no-es-un-pidfile\n");
+        assert!(fx.state.exists());
+
+        mock.set_eliminar_tun(Ok(()), None);
+        assert!(limpiar_prueba(
+            &fx,
+            &mock,
+            &nft,
+            false,
+            || Ok(Some("proxy-manager-1-0.yaml".to_string())),
+            |_| true,
+        ));
+        assert!(!fx.pidfile.exists());
+        assert!(!fx.state.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_recuperacion_residual_conserva_killswitch_ajeno_y_propio() {
+        let fx = fixture_limpieza("f3-03-residual-sin-nft");
+        escribir_estado_y_pidfile_validos(&fx);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        // Tabla ajena existente: en residual no se consulta ni se elimina.
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'a');
+        let reglas = reglas_para_registro(&rec);
+        let nft = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, false));
+        assert!(nft.calls().is_empty());
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(nft.tabla("p51_proxy_guard"), Some(reglas));
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_desactivacion_explicita_retira_nft_solo_tras_red_y_conserva_archivos_hasta_entonces() {
+        let fx = fixture_limpieza("f3-03-explicita-orden");
+        escribir_estado_y_pidfile_validos(&fx);
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'b');
+        let nft = MockNft::new();
+        preparar_propiedad(&fx.nft_dir, uid, &nft, &rec);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_dns(EstadoDns::Aplicada);
+
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<(Presencia, Presencia, EstadoDns, bool, bool)>,
+        ));
+        let mock_hook = mock.clone();
+        let state_path = fx.state.clone();
+        let pid_path = fx.pidfile.clone();
+        let snapshot_hook = snapshot.clone();
+        nft.inner.lock().unwrap().delete_hook = Some(Box::new(move || {
+            let estado = (
+                mock_hook.ruta(&ruta_default_prueba(FamiliaRuta::V4)),
+                mock_hook.tun(),
+                mock_hook.dns(),
+                state_path.exists(),
+                pid_path.exists(),
+            );
+            *snapshot_hook.lock().unwrap() = Some(estado);
+        }));
+
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 1);
+        assert!(nft.tabla("p51_proxy_guard").is_none());
+        assert!(leer_registro_propietario_en(&fx.nft_dir, uid)
+            .unwrap()
+            .is_none());
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let snap = snapshot.lock().unwrap().clone().unwrap();
+        assert_eq!(snap.0, Presencia::Ausente);
+        assert_eq!(snap.1, Presencia::Ausente);
+        assert_eq!(snap.2, EstadoDns::Ausente);
+        assert!(snap.3, "STATE debe existir hasta retirar la proteccion");
+        assert!(snap.4, "PIDFILE debe existir hasta retirar la proteccion");
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_fallo_limpieza_impide_retirar_proteccion_y_conserva_estado() {
+        let fx = fixture_limpieza("f3-03-explicita-fallo-red");
+        escribir_estado_y_pidfile_validos(&fx);
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'c');
+        let nft = MockNft::new();
+        let reglas = preparar_propiedad(&fx.nft_dir, uid, &nft, &rec);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        mock.set_ruta(ruta_default_prueba(FamiliaRuta::V4), Presencia::Presente);
+        mock.set_eliminar_ruta(Err("fallo ruta".to_string()), Some(Presencia::Presente));
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(nft.tabla("p51_proxy_guard"), Some(reglas));
+        assert_eq!(
+            leer_registro_propietario_en(&fx.nft_dir, uid).unwrap(),
+            Some(rec)
+        );
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_fallo_retirada_proteccion_conserva_estado_y_reintento_coherente() {
+        let fx = fixture_limpieza("f3-03-explicita-fallo-nft");
+        escribir_estado_y_pidfile_validos(&fx);
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'd');
+        let nft = MockNft::new();
+        preparar_propiedad(&fx.nft_dir, uid, &nft, &rec);
+        nft.inner.lock().unwrap().delete_err = Some("fallo delete".to_string());
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 1);
+        assert!(nft.tabla("p51_proxy_guard").is_some());
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        assert_eq!(mock.tun(), Presencia::Ausente);
+
+        nft.inner.lock().unwrap().delete_err = None;
+        assert!(limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 2);
+        assert!(nft.tabla("p51_proxy_guard").is_none());
+        assert!(!fx.state.exists());
+        assert!(!fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_tabla_ajena_y_propiedad_indeterminada_conservan_todo() {
+        let fx = fixture_limpieza("f3-03-nft-ajena");
+        escribir_estado_y_pidfile_validos(&fx);
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'e');
+        let reglas = reglas_para_registro(&rec);
+        let nft = MockNft::con_tabla("p51_proxy_guard", &reglas);
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(nft.tabla("p51_proxy_guard"), Some(reglas.clone()));
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        assert!(mock.llamadas().is_empty());
+        let _ = fs::remove_dir_all(&fx.base);
+
+        let fx = fixture_limpieza("f3-03-nft-indeterminada");
+        escribir_estado_y_pidfile_validos(&fx);
+        let nft = MockNft::new();
+        preparar_propiedad(&fx.nft_dir, uid_prueba(), &nft, &rec);
+        nft.inner.lock().unwrap().list_tables_err = Some("nft caido".to_string());
+        let mock = MockLimpieza::new();
+        mock.activar_sesion_completa();
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 0);
+        assert!(nft.tabla("p51_proxy_guard").is_some());
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        assert!(mock.llamadas().is_empty());
+        let _ = fs::remove_dir_all(&fx.base);
+    }
+
+    #[test]
+    fn f3_03_parsers_reales_de_rutas_enlaces_y_dns() {
+        let v4 = ruta_default_prueba(FamiliaRuta::V4);
+        assert!(linea_ruta_coincide(
+            "default dev tun0 scope link metric 1",
+            &v4
+        ));
+        assert!(!linea_ruta_coincide("default dev tun0 metric 2", &v4));
+        let proxy = ruta_proxy_prueba();
+        assert!(linea_ruta_coincide(
+            "203.0.113.5 via 192.168.1.1 dev wwan0",
+            &proxy
+        ));
+        assert!(linea_ruta_coincide(
+            "203.0.113.5/32 via 192.168.1.1 dev wwan0",
+            &proxy
+        ));
+        assert!(!linea_ruta_coincide(
+            "203.0.113.5 via 192.168.1.2 dev wwan0",
+            &proxy
+        ));
+        let proxy_sin_via = RutaAdministrada::ServidorProxy {
+            ip: "203.0.113.5".to_string(),
+            via: None,
+            dev: "wwan0".to_string(),
+        };
+        assert!(linea_ruta_coincide(
+            "203.0.113.5 dev wwan0 scope link",
+            &proxy_sin_via
+        ));
+        assert!(!linea_ruta_coincide(
+            "203.0.113.5 via 192.168.1.1 dev wwan0",
+            &proxy_sin_via
+        ));
+
+        let nombres = parsear_nombres_enlaces(
+            "1: lo: <LOOPBACK> mtu 65536\n2: tun0: <POINTOPOINT> mtu 1500\n3: veth1@if4: <BROADCAST> mtu 1500\n",
+        )
+        .unwrap();
+        assert!(nombres.iter().any(|n| n == "tun0"));
+        assert!(nombres.iter().any(|n| n == "veth1"));
+        assert!(parsear_nombres_enlaces("linea sin formato").is_err());
+
+        assert!(salida_dns_indica_config_app("DNS Servers: 1.1.1.1 8.8.8.8"));
+        assert!(!salida_dns_indica_config_app("DNS Servers: 1.1.1.1"));
+        assert!(salida_dns_indica_config_app("DNS Domain: ~."));
+        assert!(salida_dns_indica_config_app("DNSOverTLS: +DNSOverTLS"));
+        assert!(!salida_dns_indica_config_app("Link 3 (tun0)"));
     }
 
     #[test]

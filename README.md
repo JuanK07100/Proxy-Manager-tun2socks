@@ -384,23 +384,37 @@ Al activar, `probar_proxy_udp()` sondea el proxy con un handshake SOCKS5 complet
 
 El estado `udp_supported` se persiste en `/run/proxy-toggle.state` para que la verificación/reparación (`activar_proxy` sobre un proxy ya activo) no tenga que re-sondear.
 
-### Restauración al desactivar
+### Restauración al desactivar y limpieza verificable (F3-03)
 
-`desactivar_proxy()`:
+`desactivar_proxy()` y la recuperación residual usan un flujo de limpieza con resultados explícitos:
+
+- **Ausente**: el recurso ya no existe o el DNS ya no está configurado por la aplicación.
+- **Limpiado**: el recurso existía y se confirmó su eliminación o restauración posterior.
+- **Fallo**: existe evidencia de que el recurso continúa presente o de que la restauración no se completó.
+- **Indeterminado**: no se pudo consultar o verificar el estado final.
+
+Orden de operaciones:
 
 1. Detener hotspot/Ethernet si están activos.
-2. Quitar ruta default `tun0`.
-3. `restaurar_dns()` — `resolvectl dnsovertls tun0 no` + `resolvectl revert tun0`.
-4. Detener `tun2socks` (SIGTERM, timeout 4 s, SIGKILL si resiste; revalidando PID/starttime/exe/`--config` antes y sin enviar señales si la identidad es dudosa). No se declara desactivación completada hasta confirmar la terminación.
-5. Solo tras confirmar la terminación, comprobar que ningún proceso usa el YAML y eliminarlo; si no puede confirmarse, se conservan YAML, estado y kill switch. Después quitar la ruta `/32` al proxy si se había añadido.
-6. Borrar `tun0`.
-7. Borrar archivos de estado.
-8. **`quitar_killswitch`** al final (la protección se mantiene hasta el último momento).
+2. Verificar el preflight de propiedad nftables en desactivación explícita; una tabla ajena o una propiedad indeterminada impide iniciar modificaciones.
+3. Detener `tun2socks` mediante la lógica de identidad existente (SIGTERM, timeout 4 s, SIGKILL si resiste; revalidando PID/starttime/exe/`--config` antes y sin enviar señales si la identidad es dudosa).
+4. Limpiar el YAML únicamente tras confirmar la terminación y que ningún proceso lo usa.
+5. Limpiar y verificar las rutas administradas: default IPv4, default IPv6 y, si `route_added=1`, la ruta `/32` al proxy con `via`/`dev` registrados. Una ruta ausente se considera satisfecha; tras eliminarla se vuelve a consultar su estado.
+6. Restaurar y verificar el DNS del enlace TUN de la aplicación: solo se actúa si el estado de `resolvectl` muestra configuración atribuible a Proxy Manager (`1.1.1.1` y `8.8.8.8`, dominio `~.` o `+DNSOverTLS`). Se ejecutan `resolvectl dnsovertls <tun> no` y `resolvectl revert <tun>` y se vuelve a consultar el estado. No se tocan otros enlaces ni configuraciones DNS ajenas.
+7. Consultar el TUN, eliminarlo si existe y verificar después su ausencia mediante una nueva consulta de enlaces. No se confía solo en el código de salida de `ip link del`. Si el DNS no se pudo restaurar, no se elimina el TUN para conservar la posibilidad de reintento.
+8. Solo si todos los recursos de red están confirmados como ausentes/restaurados:
+   - recuperación residual (`retirar_proteccion=false`): no se llama a `quitar_killswitch` ni se modifica la tabla nftables;
+   - desactivación explícita (`retirar_proteccion=true`): se retira la protección con verificación de propiedad y se confirma la retirada.
+9. Solo tras confirmar también el paso 8 se eliminan `PIDFILE` y después `STATE`. Si falla la retirada de protección o la limpieza de red, ambos archivos (o la información disponible para reintentar) se conservan.
+
+Cualquier fallo o estado indeterminado conserva `PIDFILE`/`STATE`, impide retirar el kill switch en desactivación explícita y permite repetir la limpieza. Un recurso ya ausente no se vuelve a eliminar y una limpieza ya satisfecha se puede repetir sin errores falsos. Las consultas fallidas de rutas, TUN o DNS se tratan como indeterminadas, nunca como éxito.
+
+Limitaciones de la verificación: la restauración DNS se apoya en las marcas que expone `resolvectl status` para el enlace TUN; si `resolvectl` no está disponible, el servicio no está activo o la salida no permite confirmar el estado, el resultado es indeterminado y se conserva el estado persistente. El formato antiguo de `STATE` no almacena la configuración DNS previa del enlace; la aplicación revierte únicamente las propiedades que ella configura en el TUN que crea y administra, sin asumir que `resolvectl revert` reconstruye configuraciones ajenas. Un `STATE` corrupto o un `PIDFILE` sin `STATE` se conservan y no se declaran limpiados automáticamente. Las pruebas de F3-03 usan un backend simulado (`MockLimpieza`) y `MockNft`; no verifican operaciones reales sobre la red del host.
 
 ### Recuperación de sesiones residuales (F3-00)
 
 - Si `proxy_activo()` detecta que `tun2socks` ya no está activo pero quedan archivos de estado, PIDFILE, tabla nftables o registro de propiedad, `activar_proxy()` intenta recuperar la sesión **sin retirar el kill switch existente**.
-- La limpieza de la sesión residual elimina proceso, YAML, rutas, DNS, TUN y archivos de estado, pero conserva la tabla nftables. La prueba TCP contra el proxy se realiza después de verificar/actualizar la protección; si falla, la tabla existente permanece instalada.
+- La limpieza de la sesión residual elimina proceso, YAML, rutas, DNS, TUN y archivos de estado, pero conserva la tabla nftables. Si la limpieza es parcial o indeterminada, conserva `PIDFILE`/`STATE` para reintentar. La prueba TCP contra el proxy se realiza después de verificar/actualizar la protección; si falla, la tabla existente permanece instalada.
 - Si cambió la IP del proxy o la especificación de la protección, las reglas se actualizan mediante un **único batch transaccional `nft -f`**. El batch vacía la tabla, elimina las cuatro cadenas propias verificadas (ya vacías) y reconstruye la tabla con las reglas nuevas dentro de la misma transacción; no se llama a `delete_table` ni se elimina la tabla de protección.
 - Una interrupción entre la aplicación del batch y la persistencia del registro de propiedad se reconoce en el siguiente intento: si la tabla coincide exactamente con el candidato derivado del registro anterior y de la configuración actual, se completa la persistencia sin volver a aplicar el batch. Tablas ajenas, registros corruptos o propiedad indeterminada se rechazan sin modificar la protección.
 - La desactivación explícita conserva su comportamiento anterior: preflight de propiedad y retirada de la tabla únicamente cuando la propiedad ha sido verificada.
@@ -700,10 +714,10 @@ strip = true
 
 ### Formato del código
 
-- La validación global `cargo fmt --check` continúa fallando a nivel de crate por **15 archivos preexistentes ajenos a F3-00** que no estaban formateados con `rustfmt`. No se formatearon esos archivos ajenos para no ampliar el alcance.
-- Los dos archivos modificados por F3-00 (`src/main.rs` y `src/core/firewall.rs`) se formatearon individualmente y pasan la comprobación:
+- La validación global `cargo fmt --check` continúa fallando a nivel de crate por archivos preexistentes ajenos a las unidades F3-00/F3-02/F3-03 (13 archivos fuera de los modificados por esas unidades) que no estaban formateados con `rustfmt`. No se formatearon esos archivos ajenos para no ampliar el alcance.
+- Los archivos modificados por las unidades se formatean y comprueban individualmente con:
   ```bash
-  rustfmt --edition 2021 --config skip_children=true --check src/main.rs src/core/firewall.rs
+  rustfmt --edition 2021 --config skip_children=true --check <archivos_modificados>
   ```
 
 ---
