@@ -199,6 +199,7 @@ pub struct ProxyApp {
     log_text: String,
     log_auto: bool,
     last_log_refresh: Instant,
+    pending_adoption: Option<(String, String, String)>,
 }
 
 impl ProxyApp {
@@ -278,6 +279,7 @@ impl ProxyApp {
             log_text: String::new(),
             log_auto: true,
             last_log_refresh: Instant::now(),
+            pending_adoption: None,
         };
         app.refresh_status();
         app.reload_log();
@@ -1852,6 +1854,36 @@ impl ProxyApp {
                 if ui.button("Reparar perfil hotspot").clicked() {
                     self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[]);
                 }
+                if ui.button("Adoptar perfil hotspot legacy").clicked() {
+                    match preview_adopcion_hotspot() {
+                        Ok(c) => {
+                            let detalle = format!(
+                                "Rol: hotspot\nUUID: {}\nNombre: {}\nTipo: {}\nInterfaz: {}\nValidacion: correcta\n\nAdvertencia: el perfil pasara a ser administrado por Proxy Manager. No se modificaran sus propiedades. La adopcion solo registra propiedad para futuras reparaciones o activaciones verificadas.",
+                                c.uuid, c.name, c.profile_type, c.interface
+                            );
+                            self.pending_adoption = Some(("hotspot".to_string(), c.uuid, detalle));
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
+                if ui.button("Adoptar perfil Ethernet legacy").clicked() {
+                    match preview_adopcion_ethernet() {
+                        Ok(c) => {
+                            let detalle = format!(
+                                "Rol: ethernet\nUUID: {}\nNombre: {}\nTipo: {}\nInterfaz: {}\nValidacion: correcta\n\nAdvertencia: el perfil pasara a ser administrado por Proxy Manager. No se modificaran sus propiedades. La adopcion solo registra propiedad para futuras reparaciones o activaciones verificadas.",
+                                c.uuid, c.name, c.profile_type, c.interface
+                            );
+                            self.pending_adoption = Some(("ethernet".to_string(), c.uuid, detalle));
+                        }
+                        Err(e) => {
+                            self.last_msg = e;
+                            self.last_ok = Some(false);
+                        }
+                    }
+                }
             });
         });
     }
@@ -2294,6 +2326,44 @@ impl eframe::App for ProxyApp {
                     Tab::About => self.ui_about(ui, &ctx),
                 });
         });
+        if let Some((rol, uuid, detalle)) = self.pending_adoption.clone() {
+            let mut confirmar = false;
+            let mut cancelar = false;
+            egui::Window::new("Confirmar adopcion de perfil legacy")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(egui::RichText::new(detalle.clone()).monospace());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            cancelar = true;
+                        }
+                        if ui.button("Confirmar adopcion del UUID mostrado").clicked() {
+                            confirmar = true;
+                        }
+                    });
+                });
+            if cancelar {
+                self.pending_adoption = None;
+                self.last_msg = "Adopcion cancelada.".to_string();
+                self.last_ok = Some(false);
+            } else if confirmar {
+                let ok = if rol == "hotspot" {
+                    adoptar_hotspot_confirmado(&uuid)
+                } else {
+                    adoptar_ethernet_confirmado(&uuid)
+                };
+                self.pending_adoption = None;
+                self.last_msg = if ok {
+                    format!("Perfil {} adoptado (UUID {}).", rol, uuid)
+                } else {
+                    format!("No se pudo adoptar el perfil {} (UUID {}).", rol, uuid)
+                };
+                self.last_ok = Some(ok);
+                self.refresh_status();
+            }
+        }
     }
 }
 

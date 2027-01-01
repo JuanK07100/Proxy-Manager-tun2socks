@@ -6,7 +6,8 @@ use super::{
     activar_ethernet, activar_hotspot, activar_proxy, actualizar_proxy, borrar_ip,
     buscar_tun2socks, cambiar_ip, cargar_ip, desactivar_ethernet, desactivar_hotspot,
     desactivar_proxy, estado_ethernet, estado_hotspot, estado_proxy, guardar_ip,
-    instalar_tun2socks, read_line,
+    instalar_tun2socks, read_line, adoptar_hotspot_interactivo, adoptar_ethernet_interactivo,
+    reparar_hotspot_interactivo, reparar_ethernet_interactivo,
 };
 
 fn pausa() {
@@ -43,6 +44,11 @@ pub(super) fn menu(cfg: &mut Config) {
         println!("12) Activar comparticion Ethernet (Askey)");
         println!("13) Desactivar comparticion Ethernet");
         println!("14) Consultar estado Ethernet/clientes");
+        println!("----------------------------------------------");
+        println!("15) Adoptar perfil hotspot legacy (confirmacion explicita)");
+        println!("16) Adoptar perfil Ethernet legacy (confirmacion explicita)");
+        println!("17) Crear/reparar perfil hotspot");
+        println!("18) Crear/reparar perfil Ethernet");
         println!("----------------------------------------------");
         println!("0) Salir");
         println!("==============================================");
@@ -87,6 +93,18 @@ pub(super) fn menu(cfg: &mut Config) {
                 desactivar_ethernet();
             }
             "14" => estado_ethernet(),
+            "15" => {
+                adoptar_hotspot_interactivo();
+            }
+            "16" => {
+                adoptar_ethernet_interactivo();
+            }
+            "17" => {
+                reparar_hotspot_interactivo();
+            }
+            "18" => {
+                reparar_ethernet_interactivo();
+            }
             "0" => return,
             _ => println!("Opcion incorrecta."),
         }

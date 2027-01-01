@@ -1110,6 +1110,116 @@ pub fn reparar_perfil_gestionado(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdopcionLegacy {
+    pub uuid: String,
+    pub role: RolPerfilNm,
+    pub name: String,
+    pub profile_type: String,
+    pub interface: String,
+    pub observado: PerfilNmObservado,
+}
+
+pub fn preparar_adopcion_legacy(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+) -> Result<AdopcionLegacy, String> {
+    solicitud.validar()?;
+    let reg = store.leer()?;
+    if let Some(reg) = reg.as_ref() {
+        if reg.obtener(solicitud.role).is_some() {
+            return Err(format!(
+                "ya existe un registro de propiedad para {}",
+                solicitud.role.como_texto()
+            ));
+        }
+    }
+    let lista = backend.listar()?;
+    let mut cands: Vec<&ConexionNm> = lista
+        .iter()
+        .filter(|c| c.name == solicitud.name)
+        .collect();
+    cands.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    cands.dedup_by(|a, b| a.uuid == b.uuid);
+    if cands.len() != 1 {
+        return Err(format!(
+            "se requiere exactamente un perfil legacy con nombre '{}' (encontrados {})",
+            solicitud.name,
+            cands.len()
+        ));
+    }
+    let cand = cands[0];
+    if cand.tipo != solicitud.role.tipo_esperado() {
+        return Err(format!(
+            "el perfil '{}' tiene tipo '{}' y no '{}'",
+            cand.name,
+            cand.tipo,
+            solicitud.role.tipo_esperado()
+        ));
+    }
+    let obs = leer_perfil_por_uuid(backend, &cand.uuid)?
+        .ok_or_else(|| "el perfil candidato desaparecio durante la consulta".to_string())?;
+    solicitud
+        .verificar_observado(&obs)
+        .map_err(|e| format!("el perfil no es valido para adopcion sin reparacion: {}", e))?;
+    Ok(AdopcionLegacy {
+        uuid: cand.uuid.clone(),
+        role: solicitud.role,
+        name: obs.name.clone(),
+        profile_type: obs.conn_type.clone(),
+        interface: obs.properties.interface.clone(),
+        observado: obs,
+    })
+}
+
+pub fn adoptar_perfil_legacy(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+    uuid_esperado: &str,
+    op_id: &str,
+    confirmado: bool,
+) -> Result<RegistroPerfilNm, String> {
+    if !confirmado {
+        return Err("la adopcion requiere confirmacion explicita del usuario".to_string());
+    }
+    if !validar_uuid(uuid_esperado) {
+        return Err("UUID invalido para adopcion".to_string());
+    }
+    if !validar_op_id(op_id) {
+        return Err("op_id invalido para adopcion".to_string());
+    }
+    let reg_actual = store.leer()?;
+    let cand = preparar_adopcion_legacy(backend, store, solicitud)?;
+    if cand.uuid != uuid_esperado {
+        return Err(format!(
+            "el UUID del perfil cambio entre visualizacion y confirmacion (esperado {}, actual {})",
+            uuid_esperado, cand.uuid
+        ));
+    }
+    let obs2 = leer_perfil_por_uuid(backend, uuid_esperado)?
+        .ok_or_else(|| "el perfil desaparecio antes de registrar la adopcion".to_string())?;
+    if obs2.uuid != uuid_esperado {
+        return Err("UUID del perfil cambio antes de registrar la adopcion".to_string());
+    }
+    solicitud
+        .verificar_observado(&obs2)
+        .map_err(|e| format!("el perfil cambio antes de registrar la adopcion: {}", e))?;
+    if motivos_deriva(&rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2), &cand.observado)
+        .iter()
+        .any(|m| m.contains("propiedades") || m.contains("nombre") || m.contains("interfaz"))
+    {
+        return Err("el perfil cambio entre la primera y la segunda verificacion".to_string());
+    }
+    let rec = rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2);
+    rec.validar()?;
+    let base = reg_actual.clone().unwrap_or_else(RegistroPropiedadNm::nuevo);
+    let nuevo = base.con_perfil(rec.clone());
+    store.escribir(&nuevo, reg_actual.as_ref())?;
+    Ok(rec)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecuperacionNm {
     SinPendiente,
     CreatingSinPerfilLimpiado,
@@ -1904,6 +2014,69 @@ mod tests {
             inspeccionar_perfil(&m2, RolPerfilNm::Ethernet, "Proxy-Ethernet", Ok(Some(rec))),
             InspeccionPerfilNm::Desaparecido(_)
         ));
+    }
+
+
+    #[test]
+    fn adopcion_legacy_exige_confirmacion_uuid_revalidado_y_no_modifica() {
+        let p = props_hotspot();
+        let sol = SolicitudPerfil {
+            role: RolPerfilNm::Hotspot,
+            name: "Proxy-Hotspot".into(),
+            interface: "wlan0".into(),
+            properties: p.clone(),
+            add_args: vec!["con-name".into(), NM_TEMP_PLACEHOLDER.into()],
+            modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
+        };
+        let rec_base = rec_owned();
+        let uuid_n = rec_base.uuid.clone();
+        let m = mock_con_hotspot(&rec_base, &p);
+        let store = MemStore::default();
+        let cand = preparar_adopcion_legacy(&m, &store, &sol).unwrap();
+        assert_eq!(cand.uuid, uuid_n);
+        assert!(m.llamadas.lock().unwrap().is_empty());
+        // Sin confirmacion no adopta.
+        assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"a".repeat(32), false).is_err());
+        assert!(store.leer().unwrap().is_none());
+        // UUID distinto no adopta.
+        assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid('9'), &"a".repeat(32), true).is_err());
+        assert!(store.leer().unwrap().is_none());
+        // Confirmada: registra owned sin modificar propiedades.
+        let rec = adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"a".repeat(32), true).unwrap();
+        assert_eq!(rec.state, EstadoRegistroNm::Owned);
+        assert!(m.llamadas.lock().unwrap().is_empty());
+        // Repeticion idempotente rechazada por registro existente.
+        assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"b".repeat(32), true).is_err());
+        // Perfil invalido no se adopta.
+        let p2 = PropiedadesGestionadas { mode: "infrastructure".into(), ..p.clone() };
+        let rec2 = RegistroPerfilNm { fingerprint: huella_propiedades(RolPerfilNm::Hotspot, &p2), ..rec_base.clone() };
+        let m2 = mock_con_hotspot(&rec2, &p2);
+        let s2 = MemStore::default();
+        assert!(preparar_adopcion_legacy(&m2, &s2, &sol).is_err());
+        // Duplicado ambiguo rechazado.
+        let m3 = mock_con_hotspot(&rec_base, &p);
+        m3.lista.lock().unwrap().push(ConexionNm {
+            uuid: uuid('8'), tipo: "wifi".into(), name: "Proxy-Hotspot".into(),
+        });
+        assert!(preparar_adopcion_legacy(&m3, &MemStore::default(), &sol).is_err());
+        // Error de consulta rechazado.
+        *m3.fallo_listar.lock().unwrap() = true;
+        assert!(preparar_adopcion_legacy(&m3, &MemStore::default(), &sol).is_err());
+        // Fallo de persistencia no deja registro.
+        *m3.fallo_listar.lock().unwrap() = false;
+        struct StoreFalla;
+        impl NmRegistry for StoreFalla {
+            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> { Ok(None) }
+            fn escribir(&self, _: &RegistroPropiedadNm, _: Option<&RegistroPropiedadNm>) -> Result<(), String> { Err("fallo persistencia".into()) }
+        }
+        assert!(adoptar_perfil_legacy(&m, &StoreFalla, &sol, &uuid_n, &"d".repeat(32), true).is_err());
+        // Registro corrupto no autoriza.
+        struct StoreCorrupto;
+        impl NmRegistry for StoreCorrupto {
+            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> { Err("registro corrupto".into()) }
+            fn escribir(&self, _: &RegistroPropiedadNm, _: Option<&RegistroPropiedadNm>) -> Result<(), String> { Ok(()) }
+        }
+        assert!(preparar_adopcion_legacy(&m, &StoreCorrupto, &sol).is_err());
     }
 
 }

@@ -48,7 +48,8 @@ use proxy_manager::core::interfaces::{
 use proxy_manager::core::nm::{
     parse_conexiones_activas, parse_listado_conexiones, parse_registro_propiedad_nm,
     parse_valor_terse, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
-    inspeccionar_perfil, InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas, RecuperacionNm,
+    adoptar_perfil_legacy, inspeccionar_perfil, preparar_adopcion_legacy, AdopcionLegacy,
+    InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas, RecuperacionNm,
     RegistroPerfilNm, RegistroPropiedadNm, ResultadoPropiedadNm, RolPerfilNm, SolicitudPerfil,
     NM_TEMP_PLACEHOLDER,
 };
@@ -6237,6 +6238,162 @@ fn reparar_ethernet_con_backend(
 
 fn repair_ethernet_profile() -> bool {
     reparar_ethernet_con_backend(&RealNmBackend, &StoreNmArchivo::produccion(), false)
+}
+
+// ------------------------- Adopcion legacy explicita -------------------------
+fn preview_adopcion_hotspot() -> Result<AdopcionLegacy, String> {
+    let sol = solicitud_hotspot(None)?;
+    preparar_adopcion_legacy(
+        &RealNmBackend,
+        &StoreNmArchivo::produccion(),
+        &sol,
+    )
+}
+
+fn preview_adopcion_ethernet() -> Result<AdopcionLegacy, String> {
+    let sol = solicitud_ethernet()?;
+    preparar_adopcion_legacy(
+        &RealNmBackend,
+        &StoreNmArchivo::produccion(),
+        &sol,
+    )
+}
+
+fn adoptar_hotspot_con_backend(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    uuid: &str,
+    confirmado: bool,
+) -> Result<RegistroPerfilNm, String> {
+    let sol = solicitud_hotspot(None)?;
+    adoptar_perfil_legacy(backend, store, &sol, uuid, &generar_op_id(), confirmado)
+}
+
+fn adoptar_ethernet_con_backend(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    uuid: &str,
+    confirmado: bool,
+) -> Result<RegistroPerfilNm, String> {
+    let sol = solicitud_ethernet()?;
+    adoptar_perfil_legacy(backend, store, &sol, uuid, &generar_op_id(), confirmado)
+}
+
+fn adoptar_hotspot_confirmado(uuid: &str) -> bool {
+    match adoptar_hotspot_con_backend(&RealNmBackend, &StoreNmArchivo::produccion(), uuid, true) {
+        Ok(rec) => {
+            println!("Perfil hotspot adoptado explicitamente (UUID {}).", rec.uuid);
+            true
+        }
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
+}
+
+fn adoptar_ethernet_confirmado(uuid: &str) -> bool {
+    match adoptar_ethernet_con_backend(&RealNmBackend, &StoreNmArchivo::produccion(), uuid, true) {
+        Ok(rec) => {
+            println!("Perfil Ethernet adoptado explicitamente (UUID {}).", rec.uuid);
+            true
+        }
+        Err(e) => {
+            println!("{}", e);
+            false
+        }
+    }
+}
+
+fn adoptar_hotspot_interactivo() -> bool {
+    let cand = match preview_adopcion_hotspot() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    println!("Perfil hotspot candidato a adopcion:");
+    println!("  UUID: {}", cand.uuid);
+    println!("  Nombre: {}", cand.name);
+    println!("  Tipo: {}", cand.profile_type);
+    println!("  Interfaz: {}", cand.interface);
+    println!("  Validacion: correcta (no se modificaran propiedades)");
+    let esperado = format!("ADOPTAR {}", cand.uuid);
+    let resp = read_line(&format!("Escribe '{}' para confirmar: ", esperado)).unwrap_or_default();
+    if resp.trim() != esperado {
+        println!("Adopcion cancelada.");
+        return false;
+    }
+    adoptar_hotspot_confirmado(&cand.uuid)
+}
+
+fn adoptar_ethernet_interactivo() -> bool {
+    let cand = match preview_adopcion_ethernet() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("{}", e);
+            return false;
+        }
+    };
+    println!("Perfil Ethernet candidato a adopcion:");
+    println!("  UUID: {}", cand.uuid);
+    println!("  Nombre: {}", cand.name);
+    println!("  Tipo: {}", cand.profile_type);
+    println!("  Interfaz: {}", cand.interface);
+    println!("  Validacion: correcta (no se modificaran propiedades)");
+    let esperado = format!("ADOPTAR {}", cand.uuid);
+    let resp = read_line(&format!("Escribe '{}' para confirmar: ", esperado)).unwrap_or_default();
+    if resp.trim() != esperado {
+        println!("Adopcion cancelada.");
+        return false;
+    }
+    adoptar_ethernet_confirmado(&cand.uuid)
+}
+
+fn reparar_hotspot_interactivo() -> bool {
+    match inspeccion_perfil_hotspot() {
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => {
+            println!("Perfil hotspot con deriva externa:");
+            println!("  UUID: {}", rec.uuid);
+            println!("  Motivos: {}", motivos.join("; "));
+            let esperado = format!("REPARAR {}", rec.uuid);
+            let resp = read_line(&format!("Escribe '{}' para confirmar: ", esperado)).unwrap_or_default();
+            if resp.trim() != esperado {
+                println!("Reparacion cancelada.");
+                return false;
+            }
+            reparar_hotspot_con_backend(
+                &RealNmBackend,
+                &StoreNmArchivo::produccion(),
+                None,
+                true,
+            )
+        }
+        _ => repair_hotspot_profile(None),
+    }
+}
+
+fn reparar_ethernet_interactivo() -> bool {
+    match inspeccion_perfil_ethernet() {
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => {
+            println!("Perfil Ethernet con deriva externa:");
+            println!("  UUID: {}", rec.uuid);
+            println!("  Motivos: {}", motivos.join("; "));
+            let esperado = format!("REPARAR {}", rec.uuid);
+            let resp = read_line(&format!("Escribe '{}' para confirmar: ", esperado)).unwrap_or_default();
+            if resp.trim() != esperado {
+                println!("Reparacion cancelada.");
+                return false;
+            }
+            reparar_ethernet_con_backend(
+                &RealNmBackend,
+                &StoreNmArchivo::produccion(),
+                true,
+            )
+        }
+        _ => repair_ethernet_profile(),
+    }
 }
 
 // ------------------------- CLI: version y doctor -------------------------
@@ -12837,4 +12994,19 @@ basura=1
         assert_eq!(sin_tests.matches("\"delete\", \"table\"").count(), 1);
         assert!(!sin_tests.contains("delete table inet"));
     }
+
+    #[test]
+    fn auditoria_internal_action_no_expone_adopcion_ni_confirmacion_reparacion() {
+        let main_src = include_str!("main.rs");
+        let sin_tests = main_src.split("#[cfg(test)]").next().unwrap();
+        let acciones = sin_tests.split("fn run_internal_action").nth(1).unwrap();
+        let fin = acciones.find("\nfn current_exe").unwrap();
+        let bloque = &acciones[..fin];
+        assert!(!bloque.contains("\"adopt-"));
+        assert!(!bloque.contains("adoptar_"));
+        assert!(!bloque.contains("confirmar_deriva: true"));
+        assert!(!bloque.contains("reparar_hotspot_interactivo"));
+        assert!(!bloque.contains("reparar_ethernet_interactivo"));
+    }
+
 }

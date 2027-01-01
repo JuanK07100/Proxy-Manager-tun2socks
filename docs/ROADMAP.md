@@ -86,7 +86,7 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   - NM-01C: adaptador tipado `NmBackend`/`NmRegistry` y `RealNmBackend` (completado, probado con mocks).
   - NM-01D: proteccion del ciclo hotspot con UUID y registro (completado).
   - NM-01E: proteccion del perfil Ethernet reutilizando el modelo comun (completado).
-  - NM-01F: pendiente.
+  - NM-01F: adopcion legacy explicita con confirmacion en CLI/GUI y revalidacion previa al registro (completado, pruebas con mocks).
   - NM-01G: pendiente.
   - NM-01H: pendiente.
 
