@@ -297,9 +297,13 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
 
 ## 5. Baseline de formato
 
-- Estado: EXCEPCIÓN DOCUMENTADA.
-- `cargo fmt --check` global presenta diferencias preexistentes en 13 archivos
-  ajenos a las unidades F3-00/F3-02/F3-03:
+- Fecha de ejecución: 2027-01-01.
+- HEAD local: `e3ec21047ed7a3bb648d3f8ccfb6320f4e3d204b` (rama `main`).
+- Referencia publicada comparada (`origin/main`): `0f3fefe550a2e40d579ae55c3f3176d1117593e6`, en worktree temporal detached fuera del repositorio principal.
+- Toolchain: `stable-x86_64-unknown-linux-gnu`; `rustfmt 1.12.0-stable (4fe83d837d 2026-12-22)`.
+- Comando exacto: `cargo fmt --all -- --check`.
+- Resultado HEAD: código de salida `1`; **15 archivos con diferencias de formato** y 193 bloques `Diff in` en la salida:
+  - `src/cli.rs`
   - `src/core/config.rs`
   - `src/core/curl_config.rs`
   - `src/core/dns.rs`
@@ -311,23 +315,83 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   - `src/core/state.rs`
   - `src/core/tun2socks.rs`
   - `src/gui.rs`
+  - `src/main.rs`
   - `src/pidfile.rs`
   - `src/process_identity.rs`
-- No formatear esos archivos como parte de una unidad que no los modifica.
-- Las comprobaciones individuales deben limitarse realmente a los archivos
-  objetivo. No asumir que `skip_children=true` es una garantía estable de
-  `rustfmt`; es una opción inestable.
+- Resultado `origin/main`: código de salida `1`; **16 archivos con diferencias** y 177 bloques `Diff in`: los 15 anteriores más `src/core/nm.rs`.
+- Comparación:
+  - PRESENTE EN BASELINE PUBLICADO: los 15 archivos restantes siguen con diferencias; no se reformatearon archivos ajenos.
+  - DESAPARECIDO: `src/core/nm.rs` tenía diferencias en `origin/main` y ya no las tiene en HEAD (fue formateado en unidad posterior).
+  - SOLO EN HEAD ACTUAL: ninguno.
+  - No comprobables: ninguno; el comando se ejecutó completo.
+- Estado real: el repositorio **no cumple** `cargo fmt --all -- --check` global. Las comprobaciones individuales deben limitarse a los archivos objetivo; no se usa `skip_children=true` como garantía estable ni se formatea el repositorio completo en QA-01.
 
-## 6. Baseline de Clippy
+## 6. Baseline de compilación, Clippy y calidad general
 
-- Estado: PENDIENTE DE ESTABLECER.
-- No hay salida verificable registrada para la referencia actual.
-- Debe ejecutarse en una unidad adecuada:
-  `cargo clippy --all-targets --all-features`.
-- Deben guardarse commit, fecha, `rustc --version`,
-  `cargo clippy --version`, comando exacto y salida completa.
-- No clasificar advertencias como preexistentes sin esta ejecución de
-  referencia.
+- Fecha de ejecución: 2027-01-01.
+- HEAD local: `e3ec21047ed7a3bb648d3f8ccfb6320f4e3d204b`.
+- Referencia publicada comparada: `origin/main` = `0f3fefe550a2e40d579ae55c3f3176d1117593e6` (worktree temporal detached, mismo toolchain y flags).
+- Entorno: CachyOS Linux, kernel `7.4.0-6-cachyos`, `x86_64`.
+- Toolchain:
+  - `rustc 1.101.0 (4fe83d837d 2026-12-22)` (`LLVM 23.1.8`).
+  - `cargo 1.101.0 (6b5fa4792 2026-12-16)`.
+  - `clippy 0.1.101 (4fe83d837d 2026-12-22)` (componente `clippy` instalado previamente con `rustup component add clippy`; retirada: `rustup component remove clippy`).
+  - `rustfmt 1.12.0-stable (4fe83d837d 2026-12-22)`.
+- Comandos ejecutados en HEAD:
+  - `cargo check --locked --message-format=json` → código `0`.
+  - `cargo test --locked` → código `0`; **71 pruebas de librería + 127 del binario = 198 aprobadas, 0 fallidas, 0 omitidas**; doc-tests 0.
+  - `cargo build --release --locked --message-format=json` → código `0`, 5 advertencias de compilación.
+  - `cargo clippy --all-targets --all-features --locked --message-format=json` → código `0`.
+- Inventario de advertencias de compilación (`cargo check` y `cargo build --release`, idéntico en ambos, todas en target `proxy-manager`):
+  1. `src/main.rs:53:60` `unused_imports`: `unused import: ResultadoPropiedadNm` — PRESENTE EN BASELINE PUBLICADO.
+  2. `src/main.rs:5249:9` `unused_variables`: `unused variable: conn` — PRESENTE EN BASELINE PUBLICADO.
+  3. `src/main.rs:1657:4` `dead_code`: `function eliminar_registro_nm_con is never used` — PRESENTE EN BASELINE PUBLICADO.
+  4. `src/main.rs:1705:4` `dead_code`: `function eliminar_registro_nm_en is never used` — PRESENTE EN BASELINE PUBLICADO.
+  5. `src/main.rs:1717:4` `dead_code`: `function escribir_registro_nm_actual is never used` — PRESENTE EN BASELINE PUBLICADO.
+  - `origin/main`: mismas 5 advertencias en check/release; no aparecen nuevas ni desaparecen en compilación normal.
+- Inventario Clippy (`cargo clippy --all-targets --all-features --locked`):
+  - HEAD: **72 diagnósticos warning**, 0 errores.
+  - `origin/main`: **71 diagnósticos warning**, 0 errores.
+  - Agrupación HEAD (se cuentan apariciones por target; algunos diagnósticos de librería se repiten en targets normal/test):
+    - `clippy::field_reassign_with_default`: 2× `src/core/config.rs`; 1× `src/core/socks5.rs`; 2× `src/gui.rs`; 13× `src/main.rs` (tests/estructuras con `Default::default()` y asignaciones posteriores).
+    - `clippy::collapsible_if`: 12× `src/gui.rs`; 4× `src/main.rs`.
+    - `clippy::io_other_error`: 2× `src/gui.rs`; 11× `src/main.rs`.
+    - `clippy::doc_lazy_continuation`: 2× `src/main.rs:4890`.
+    - `clippy::too_many_arguments`: 2× `src/main.rs:4891` (`limpiar_sesion_proxy_con`, 10 args).
+    - `clippy::redundant_closure`: 2× `src/main.rs:4799`.
+    - `clippy::match_like_matches_macro`: 2× `src/main.rs:1020`.
+    - `clippy::manual_find`: 2× `src/main.rs`.
+    - `clippy::suspicious_open_options`: 2× `src/main.rs:8538` (`file opened with create, but truncate behavior not defined`).
+    - `clippy::manual_contains`: 1× `src/main.rs:9092`.
+    - `clippy::manual_repeat_n`: 1× `src/main.rs:10717`.
+    - `clippy::needless_as_bytes`: 1× `src/main.rs`.
+    - `clippy::type_complexity`: 1× `src/main.rs:11464`.
+    - `unused_imports`: 2× `src/main.rs` (`ResultadoPropiedadNm`, normal/test).
+    - `unused_variables`: 2× `src/main.rs` (`conn`, normal/test).
+    - `dead_code`: `eliminar_registro_nm_con` 1×, `eliminar_registro_nm_en` 1×, `escribir_registro_nm_actual` 2× en `src/main.rs`.
+    - `unused_mut`: 1× `src/core/nm.rs:2372` (prueba `evaluacion_psk_...`, `let mut m = MockNm::default()` no requiere `mut`).
+  - Comparación con `origin/main`:
+    - PRESENTE EN BASELINE PUBLICADO: 71 diagnósticos equivalentes (mismos códigos/mensajes/archivos; las líneas pueden desplazarse).
+    - SOLO EN HEAD ACTUAL: `unused_mut` en `src/core/nm.rs:2372` (1 aparición, en pruebas de SEC-01V/DNS-01).
+    - DESAPARECIDO: ninguno.
+- Clasificación y prioridad:
+  - CRÍTICA: ninguna advertencia con impacto directo de seguridad/credenciales/fail-closed demostrado en el baseline.
+  - ALTA: revisar en unidad independiente `clippy::suspicious_open_options` en `src/main.rs:8538` (apertura con `create` sin `truncate` explícito; verificar que sea una escritura/creación intencional y no un riesgo de contenido residual o condición de carrera). No se atribuye a un commit concreto sin auditoría adicional.
+  - MEDIA: `dead_code` de funciones auxiliares de persistencia `nm-ownership` (`eliminar_registro_nm_con`, `eliminar_registro_nm_en`, `escribir_registro_nm_actual`), `unused_variables conn`, `unused_imports ResultadoPropiedadNm`, `clippy::too_many_arguments`/`type_complexity` y `doc_lazy_continuation`; conviene limpiarlas o justificar su retirada en una unidad de calidad independiente sin alterar comportamiento.
+  - BAJA: `field_reassign_with_default`, `collapsible_if`, `io_other_error`, `manual_find`, `manual_contains`, `manual_repeat_n`, `needless_as_bytes`, `match_like_matches_macro`, `redundant_closure`; son mejoras de estilo/mantenimiento.
+  - INFORMATIVA: `unused_mut` en prueba de `src/core/nm.rs`; corregirlo requiere solo quitar `mut` en una prueba, pero QA-01 no modifica código.
+- Estado real de calidad (criterios distintos):
+  - Compilación normal y release: correcta con 5 advertencias.
+  - Tests: correctos (198 aprobados, 0 fallidos), con mocks; no son validación real.
+  - Clippy: sin errores, **no limpio** (72 warnings en HEAD).
+  - Formato global: **no cumple** `cargo fmt --all -- --check` (15 archivos con diferencias; 16 en `origin/main`, desaparece `src/core/nm.rs`).
+- Herramientas no disponibles: ninguna necesaria para este baseline; `clippy` y `rustfmt` disponibles. No se instalaron herramientas nuevas en QA-01.
+- Limitaciones: la salida JSON se analizó por diagnóstico estructurado (`compiler-message`, nivel `warning`), no por líneas de texto; la caché de compilación del worktree baseline reutilizó dependencias sin modificar `Cargo.lock`. El worktree temporal se eliminó tras la comparación. No se modificó red, servicios, NetworkManager ni systemd-resolved reales.
+- Unidades posteriores recomendadas (no ejecutadas en QA-01):
+  1. revisar `clippy::suspicious_open_options` en la apertura de archivo de `src/main.rs:8538`;
+  2. retirar o justificar código muerto de persistencia NM y variable/import sin uso;
+  3. corregir `unused_mut` de prueba en `src/core/nm.rs`;
+  4. abordar formato global en una unidad dedicada si se decide normalizar el repositorio (sin mezclar con cambios funcionales).
 
 ## 7. Pruebas manuales y validación sobre el sistema real
 
