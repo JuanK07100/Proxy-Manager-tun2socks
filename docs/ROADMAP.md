@@ -1,6 +1,6 @@
 # ROADMAP — Proxy Manager
 
-Estado de referencia: commit `429d8bfc3d1102363a5b3a0f164bc0d5ed170b62`.
+Estado de referencia: commit `0f3fefe550a2e40d579ae55c3f3176d1117593e6` (`feat(nm-01h): complete NM ownership recovery and documentation`), publicado en `origin/main` y verificado el 2027-01-01.
 Fecha de revisión: 2027-01-01.
 
 Este documento registra fases arquitectónicas, unidades funcionales completadas,
@@ -59,6 +59,13 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 - Limitación de validación: no se probaron rutas, TUN, DNS ni nftables sobre la
   red real del host.
 
+### NM-01 — Propiedad de perfiles NetworkManager (A–H)
+
+- Estado: IMPLEMENTADO Y PUBLICADO; VALIDACIÓN REAL DE NETWORKMANAGER PENDIENTE (V-01).
+- Commit final NM-01H: `0f3fefe550a2e40d579ae55c3f3176d1117593e6`.
+- Resultado: registro `/etc/proxy-manager/nm-ownership`, identificación por UUID, creación recuperable, reparación con deriva confirmada, adopción legacy explícita, protección del ciclo de vida, estado Ethernet v2 y recuperación conservadora.
+- Validación: pruebas automatizadas con mocks (69 librería + 118 binario en la ejecución final de NM-01H), `cargo check`, `cargo build --release` y `git diff --check`. No se validó NetworkManager real ni se modificaron perfiles, rutas, DNS o nftables del host.
+
 ## 2. Incumplimientos y deuda técnica pendiente
 
 ### NM-01. Propiedad de perfiles NetworkManager
@@ -98,12 +105,55 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   - NM-01E: proteccion del perfil Ethernet reutilizando el modelo comun (completado).
   - NM-01F: adopcion legacy explicita con confirmacion en CLI/GUI y revalidacion previa al registro (completado, pruebas con mocks).
   - NM-01G: ciclo de vida por UUID verificado, estado Ethernet v2 y restauracion conservadora (completado, pruebas con mocks).
-  - NM-01H: recuperacion conservadora de `creating`/`preparing`/`owned`, pruebas de regresion, README y Graphify (completado).
+  - NM-01H: recuperacion conservadora de `creating`/`preparing`/`owned`, pruebas de regresion, README y Graphify (completado en `0f3fefe550a2e40d579ae55c3f3176d1117593e6`).
 - Validación: pruebas automatizadas con mocks y directorios temporales
   (`cargo test`, 69 pruebas de librería y 118 del binario en la validación
   final); `cargo check` y `cargo build --release`; `git diff --check`.
   No se validó NetworkManager real ni se modificaron perfiles, rutas, DNS o
   nftables del host. Clippy no está disponible (`cargo-clippy` no instalado).
+
+### SEC-01. Exposicion de la contraseña WPA en argv e IPC interno
+
+- Estado: PENDIENTE DE CORRECCIÓN.
+- Prioridad: ALTA.
+- Descripción: la contraseña WPA del hotspot se transmite actualmente en argumentos de proceso y puede quedar visible en la línea de comandos.
+- Evidencia comprobada en el código publicado (`0f3fefe550a2e40d579ae55c3f3176d1117593e6`):
+  - `src/gui.rs`, función `run_action()`: la contraseña se incorpora a `extra_args` y se entrega al proceso hijo como argumento de `--internal-action`; la acción `repair-hotspot` puede recibir esa contraseña.
+  - `src/main.rs`, función `run_internal_action()`: recupera la contraseña desde `args` y `solicitud_hotspot()` incorpora `wifi-sec.psk` y el valor secreto a `add_args`.
+  - `src/main.rs`, función `ejecutar_nmcli()`: ejecuta `Command::new("nmcli").args(...)`; la contraseña puede aparecer también en argv del proceso `nmcli` durante la creación/reparación del perfil.
+- Objetivo: eliminar la exposición de la contraseña WPA en argv e IPC interno mediante un canal seguro y validado.
+- Criterio de resolución:
+  - ninguna contraseña WPA en argv del proceso GUI ni de acciones internas;
+  - ninguna contraseña WPA en argv de `nmcli`;
+  - ninguna exposición en logs, historial de acciones, diagnósticos, manifiestos, registros ni mensajes de error;
+  - transporte de secretos por un canal seguro y validado;
+  - pruebas con credenciales ficticias identificables (`SOCKS_USER_MARKER_2026`/marcadores equivalentes para WPA) verificando argv, logs, diagnósticos y errores;
+  - comprobación efectiva con NetworkManager real en entorno aislado;
+  - no asumir que `nmcli --ask` u otra opción resuelve el problema sin demostrarlo.
+- Nota: SEC-01 no está resuelto por NM-01; NM-01 solo documenta la propiedad de perfiles y no modifica la deuda de argv/IPC de la contraseña WPA.
+
+### V-01. Validacion real de la version publicada anterior a SEC-01
+
+- Estado: BLOQUEADO POR ENTORNO.
+- Prioridad: ALTA.
+- Evidencia: revisión del entorno de desarrollo el 2027-01-01. No hay una VM desechable disponible: se detectó `systemd-nspawn` y `/dev/kvm`, pero no `virsh`/`virt-install`/`virt-manager`, `qemu-system-x86_64`/`qemu-img`, `VBoxManage`, `vagrant`, `docker`, `podman` ni `firecracker`, y no se localizó imagen/VM configurada. No se instalaron paquetes ni se modificó el host. `systemd-nspawn` no sustituye a una VM aislada con servicios reales y snapshot recuperable para validar NetworkManager/nftables/TUN.
+- Objetivo: validar la versión publicada actual (`0f3fefe550a2e40d579ae55c3f3176d1117593e6`) en una VM desechable, aislada y con snapshot recuperable antes de implementar SEC-01.
+- Escenarios previstos:
+  - F3-02: política `forward_guard` `drop`, excepciones esperadas, tráfico autorizado hacia TUN, tráfico no contemplado bloqueado, retorno de conexiones establecidas y ausencia de reglas de aislamiento de clientes sobre el upstream.
+  - F3-03: recuperación residual con kill switch previamente instalado, la recuperación residual nunca retira el kill switch, desactivación explícita solo tras confirmar limpieza, conservación de `PIDFILE`/`STATE` ante fallos parciales, estados indeterminados no tratados como éxito, fallo de `tun2socks` sin salida directa y restauración/verificación de rutas, TUN y DNS.
+  - NM-01: creación de perfiles hotspot/Ethernet, registro de propiedad y UUID, activación/desactivación, reparación de perfil propio, rechazo de perfiles ajenos y conflictos de nombre, deriva externa, adopción legacy explícita, recuperación `creating`/`preparing`/`owned` y fallos parciales con persistencia.
+  - Línea base SEC-01: comprobar con contraseña ficticia si aparece en argv de la acción interna, argv de `nmcli`, logs, historial, diagnósticos, mensajes de error o archivos de estado.
+- Criterios de aceptación: cada escenario clasificado como PASS/FAIL/BLOCKED/NOT TESTED en VM real, con condiciones iniciales, acciones, resultados y recursos residuales; ninguna prueba real sobre el P51; credenciales exclusivamente ficticias; misma versión publicada sin modificar código.
+- Restricciones del entorno: VM desechable y aislada con snapshot recuperable; privilegios solo dentro del invitado; sin compartir ni modificar perfiles NetworkManager, rutas, nftables, DNS o servicios del host. Mientras no exista VM, V-01 permanece BLOQUEADO POR ENTORNO y no se sustituye por pruebas unitarias/mocks ni por pruebas sobre el host.
+- Nota: V-01 no se ha ejecutado; no hay resultados PASS/FAIL registrados.
+
+### V-02. Regresion posterior a SEC-01
+
+- Estado: PENDIENTE.
+- Prioridad: ALTA.
+- Objetivo: repetir en entorno aislado las pruebas de V-01 y los escenarios de creación/reparación hotspot/Ethernet afectados por SEC-01, tras corregir la exposición de la contraseña WPA.
+- Evidencia: pendiente de SEC-01; debe cubrir argv de GUI/acción interna y `nmcli`, transporte de secretos, logs, diagnósticos, errores y funcionamiento real con NetworkManager.
+- Criterios de aceptación: comportamiento funcional equivalente o mejor, ausencia verificable de la contraseña en argv/logs/diagnósticos/archivos temporales, y resultados reales registrados por escenario en VM aislada. No se considera aprobada por pruebas con mocks.
 
 ### DNS-01. Clasificación de errores al consultar systemd-resolved
 
@@ -128,6 +178,8 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   declara `Ausente`.
 
 ## 3. Limitaciones conocidas
+
+EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse temporalmente aceptadas durante la estabilización personal mientras sigan visibles, no oculten sus riesgos y mantengan su criterio de revisión. Deben reabrirse si V-01 o el uso real revelan un problema relacionado. DNS-01 permanece pendiente en la ruta de trabajo y no se resuelve por considerarse aceptada.
 
 ### EST-01. STATE corrupto o incompleto durante la limpieza
 

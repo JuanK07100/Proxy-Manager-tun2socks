@@ -21,7 +21,9 @@ Arquitectura de aplicación:
 - systemd-resolved para DNS.
 - tun2socks v2.7.0 como implementación SOCKS5/TUN actual.
 
-El proyecto es personal y de código abierto. Se permiten correcciones de bugs, nuevas funcionalidades y mejoras arquitectónicas. También se permite un rediseño profundo cuando exista evidencia de que la implementación actual es insegura o técnicamente inadecuada.
+Objetivo principal actual: conseguir una aplicación funcional, estable y segura para uso personal en el ThinkPad P51 con CachyOS. La compatibilidad objetivo se limita a Arch/CachyOS y Fedora, sin ampliar prematuramente la matriz de plataformas. El proyecto es de código abierto y la posibilidad de distribución a otros usuarios queda para una etapa posterior, condicionada a que exista interés real. No invertir prematuramente en empaquetado, instaladores múltiples ni arquitectura para escenarios de distribución no demostrados; las decisiones actuales deben preservar la posibilidad razonable de ampliar el proyecto más adelante.
+
+Se permiten correcciones de bugs, nuevas funcionalidades y mejoras arquitectónicas. También se permite un rediseño profundo cuando exista evidencia de que la implementación actual es insegura o técnicamente inadecuada.
 
 No realizar reescrituras completas por preferencia estilística.
 
@@ -47,15 +49,16 @@ Comprueba que las rutas existan antes de utilizarlas. No inventes ni dupliques d
 
 ## 2. Estado actual del proyecto
 
-La última revisión del repositorio realizada el 29 de diciembre de 2026 identificó:
+Revisión comprobada el 2027-01-01:
 
-- HEAD: `fdea19f245d5c50fe468b9cdcfbc9081a909766d`.
-- `src/main.rs`: 4.943 líneas, SHA `e235cd31337ad727670161e4f65a16b96f1a54c3`.
-- `src/gui.rs`: 2.441 líneas, SHA `7b9cc42474abcab59f5f258882996ef290563d2e`.
+- Rama actual: `main`.
+- HEAD local: `0f3fefe550a2e40d579ae55c3f3176d1117593e6`.
+- HEAD remoto (`origin/main` / `refs/heads/main`): `0f3fefe550a2e40d579ae55c3f3176d1117593e6`.
+- Estado de sincronización: local y remoto sincronizados, sin divergencia.
 - `Cargo.toml`: versión `2.0.0`, edición Rust 2021.
 - Dependencias directas: `libc`, `sha2`, `zip` y `eframe`.
 
-Este estado es una referencia histórica, no una garantía de que el repositorio siga en ese commit.
+No se mantienen aquí números de línea ni SHA individuales de archivos porque quedan obsoletos rápidamente; el estado verificable debe obtenerse del repositorio y de `docs/ROADMAP.md`.
 
 **Antes de cada tarea:**
 1. Comprueba la rama y el commit actual.
@@ -107,13 +110,14 @@ proxy-manager/
         │   └── ownership.rs
         ├── hotspot.rs
         ├── interfaces.rs
+        ├── nm.rs
         ├── proxy.rs
         ├── socks5.rs
         ├── state.rs
         └── tun2socks.rs
 ```
 
-La lógica pura reutilizable está extraída a la biblioteca compartida `src/lib.rs` bajo `src/core/`. `main.rs` conserva la coordinación de la aplicación, la persistencia, las operaciones del sistema (NetworkManager, `ip`, `nft`, `resolvectl`, `sysctl`, `/sys`, `/proc`, archivos y procesos), el ciclo de vida del proxy y de la compartición, el diagnóstico y las acciones internas. `cli.rs` contiene el menú interactivo y delega las operaciones en `main.rs`. `gui.rs` contiene la interfaz eframe/egui, el estado visual y la ejecución de tareas; sigue acoplada al binario mediante `use super::*`. Los módulos `pidfile.rs` y `process_identity.rs` permanecen como módulos auxiliares del binario.
+La lógica pura reutilizable está extraída a la biblioteca compartida `src/lib.rs` bajo `src/core/`. `core::nm` contiene el modelo, serialización y evaluación pura de propiedad de perfiles NetworkManager (registro `nm-ownership`), el adaptador tipado (`NmBackend`/`NmRegistry`) y la lógica de creación, reparación, adopción legacy y recuperación conservadora; los adaptadores reales de `nmcli` y la persistencia segura permanecen en `main.rs`. `main.rs` conserva la coordinación de la aplicación, la persistencia, las operaciones del sistema (NetworkManager, `ip`, `nft`, `resolvectl`, `sysctl`, `/sys`, `/proc`, archivos y procesos), el ciclo de vida del proxy y de la compartición, el diagnóstico y las acciones internas. `cli.rs` contiene el menú interactivo y delega las operaciones en `main.rs`. `gui.rs` contiene la interfaz eframe/egui, el estado visual y la ejecución de tareas; sigue acoplada al binario mediante `use super::*`. Los módulos `pidfile.rs` y `process_identity.rs` permanecen como módulos auxiliares del binario.
 
 La Fase 2 de modularización está completada según la auditoría de F2-18. Esta separación no implica que las operaciones privilegiadas estén desacopladas: el helper privilegiado, `ProxyBackend`, PolicyKit, `status.json` y la separación de privilegios descrita en este documento siguen pendientes en fases posteriores.
 
@@ -136,18 +140,18 @@ Por ello, el agente de implementación debe trabajar con un alcance controlado.
 
 ### Operaciones prohibidas sobre el sistema anfitrión
 
-Durante las tareas de desarrollo:
+Durante las tareas de desarrollo sobre el sistema anfitrión (P51):
 
-- No ejecutes `sudo` ni `pkexec`.
-- No ejecutes comandos que modifiquen la red real del equipo.
-- No instales, elimines ni modifiques servicios, paquetes, binarios, reglas de firewall o políticas de PolicyKit.
-- No modifiques perfiles reales de NetworkManager.
-- No cambies rutas, interfaces, DNS, sysctl ni reglas nftables del equipo anfitrión.
-- No habilites ni deshabilites servicios del sistema.
+- No ejecutes `sudo` ni `pkexec` sobre el host.
+- No ejecutes comandos que modifiquen la red real del P51.
+- No instales, elimines ni modifiques servicios, paquetes, binarios, reglas de firewall o políticas de PolicyKit del host.
+- No modifiques perfiles reales de NetworkManager del host.
+- No cambies rutas, interfaces, DNS, sysctl ni reglas nftables del host.
+- No habilites ni deshabilites servicios del sistema del host.
 - No realices pruebas que puedan interrumpir la conectividad del usuario.
 - No ejecutes operaciones destructivas para intentar reproducir un fallo.
 
-Las pruebas relacionadas con red deben utilizar mocks, dobles de prueba o entornos aislados que no alteren la configuración real del anfitrión. Si una prueba necesita privilegios, modificar el sistema anfitrión o afectar la conectividad, no la ejecutes; informa la limitación y deja esa validación pendiente.
+Las pruebas relacionadas con red deben utilizar mocks, dobles de prueba o entornos aislados que no alteren la configuración real del anfitrión. Se permite utilizar privilegios administrativos exclusivamente dentro de una VM desechable y aislada, con snapshot recuperable, cuando la prueba real los requiera. La VM no debe compartir ni modificar perfiles NetworkManager, rutas, reglas nftables, DNS ni servicios del host. Si no existe un entorno aislado disponible, no se improvisa sobre el host: informa la limitación y deja la validación pendiente.
 
 No uses `sh -c` ni construcciones que interpolen argumentos en una cadena de shell cuando puedas invocar el programa directamente con sus argumentos separados.
 
@@ -1110,6 +1114,21 @@ No asumir que una distribución ofrece exactamente la misma versión de nftables
 
 El siguiente orden es la referencia de trabajo. Puede cambiarse si una dependencia técnica lo justifica y se documenta.
 
+### Secuencia operativa inmediata (prioridad actual)
+
+Antes de ampliar la arquitectura:
+
+1. V-01: validar en un entorno aislado la versión publicada actual, antes de cambiar código.
+2. SEC-01: eliminar la exposición de la contraseña WPA en argv e IPC interno.
+3. V-02: repetir las pruebas pertinentes después de SEC-01.
+4. DNS-01: corregir la distinción entre servicio `systemd-resolved` inactivo y error de consulta.
+5. QA-01: establecer baseline de calidad, revisar warnings, formato y disponibilidad de Clippy.
+6. Estabilización personal: probar funcionamiento habitual, recuperación, persistencia, diagnóstico y seguridad en el P51 con CachyOS.
+
+Las fases arquitectónicas 3 y 4 se mantienen como objetivos posteriores y no son el siguiente paso inmediato mientras existan problemas de seguridad y validación pendientes. La fase 5 se aplaza hasta que exista una necesidad técnica demostrada. La fase 6 se ampliará cuando la aplicación requiera formalmente manifiesto, journal, migración y desinstalación completa. La fase 7 se abordará cuando exista interés real en distribuir la aplicación. Estas fases no deben convertirse en trabajo inmediato solo porque estén descritas en la arquitectura objetivo.
+
+### Fases históricas y arquitectónicas
+
 ### Fase 0 — Baseline y prototipos
 
 - Confirmar commit y estado local.
@@ -1191,7 +1210,7 @@ Solo después de superar las pruebas técnicas:
 
 ## 22. Criterios de aceptación globales
 
-La migración no se considera terminada hasta cumplir:
+Estos criterios corresponden a la finalización de la migración arquitectónica completa (fases 3–7) y no son una exigencia para implementar prematuramente todas esas fases antes de estabilizar la aplicación personal. La migración no se considera terminada hasta cumplir:
 
 1. GUI y CLI no requieren ejecutarse como root.
 2. Las operaciones administrativas se autorizan mediante el helper.
@@ -1224,9 +1243,9 @@ No ampliar el alcance de una tarea sin necesidad.
 
 Cuando una tarea esté terminada, entregar un informe breve, preciso y verificable.
 
-## 24. Git: inspección, commits y publicación automática
+## 24. Git: inspección, commits y publicación manual autorizada
 
-El agente ejecutor realiza las validaciones, crea el commit local y publica automáticamente en `origin/main` cuando se cumplan todas las condiciones de esta sección. No es necesario añadir un script de publicación.
+El agente ejecutor realiza las validaciones y crea commits locales revisables al completar cada unidad aprobada. No publica automáticamente en `origin/main`: la publicación requiere solicitud o autorización expresa del usuario y no se asume que la autorización para crear un commit incluya la de publicarlo.
 
 ### 24.1. Inspección obligatoria antes de editar
 
@@ -1239,7 +1258,7 @@ El agente ejecutor realiza las validaciones, crea el commit local y publica auto
 7. Inspecciona `git status --short`, los cambios rastreados y los archivos sin seguimiento.
 8. Inspecciona los diffs y el estado del índice (`git diff --cached`).
 
-Para publicar automáticamente, la tarea debe comenzar sobre `main`, con HEAD sincronizado con `origin/main` y sin commits locales pendientes de publicación. Si estas condiciones no se cumplen, no cambies de rama, no hagas pull, merge, rebase ni reset, no sobrescribas cambios existentes y detén la publicación informando la situación.
+Antes de cualquier publicación autorizada, la rama debe ser `main` y deben revisarse los cambios locales y remotos. Si la rama local no está sincronizada con `origin/main`, existe divergencia, hay cambios ajenos mezclados o el remoto avanzó, no cambies de rama, no hagas pull, merge, rebase, reset ni force push; conserva el trabajo y detente informando la situación.
 
 ### 24.2. Protección de cambios ajenos
 
@@ -1262,9 +1281,14 @@ Está prohibido utilizar `git add -A`, `git add .`, `git reset`, `git rebase`, `
 - Usa un mensaje de commit descriptivo y coherente con el cambio.
 - No modifiques ni reemplaces commits anteriores.
 
-### 24.4. Push automático y verificación
+### 24.4. Publicación manual autorizada y verificación
 
-Cuando todas las validaciones aplicables hayan pasado:
+1. Crea commits locales revisables al completar cada unidad aprobada.
+2. No hagas push automáticamente tras crear un commit.
+3. Publica únicamente cuando el usuario lo solicite o autorice expresamente; la autorización para crear un commit no autoriza su publicación.
+4. No alteres commits existentes (`amend`, `rebase`, `reset` ni force push).
+
+Cuando exista autorización expresa de publicación:
 
 1. Comprueba que el commit contiene únicamente los cambios de la tarea.
 2. Comprueba que el árbol de trabajo no contiene cambios ajenos que comprometan la publicación.
@@ -1274,7 +1298,7 @@ Cuando todas las validaciones aplicables hayan pasado:
 6. Comprueba el SHA remoto con `git ls-remote origin refs/heads/main`.
 7. Verifica que el SHA remoto coincide exactamente con el commit local publicado.
 
-La publicación está autorizada sin confirmación adicional cuando se cumplen todas las condiciones. No publiques si alguna validación obligatoria falla, hay cambios ajenos mezclados, el estado Git no es el esperado, el remoto avanzó o existe divergencia, no se puede comprobar el resultado, el commit contiene archivos no autorizados o la documentación/artefactos obligatorios están desactualizados. Si el push es rechazado porque el remoto avanzó, no lo fuerces ni resuelvas la divergencia automáticamente: conserva el commit local e informa.
+No publiques si alguna validación obligatoria falla, hay cambios ajenos mezclados, el estado Git no es el esperado, el remoto avanzó o existe divergencia, no se puede comprobar el resultado o el commit contiene archivos no autorizados. Si el push es rechazado porque el remoto avanzó, no lo fuerces ni resuelvas la divergencia automáticamente: conserva el commit local e informa.
 
 Nunca afirmes que el push fue exitoso sin comprobar que el SHA remoto coincide con el commit local.
 

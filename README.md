@@ -172,6 +172,10 @@ Menú numerado clásico:
 12) Activar comparticion Ethernet (Askey)
 13) Desactivar comparticion Ethernet
 14) Consultar estado Ethernet/clientes
+15) Adoptar perfil hotspot legacy (confirmacion explicita)
+16) Adoptar perfil Ethernet legacy (confirmacion explicita)
+17) Crear/reparar perfil hotspot
+18) Crear/reparar perfil Ethernet
 0) Salir
 ```
 
@@ -615,7 +619,7 @@ sudo nft list table inet p51_proxy_guard | grep 'dport 68'
 
 - `umask(077)` al arrancar → todos los archivos nuevos son `0600`.
 - `/etc/proxy-manager.conf` con permisos `0600`, propietario root.
-- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. U1A-5 añadió el registro persistente de propiedad nftables (`/etc/proxy-manager/nft-ownership`, esquema 2), la marca `pm_owner_<token>` y el preflight de desactivación. Las consultas nftables distinguen tabla ausente de error indeterminado; una tabla ajena, modificada o no verificable no se elimina ni reemplaza. La compatibilidad real del formato de salida de `nft list tables`/`nft list table` entre Arch/CachyOS y Fedora queda pendiente de validación en ambas distribuciones. Siguen pendientes la contraseña WPA por argv a `nmcli`, el manifiesto completo de recursos y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
+- Las credenciales SOCKS5 se codifican con percent-encoding dentro de la URI del YAML; esto no es cifrado ni protección. Desde U1A-3 `tun2socks` recibe únicamente `--config <ruta_yaml>`: el YAML tipado se crea con root `0600` en `/run/proxy-manager/` (`0700`), contiene credenciales SOCKS5 recuperables mientras el proceso está activo y se elimina tras confirmar su terminación. El nivel de log es `warn`. U1A-2 pasó `curl` a `-q --config -` por stdin. U1A-5 añadió el registro persistente de propiedad nftables (`/etc/proxy-manager/nft-ownership`, esquema 2), la marca `pm_owner_<token>` y el preflight de desactivación. Las consultas nftables distinguen tabla ausente de error indeterminado; una tabla ajena, modificada o no verificable no se elimina ni reemplaza. La compatibilidad real del formato de salida de `nft list tables`/`nft list table` entre Arch/CachyOS y Fedora queda pendiente de validación en ambas distribuciones. La contraseña WPA del hotspot sigue expuesta en dos rutas de argv mientras SEC-01 permanezca pendiente: (1) la GUI la pasa como argumento de `--internal-action` (`run_action` en `src/gui.rs`, acción `repair-hotspot`); (2) la aplicación la incorpora a los argumentos de `nmcli` (`wifi-sec.psk` en `solicitud_hotspot`/`ejecutar_nmcli` en `src/main.rs`). Por tanto, no debe asumirse que la contraseña WPA esté protegida frente a argv; su corrección está registrada como SEC-01 en [docs/ROADMAP.md](docs/ROADMAP.md). Siguen pendientes el manifiesto completo de recursos y otros hallazgos de Fase 1 documentados en [docs/FASE_0_INFORME.md](docs/FASE_0_INFORME.md).
 - Validación de PID + `starttime` en `/proc/<pid>/stat` antes de enviar señales (protege contra reutilización de PID).
 - `flock` para instancia única.
 - Instalación atómica de `tun2socks` con `link()` (falla si el destino ya existe; no sobrescribe).
@@ -742,11 +746,17 @@ strip = true
 - `AGENTS.md` define las reglas, invariantes de seguridad y arquitectura
   objetivo; el ROADMAP no sustituye esas invariantes.
 - El ROADMAP distingue las fases arquitectónicas generales de `AGENTS.md` de las
-  unidades concretas ya completadas (F3-00, F3-02 y F3-03). Completar esas
-  unidades no implica completar una fase arquitectónica entera.
+  unidades concretas ya completadas (F3-00, F3-02, F3-03 y NM-01 A–H). Completar
+  esas unidades no implica completar una fase arquitectónica entera.
+- NM-01 está implementado y publicado: los perfiles NetworkManager administrados
+  se identifican por UUID y registro `/etc/proxy-manager/nm-ownership`, con
+  creación recuperable, reparación con deriva confirmada, adopción legacy
+  explícita y ciclo de vida protegido. Falta validar NetworkManager real (V-01).
 - Las pruebas de red actuales usan mocks. Las validaciones reales pendientes
   (nftables, rutas, TUN, NetworkManager, DNS, conectividad y suspensión) están
   registradas en el ROADMAP y no deben presentarse como ya verificadas.
+- SEC-01 (contraseña WPA en argv/IPC) está pendiente de corrección; V-01 está
+  bloqueado por entorno hasta disponer de una VM desechable aislada.
 
 ## Fase 0 y documentación de desarrollo
 
@@ -835,6 +845,7 @@ proxy-manager-rust/
     │   │   └── ownership.rs   # modelo, formato y validación semántica del registro de propiedad
     │   ├── hotspot.rs     # validación pura de perfiles NetworkManager de hotspot
     │   ├── interfaces.rs  # validación, clasificación y selección pura de interfaces de red
+    │   ├── nm.rs          # modelo de propiedad de perfiles NetworkManager, registro y adaptador tipado
     │   ├── proxy.rs       # interpretación de rutas y validación de coherencia del upstream
     │   ├── socks5.rs      # URI SOCKS5, conectividad TCP y negociación UDP ASSOCIATE
     │   ├── state.rs       # estado runtime compartido y modelo/parseo del estado persistente del proxy
@@ -843,7 +854,7 @@ proxy-manager-rust/
     └── process_identity.rs # interpretación pura de identidad de procesos
 ```
 
-La Fase 2 de modularización está completada: la biblioteca compartida (`src/lib.rs` y `src/core/`) aloja la lógica reutilizable extraída del binario (`config`, `curl_config`, `dns`, `ethernet`, `firewall`, `hotspot`, `interfaces`, `proxy`, `socks5`, `state` y `tun2socks`). El menú interactivo está separado en `cli.rs`, que delega las operaciones en `main.rs`. La coordinación de la aplicación, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la ejecución real de `ip`, el ciclo de vida del proxy, la persistencia del estado, la creación segura del archivo YAML, permisos, ejecución, supervisión y limpieza del proceso de `tun2socks` también permanecen en `main.rs`, al igual que la ejecución real de `nft`, la persistencia del registro de propiedad, los permisos y las transacciones de instalación y retirada del kill switch. La ejecución de `resolvectl`, la comprobación de `systemd-resolved` y la restauración DNS también permanecen en `main.rs`; `core::dns` solo planifica y evalúa la lógica DNS. Los adaptadores `nmcli`, `sysctl`, `iw`, las lecturas de archivos de estado y leases, la activación, desactivación y rollback de hotspot y Ethernet permanecen en `main.rs`; `core::hotspot` y `core::ethernet` solo validan perfiles y parámetros observados. La GUI, su estado visual y la presentación permanecen en `gui.rs`; actualmente sigue acoplada a `main.rs` mediante `use super::*` y no está separada del binario. La gestión segura de perfiles NetworkManager mediante manifiesto o helper sigue pendiente y no forma parte de la arquitectura implementada. La compatibilidad real del formato de salida de `nft` entre CachyOS/Arch y Fedora sigue pendiente de validación en ambas distribuciones; las pruebas unitarias actuales usan datos aislados y mocks, y no validan la configuración DNS real del sistema. La separación de privilegios, el helper, `ProxyBackend`, PolicyKit y `status.json` no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
+La Fase 2 de modularización está completada: la biblioteca compartida (`src/lib.rs` y `src/core/`) aloja la lógica reutilizable extraída del binario (`config`, `curl_config`, `dns`, `ethernet`, `firewall`, `hotspot`, `interfaces`, `nm`, `proxy`, `socks5`, `state` y `tun2socks`). El menú interactivo está separado en `cli.rs`, que delega las operaciones en `main.rs`. La coordinación de la aplicación, las acciones internas, la persistencia privilegiada, las operaciones del sistema y los adaptadores que leen `/sys` para autodetectar interfaces siguen concentradas en `main.rs`; la ejecución real de `ip`, el ciclo de vida del proxy, la persistencia del estado, la creación segura del archivo YAML, permisos, ejecución, supervisión y limpieza del proceso de `tun2socks` también permanecen en `main.rs`, al igual que la ejecución real de `nft`, la persistencia del registro de propiedad, los permisos y las transacciones de instalación y retirada del kill switch. La ejecución de `resolvectl`, la comprobación de `systemd-resolved` y la restauración DNS también permanecen en `main.rs`; `core::dns` solo planifica y evalúa la lógica DNS. Los adaptadores `nmcli`, `sysctl`, `iw`, las lecturas de archivos de estado y leases, la activación, desactivación y rollback de hotspot y Ethernet permanecen en `main.rs`; `core::hotspot` y `core::ethernet` solo validan perfiles y parámetros observados. `core::nm` contiene el modelo y la lógica pura de propiedad de perfiles NetworkManager; la persistencia segura de `/etc/proxy-manager/nm-ownership` y el adaptador real `nmcli` permanecen en `main.rs`. La GUI, su estado visual y la presentación permanecen en `gui.rs`; actualmente sigue acoplada a `main.rs` mediante `use super::*` y no está separada del binario. La gestión de perfiles NetworkManager por UUID y registro de propiedad está implementada y probada con mocks; la validación con NetworkManager real está pendiente (V-01). El manifiesto completo o helper privilegiado sigue pendiente y no forma parte de la arquitectura implementada. La compatibilidad real del formato de salida de `nft` entre CachyOS/Arch y Fedora sigue pendiente de validación en ambas distribuciones; las pruebas unitarias actuales usan datos aislados y mocks, y no validan la configuración DNS real del sistema. La separación de privilegios, el helper, `ProxyBackend`, PolicyKit y `status.json` no forman parte de la arquitectura implementada actualmente; pertenecen a fases posteriores.
 
 ---
 
