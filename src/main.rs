@@ -14,6 +14,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
@@ -43,6 +44,9 @@ use proxy_manager::core::firewall::{
 use proxy_manager::core::hotspot::HotspotProfile;
 use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
+};
+use proxy_manager::core::nm::{
+    parse_registro_propiedad_nm, serializar_registro_propiedad_nm, RegistroPropiedadNm,
 };
 use proxy_manager::core::proxy::{
     comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after, RutaUpstream,
@@ -79,6 +83,7 @@ const HOTSPOT_STATE: &str = "/run/proxy-hotspot-toggle.state";
 const ETHERNET_STATE: &str = "/run/proxy-ethernet-toggle.state";
 const NFT_OWNER_DIR: &str = "/etc/proxy-manager";
 const NFT_OWNER_FILE: &str = "nft-ownership";
+const NM_OWNER_FILE: &str = "nm-ownership";
 const LOCKFILE: &str = "/run/lock/proxy-manager.lock";
 const TUN2SOCKS_YAML_PREFIX: &str = "proxy-manager-";
 const TUN2SOCKS_YAML_SUFFIX: &str = ".yaml";
@@ -1410,6 +1415,305 @@ fn eliminar_registro_propietario_en(
     esperado: &NftOwnership,
 ) -> Result<(), String> {
     eliminar_registro_propietario_con(dir_path, uid_esperado, esperado, &fsync_real_fd)
+}
+
+// ------------------------- Propiedad de perfiles NetworkManager -------------------------
+static NM_OWNER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const NM_OWNER_LOCK_FILE: &str = "nm-ownership.lock";
+
+fn abrir_bloqueo_nm(dir: &File, uid_esperado: u32) -> Result<File, String> {
+    let cname = validar_nombre_runtime(NM_OWNER_LOCK_FILE)
+        .map_err(|e| format!("nombre de bloqueo NetworkManager invalido: {}", e))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "no se pudo abrir el archivo de bloqueo NetworkManager: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    validar_archivo_privado_fd(file.as_raw_fd(), uid_esperado, 0o600)
+        .map_err(|e| format!("archivo de bloqueo NetworkManager no seguro: {}", e))?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!(
+            "no se pudo bloquear el registro NetworkManager: {}",
+            e
+        ));
+    }
+}
+
+fn leer_contenido_registro_nm_en_dir(
+    dir: &File,
+    uid_esperado: u32,
+) -> Result<Option<String>, String> {
+    let mut archivo = match abrir_archivo_en_directorio(
+        dir,
+        NM_OWNER_FILE,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "no se pudo abrir el registro de propiedad NetworkManager de forma segura: {}",
+                e
+            ))
+        }
+    };
+    validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)
+        .map_err(|e| format!("registro de propiedad NetworkManager no seguro: {}", e))?;
+    let mut buf = Vec::new();
+    std::io::Read::take(&mut archivo, 16 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("no se pudo leer el registro de propiedad NetworkManager: {}", e))?;
+    if buf.len() > 16 * 1024 {
+        return Err("registro de propiedad NetworkManager demasiado grande".to_string());
+    }
+    let texto = String::from_utf8(buf).map_err(|_| {
+        "registro de propiedad NetworkManager no es UTF-8 valido".to_string()
+    })?;
+    Ok(Some(texto))
+}
+
+fn leer_contenido_registro_nm_en(
+    dir_path: &Path,
+    uid_esperado: u32,
+) -> Result<Option<String>, String> {
+    let dir = match abrir_directorio_privado(dir_path, false, uid_esperado) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "directorio de propiedad '{}' no seguro: {}",
+                dir_path.display(),
+                e
+            ))
+        }
+    };
+    leer_contenido_registro_nm_en_dir(&dir, uid_esperado)
+}
+
+fn leer_registro_nm_en(
+    dir_path: &Path,
+    uid_esperado: u32,
+) -> Result<Option<RegistroPropiedadNm>, String> {
+    match leer_contenido_registro_nm_en(dir_path, uid_esperado)? {
+        Some(texto) => parse_registro_propiedad_nm(&texto).map(Some),
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn escribir_registro_nm_con<FF, FD, FW, FR>(
+    dir_path: &Path,
+    uid_esperado: u32,
+    nuevo: &RegistroPropiedadNm,
+    esperado: Option<&RegistroPropiedadNm>,
+    sync_file: &FF,
+    sync_dir: &FD,
+    escribir_archivo: &FW,
+    renombrar: &FR,
+) -> Result<(), String>
+where
+    FF: Fn(RawFd) -> io::Result<()>,
+    FD: Fn(RawFd) -> io::Result<()>,
+    FW: Fn(&mut File, &[u8]) -> io::Result<()>,
+    FR: Fn(RawFd, &CString, RawFd, &CString) -> io::Result<()>,
+{
+    nuevo.validar()?;
+    let contenido = serializar_registro_propiedad_nm(nuevo)?;
+    let dir = abrir_directorio_privado(dir_path, true, uid_esperado)
+        .map_err(|e| format!("no se pudo preparar el directorio de propiedad: {}", e))?;
+    let _bloqueo = abrir_bloqueo_nm(&dir, uid_esperado)?;
+    let actual = match leer_contenido_registro_nm_en_dir(&dir, uid_esperado)? {
+        Some(texto) => Some(parse_registro_propiedad_nm(&texto)?),
+        None => None,
+    };
+    if actual.as_ref() != esperado {
+        return Err(
+            "el registro de propiedad NetworkManager cambio o no coincide con el esperado; no se sobrescribe"
+                .to_string(),
+        );
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let contador = NM_OWNER_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let temp_name = format!(
+        "{}.tmp-{}-{}-{}",
+        NM_OWNER_FILE,
+        std::process::id(),
+        nanos,
+        contador
+    );
+    let ctemp = validar_nombre_runtime(&temp_name)
+        .map_err(|e| format!("nombre temporal de propiedad NetworkManager invalido: {}", e))?;
+    let cname = validar_nombre_runtime(NM_OWNER_FILE).map_err(|e| {
+        format!(
+            "nombre de registro de propiedad NetworkManager invalido: {}",
+            e
+        )
+    })?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            ctemp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "no se pudo crear el temporal del registro NetworkManager: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let mut archivo = unsafe { File::from_raw_fd(fd) };
+    let resultado = (|| -> io::Result<()> {
+        validar_archivo_privado_fd(archivo.as_raw_fd(), uid_esperado, 0o600)?;
+        escribir_archivo(&mut archivo, contenido.as_bytes())?;
+        sync_file(archivo.as_raw_fd())?;
+        Ok(())
+    })();
+    drop(archivo);
+    if let Err(e) = resultado {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), ctemp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "no se pudo escribir o sincronizar el registro NetworkManager; no se declara persistencia: {}",
+            e
+        ));
+    }
+    if let Err(err) = renombrar(
+        dir.as_raw_fd(),
+        &ctemp,
+        dir.as_raw_fd(),
+        &cname,
+    ) {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), ctemp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "no se pudo actualizar atomicamente el registro NetworkManager: {}",
+            err
+        ));
+    }
+    if let Err(e) = sync_dir(dir.as_raw_fd()) {
+        return Err(format!(
+            "rename completado pero fsync del directorio fallo: estado ambiguo; registro NetworkManager conservado: {}",
+            e
+        ));
+    }
+    Ok(())
+}
+
+fn escribir_registro_nm_en(
+    dir_path: &Path,
+    uid_esperado: u32,
+    nuevo: &RegistroPropiedadNm,
+    esperado: Option<&RegistroPropiedadNm>,
+) -> Result<(), String> {
+    escribir_registro_nm_con(
+        dir_path,
+        uid_esperado,
+        nuevo,
+        esperado,
+        &fsync_real_fd,
+        &fsync_real_fd,
+        &|f, bytes| f.write_all(bytes),
+        &|dfd, cfrom, dto, cto| {
+            if unsafe { libc::renameat(dfd, cfrom.as_ptr(), dto, cto.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+    )
+}
+
+fn eliminar_registro_nm_con<FD>(
+    dir_path: &Path,
+    uid_esperado: u32,
+    esperado: &RegistroPropiedadNm,
+    sync_dir: &FD,
+) -> Result<(), String>
+where
+    FD: Fn(RawFd) -> io::Result<()>,
+{
+    let dir = abrir_directorio_privado(dir_path, false, uid_esperado)
+        .map_err(|e| format!("directorio de propiedad no seguro: {}", e))?;
+    let _bloqueo = abrir_bloqueo_nm(&dir, uid_esperado)?;
+    let actual = match leer_contenido_registro_nm_en_dir(&dir, uid_esperado)? {
+        Some(texto) => Some(parse_registro_propiedad_nm(&texto)?),
+        None => None,
+    };
+    let actual = actual.ok_or_else(|| "el registro NetworkManager ya no existe".to_string())?;
+    if actual != *esperado {
+        return Err(
+            "el registro de propiedad NetworkManager cambio; no se elimina el registro nuevo"
+                .to_string(),
+        );
+    }
+    let cname = validar_nombre_runtime(NM_OWNER_FILE).map_err(|e| {
+        format!(
+            "nombre de registro de propiedad NetworkManager invalido: {}",
+            e
+        )
+    })?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(format!(
+            "no se pudo eliminar el registro de propiedad NetworkManager: {}",
+            e
+        ));
+    }
+    if let Err(e) = sync_dir(dir.as_raw_fd()) {
+        return Err(format!(
+            "registro NetworkManager eliminado pero fsync del directorio fallo: estado ambiguo: {}",
+            e
+        ));
+    }
+    Ok(())
+}
+
+fn eliminar_registro_nm_en(
+    dir_path: &Path,
+    uid_esperado: u32,
+    esperado: &RegistroPropiedadNm,
+) -> Result<(), String> {
+    eliminar_registro_nm_con(dir_path, uid_esperado, esperado, &fsync_real_fd)
+}
+
+fn leer_registro_nm_actual() -> Result<Option<RegistroPropiedadNm>, String> {
+    leer_registro_nm_en(Path::new(NFT_OWNER_DIR), UID_ROOT)
+}
+
+fn escribir_registro_nm_actual(
+    nuevo: &RegistroPropiedadNm,
+    esperado: Option<&RegistroPropiedadNm>,
+) -> Result<(), String> {
+    escribir_registro_nm_en(Path::new(NFT_OWNER_DIR), UID_ROOT, nuevo, esperado)
 }
 
 fn consultar_existencia_tabla_con<N: NftBackend>(nft: &N, tabla: &str) -> ExistenciaTabla {
@@ -11872,6 +12176,177 @@ mod tests {
         assert!(salida_dns_indica_config_app("DNS Domain: ~."));
         assert!(salida_dns_indica_config_app("DNSOverTLS: +DNSOverTLS"));
         assert!(!salida_dns_indica_config_app("Link 3 (tun0)"));
+    }
+
+    fn registro_nm_prueba(role: proxy_manager::core::nm::RolPerfilNm, state: proxy_manager::core::nm::EstadoRegistroNm) -> RegistroPropiedadNm {
+        use proxy_manager::core::nm::*;
+        let op = "a".repeat(32);
+        let props = PropiedadesGestionadas {
+            interface: if role == RolPerfilNm::Hotspot { "wlan0".to_string() } else { "eth0".to_string() },
+            conn_type: role.tipo_esperado().to_string(),
+            autoconnect: "no".to_string(),
+            mode: if role == RolPerfilNm::Hotspot { "ap".to_string() } else { String::new() },
+            ssid: if role == RolPerfilNm::Hotspot { "P51-Proxy".to_string() } else { String::new() },
+            ipv4_method: "shared".to_string(),
+            ipv4_addresses: "10.42.0.1/24".to_string(),
+            shared_dhcp_range: String::new(),
+            ipv4_never_default: String::new(),
+            ipv6_method: "disabled".to_string(),
+        };
+        let uuid = match role { RolPerfilNm::Hotspot => "11111111-1111-1111-1111-111111111111", RolPerfilNm::Ethernet => "22222222-2222-2222-2222-222222222222" };
+        let rec = RegistroPerfilNm {
+            state,
+            role,
+            op_id: op,
+            uuid: if state == EstadoRegistroNm::Creating { String::new() } else { uuid.to_string() },
+            name: if role == RolPerfilNm::Hotspot { "Proxy-Hotspot".to_string() } else { "Proxy-Ethernet".to_string() },
+            temp_name: if state == EstadoRegistroNm::Creating { nombre_temporal(&"a".repeat(32)) } else { String::new() },
+            profile_type: role.tipo_esperado().to_string(),
+            interface: props.interface.clone(),
+            fingerprint: if state == EstadoRegistroNm::Creating { String::new() } else { huella_propiedades(role, &props) },
+        };
+        RegistroPropiedadNm::nuevo().con_perfil(rec)
+    }
+
+    #[test]
+    fn registro_nm_persistencia_valida_crea_lee_y_conserva() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, dir) = dir_propiedad_test("nm-store-valido");
+        let uid = uid_prueba();
+        assert!(leer_registro_nm_en(&dir, uid).unwrap().is_none());
+        let reg = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Hotspot, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+        escribir_registro_nm_en(&dir, uid, &reg, None).unwrap();
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(reg.clone()));
+        let mut reg2 = reg.clone();
+        let _ = &mut reg2;
+        let nuevo = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Ethernet, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+        escribir_registro_nm_en(&dir, uid, &nuevo, Some(&reg)).unwrap();
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(nuevo.clone()));
+        assert!(escribir_registro_nm_en(&dir, uid, &reg, Some(&reg)).is_err());
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(nuevo));
+        let ruta = dir.join(NM_OWNER_FILE);
+        assert_eq!(fs::metadata(&ruta).unwrap().permissions().mode() & 0o777, 0o600);
+        eliminar_registro_nm_en(&dir, uid, &registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Ethernet, proxy_manager::core::nm::EstadoRegistroNm::Owned)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).unwrap().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registro_nm_rechaza_symlink_archivo_no_regular_permisos_y_corrupcion() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, dir) = dir_propiedad_test("nm-store-inseguro");
+        let uid = uid_prueba();
+        let reg = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Hotspot, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+        crear_dir_propiedad(&dir);
+        let victima = base.join("victima");
+        fs::write(&victima, b"no tocar").unwrap();
+        fs::set_permissions(&victima, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&victima, dir.join(NM_OWNER_FILE)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        assert!(escribir_registro_nm_en(&dir, uid, &reg, None).is_err());
+        assert_eq!(fs::read(&victima).unwrap(), b"no tocar");
+        fs::remove_file(dir.join(NM_OWNER_FILE)).unwrap();
+
+        fs::create_dir(dir.join(NM_OWNER_FILE)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        fs::remove_dir(dir.join(NM_OWNER_FILE)).unwrap();
+
+        fs::write(dir.join(NM_OWNER_FILE), b"schema=1
+").unwrap();
+        fs::set_permissions(dir.join(NM_OWNER_FILE), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        assert!(escribir_registro_nm_en(&dir, uid, &reg, None).is_err());
+        fs::set_permissions(dir.join(NM_OWNER_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(dir.join(NM_OWNER_FILE), b"schema=1
+basura=1
+").unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        assert!(escribir_registro_nm_en(&dir, uid, &reg, None).is_err());
+        assert_eq!(fs::read(dir.join(NM_OWNER_FILE)).unwrap(), b"schema=1
+basura=1
+");
+        fs::remove_file(dir.join(NM_OWNER_FILE)).unwrap();
+
+        fs::write(dir.join(NM_OWNER_FILE), vec![b'a'; 17 * 1024]).unwrap();
+        fs::set_permissions(dir.join(NM_OWNER_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        fs::remove_file(dir.join(NM_OWNER_FILE)).unwrap();
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(leer_registro_nm_en(&dir, uid).is_err());
+        assert!(escribir_registro_nm_en(&dir, uid, &reg, None).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registro_nm_fallos_de_escritura_fsync_y_rename_conservan_anterior() {
+        let (base, dir) = dir_propiedad_test("nm-store-fallos");
+        let uid = uid_prueba();
+        let anterior = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Hotspot, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+        let nuevo = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Ethernet, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+        escribir_registro_nm_en(&dir, uid, &anterior, None).unwrap();
+        let ok_sync = |_: RawFd| Ok(());
+        let ok_rename = |a: RawFd, b: &CString, c: RawFd, d: &CString| {
+            if unsafe { libc::renameat(a, b.as_ptr(), c, d.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        let err = escribir_registro_nm_con(
+            &dir, uid, &nuevo, Some(&anterior),
+            &|_| Ok(()), &|_| Ok(()),
+            &|_, _| Err(io::Error::new(io::ErrorKind::Other, "fallo escritura")),
+            &ok_rename,
+        ).unwrap_err();
+        assert!(err.contains("no se declara persistencia"));
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(anterior.clone()));
+        let err = escribir_registro_nm_con(
+            &dir, uid, &nuevo, Some(&anterior),
+            &|_| Err(io::Error::new(io::ErrorKind::Other, "fallo fsync")), &|_| Ok(()),
+            &|f, b| f.write_all(b), &ok_rename,
+        ).unwrap_err();
+        assert!(err.contains("no se declara persistencia"));
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(anterior.clone()));
+        let err = escribir_registro_nm_con(
+            &dir, uid, &nuevo, Some(&anterior),
+            &ok_sync, &|_| Ok(()), &|f, b| f.write_all(b),
+            &|_, _, _, _| Err(io::Error::new(io::ErrorKind::Other, "fallo rename")),
+        ).unwrap_err();
+        assert!(err.contains("no se pudo actualizar"));
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(anterior.clone()));
+        let err = escribir_registro_nm_con(
+            &dir, uid, &nuevo, Some(&anterior),
+            &ok_sync, &|_| Err(io::Error::new(io::ErrorKind::Other, "fallo fsync dir")),
+            &|f, b| f.write_all(b), &ok_rename,
+        ).unwrap_err();
+        assert!(err.contains("estado ambiguo"));
+        assert_eq!(leer_registro_nm_en(&dir, uid).unwrap(), Some(nuevo.clone()));
+        let restos: Vec<_> = fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(restos.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registro_nm_escrituras_concurrentes_no_pierden_actualizacion() {
+        let (base, dir) = dir_propiedad_test("nm-store-concurrente");
+        let uid = uid_prueba();
+        let d1 = dir.clone();
+        let d2 = dir.clone();
+        let h1 = std::thread::spawn(move || {
+            let r = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Hotspot, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+            escribir_registro_nm_en(&d1, uid, &r, None)
+        });
+        let h2 = std::thread::spawn(move || {
+            let r = registro_nm_prueba(proxy_manager::core::nm::RolPerfilNm::Ethernet, proxy_manager::core::nm::EstadoRegistroNm::Owned);
+            escribir_registro_nm_en(&d2, uid, &r, None)
+        });
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        assert!(r1.is_ok() ^ r2.is_ok(), "una escritura debe ganar y otra fallar: {:?} {:?}", r1, r2);
+        let final_reg = leer_registro_nm_en(&dir, uid).unwrap().unwrap();
+        assert_eq!(final_reg.perfiles.len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -82,7 +82,7 @@ Los hashes siguientes fueron verificados en el repositorio local y en
   UUID/manifiesto y que la adopción legacy requiere confirmación explícita.
 - Progreso de implementación:
   - NM-01A: modelo puro de propiedad y registro en `src/core/nm.rs` (completado).
-  - NM-01B: pendiente.
+  - NM-01B: persistencia atómica con bloqueo exclusivo en `src/main.rs` (completado).
   - NM-01C: pendiente.
   - NM-01D: pendiente.
   - NM-01E: pendiente.
