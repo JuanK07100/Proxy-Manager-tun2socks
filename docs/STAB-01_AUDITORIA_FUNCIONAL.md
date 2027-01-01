@@ -129,6 +129,13 @@ Hallazgos de calidad heredados de QA-01/QA-02 (69 warnings Clippy y formato glob
 - `resolvectl`/systemd-resolved reales y restauración DNS previa;
 - comportamiento tras cierre de GUI, interrupción del proceso principal, reinicio del sistema, caída de tun2socks y suspensión/reanudación.
 
+## 6.1. Resultados STAB-03A (laboratorio aislado sin VM)
+
+- Script reproducible: `scripts/stab03a_lab.py`; comando `python3 scripts/stab03a_lab.py`.
+- Aislamiento verificado mediante `unshare --user --map-root-user --net`: namespace interior distinto del host (`net:[4026533427]` vs `net:[4026531833]`), solo `lo` presente, procesos hijos en el mismo netns y sin procesos residuales.
+- Resultados reales: TUN PASS; rutas PASS; nftables PASS; tun2socks 2.7.0 TCP real a través de TUN y SOCKS5 local PASS; UDP SKIP (UDP ASSOCIATE no implementado); limpieza PASS.
+- Esto mejora la evidencia de componentes reales aislados (TUN, rutas, nftables básico y tun2socks TCP), pero **no** valida producción completa, NetworkManager, systemd-resolved, DNS ni el ciclo de vida de Proxy Manager; V-01/V-02 en VM siguen pendientes.
+
 ## 7. Conclusión
 
 Proxy Manager tiene implementación amplia y una base de pruebas automatizadas sólida para lógica pura, persistencia segura, propiedad de perfiles, protocolos simulados y recuperación conservadora con mocks. No se puede declarar estable para uso personal todavía: falta la validación de integración real en una VM aislada de los flujos de red y de NetworkManager/systemd-resolved, y existen limitaciones conocidas (DNS-02, EST-01, resolución manual de `creating`, ausencia de supervisor y de desinstalador). El orden razonable es cerrar cobertura interna con adaptadores falsos (STAB-02), ejecutar la validación real en VM (STAB-03) y después decidir mejoras estructurales no bloqueantes.

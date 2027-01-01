@@ -450,7 +450,25 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
 - Validaciones STAB-02: `cargo check --locked` correcto; `cargo test --locked` 71 librería + 130 binario = 201 aprobadas, 0 fallidas; `cargo build --release --locked` correcto; `cargo clippy --all-targets --all-features --locked` sin errores y con warnings heredados (no se limpia Clippy); `git diff --check` correcto.
 - Limitaciones: la validación real de NetworkManager/systemd-resolved/nftables/TUN/rutas/DNS sigue pendiente (V-01/V-02); `--doctor` completo depende de adaptadores de ejecución que no se refactorizaron en STAB-02; no se añadieron pruebas que toquen servicios reales.
 
-## 10. Criterio de actualización
+## 10. STAB-03A — Laboratorio de integración aislado sin VM
+
+- Estado: COMPLETADO CON RESULTADOS REALES EN NETNS DE USUARIO; VALIDACIÓN COMPLETA EN VM PENDIENTE.
+- Fecha: 2027-01-01.
+- Herramienta añadida: `scripts/stab03a_lab.py` (sin dependencias nuevas; usa Python 3 del sistema, `unshare`, `ip`, `nft`, `tun2socks` y `timeout`).
+- Comando exacto: `python3 scripts/stab03a_lab.py` (auto-re-ejecuta el proceso interior con `unshare --user --map-root-user --net`; si `unshare` o el aislamiento fallan, no se ejecutan pruebas de red).
+- Aislamiento comprobado: `readlink /proc/self/ns/net` exterior `net:[4026531833]` distinto del interior `net:[4026533427]`; el namespace interior solo contenía `lo`; un proceso hijo comprobó que hereda el mismo netns. Todas las operaciones de red se ejecutaron dentro del proceso interior; el namespace desaparece al terminar.
+- Herramientas/versiones detectadas: `unshare` util-linux 2.42.4; `ip` iproute2 7.4.0; `nftables` v1.1.7; `tun2socks` v2.7.0 (`linux/amd64, go1.26.3`); Python 3.14.10; `/dev/net/tun` accesible (`crw-rw-rw-`); `kernel.unprivileged_userns_clone=1`.
+- Resultados ejecutados:
+  - Aislamiento: PASS.
+  - TUN: PASS — creación de `stab03atun0` dentro del netns, inspección POINTOPOINT, `ip link set up`, dirección `198.18.0.1/30`, eliminación y verificación de ausencia.
+  - Rutas: PASS — interfaz dummy temporal `stab03adummy0`, dirección `192.0.2.1/24`, ruta `192.0.2.2/32`, `ip route get` selecciona la dummy, borrado y verificación de ausencia.
+  - nftables: PASS — tabla `inet stab03a_guard`, cadena `stab03a_input` con hook input, regla `iifname "lo" accept`, inspección con `nft list table`, eliminación exclusiva de la tabla y verificación de ausencia; sin `flush ruleset`.
+  - tun2socks TCP: PASS — proceso real `tun2socks 2.7.0` sobre TUN y ruta de prueba hacia `203.0.113.10:80`, servidor SOCKS5 simulado local en `127.0.0.1`, handshake CONNECT real, intercambio TCP `PING`/`PONG` a través del túnel.
+  - tun2socks UDP: SKIP — UDP ASSOCIATE real no implementado en STAB-03A; queda pendiente de una prueba acotada específica.
+  - Limpieza: PASS — sin interfaces, tablas nftables ni procesos auxiliares residuales; verificación posterior en el host sin interfaces/tablas `stab03a` ni procesos `tun2socks` asociados.
+- Limitaciones: no se validó el ciclo completo de Proxy Manager, NetworkManager, systemd-resolved, DNS, firewall completo de producción, ni tráfico UDP; no sustituye V-01/V-02 en VM. No se usó `sudo`/`pkexec` ni se modificó la red real del P51.
+
+## 11. Criterio de actualización
 
 Actualizar este documento cuando:
 - Se resuelva un incumplimiento o limitación.
