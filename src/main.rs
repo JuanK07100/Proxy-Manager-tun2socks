@@ -3627,6 +3627,19 @@ fn consultar_servicio_resolved_con(programa: &str) -> EstadoServicioResolved {
     parsear_systemctl_show_resolved(texto)
 }
 
+fn permitir_consulta_dns_segun_servicio(estado: EstadoServicioResolved) -> Result<(), EstadoDns> {
+    match estado {
+        EstadoServicioResolved::Activo => Ok(()),
+        EstadoServicioResolved::InactivoConfirmado => Err(EstadoDns::Indeterminada(
+            "systemd-resolved esta inactivo o la unidad no existe; no se puede verificar si la configuracion DNS del tunel fue restaurada".to_string(),
+        )),
+        EstadoServicioResolved::Indeterminado(motivo) => Err(EstadoDns::Indeterminada(format!(
+            "no se pudo determinar el estado de systemd-resolved: {}",
+            motivo
+        ))),
+    }
+}
+
 struct LimpiezaReal;
 
 impl LimpiezaSistema for LimpiezaReal {
@@ -3728,15 +3741,10 @@ impl LimpiezaSistema for LimpiezaReal {
                 "resolvectl no disponible; no se puede verificar el DNS del tunel".to_string(),
             );
         }
-        match consultar_servicio_resolved_con("systemctl") {
-            EstadoServicioResolved::Activo => {}
-            EstadoServicioResolved::InactivoConfirmado => return EstadoDns::Ausente,
-            EstadoServicioResolved::Indeterminado(motivo) => {
-                return EstadoDns::Indeterminada(format!(
-                    "no se pudo determinar el estado de systemd-resolved: {}",
-                    motivo
-                ))
-            }
+        if let Err(estado) =
+            permitir_consulta_dns_segun_servicio(consultar_servicio_resolved_con("systemctl"))
+        {
+            return estado;
         }
         let o = match Command::new("resolvectl").args(["status", dev]).output() {
             Ok(o) => o,
@@ -14015,6 +14023,59 @@ basura=1
             EstadoServicioResolved::Indeterminado(_)
         ));
         let _ = fs::remove_dir_all(&base);
+    }
+
+
+    #[test]
+    fn dns01r_resolved_inactivo_o_unidad_ausente_no_demuestra_dns_restaurado() {
+        assert_eq!(
+            permitir_consulta_dns_segun_servicio(EstadoServicioResolved::Activo),
+            Ok(())
+        );
+        for estado in [
+            EstadoServicioResolved::InactivoConfirmado,
+            EstadoServicioResolved::Indeterminado("error de consulta".into()),
+        ] {
+            match permitir_consulta_dns_segun_servicio(estado) {
+                Err(EstadoDns::Indeterminada(motivo)) => assert!(!motivo.is_empty()),
+                otro => panic!("se esperaba indeterminada, obtenido {:?}", otro),
+            }
+        }
+        let inactivo = parsear_systemctl_show_resolved("LoadState=loaded\nActiveState=inactive\n");
+        assert!(matches!(
+            permitir_consulta_dns_segun_servicio(inactivo),
+            Err(EstadoDns::Indeterminada(_))
+        ));
+        let no_encontrado =
+            parsear_systemctl_show_resolved("LoadState=not-found\nActiveState=inactive\n");
+        assert!(matches!(
+            permitir_consulta_dns_segun_servicio(no_encontrado),
+            Err(EstadoDns::Indeterminada(_))
+        ));
+    }
+
+    #[test]
+    fn dns01r_dns_indeterminado_por_servicio_inactivo_conserva_tun_estado_y_proteccion() {
+        let fx = fixture_limpieza("dns01r-inactivo-indeterminado");
+        escribir_estado_y_pidfile_validos(&fx);
+        let uid = uid_prueba();
+        let rec = registro_propietario_prueba("p51_proxy_guard", EstadoInstalacionNft::Owned, 'f');
+        let nft = MockNft::new();
+        let reglas = preparar_propiedad(&fx.nft_dir, uid, &nft, &rec);
+        let mock = MockLimpieza::new();
+        mock.set_tun(Presencia::Presente);
+        mock.set_dns(EstadoDns::Indeterminada(
+            "systemd-resolved inactivo; DNS no verificable".to_string(),
+        ));
+        assert!(!limpiar_prueba_simple(&fx, &mock, &nft, true));
+        assert_eq!(mock.contar("eliminar_tun:"), 0);
+        assert_eq!(mock.tun(), Presencia::Presente);
+        assert_eq!(mock.contar("revertir_dns:"), 0);
+        assert_eq!(nft.inner.lock().unwrap().delete_calls, 0);
+        assert_eq!(nft.tabla("p51_proxy_guard"), Some(reglas));
+        assert!(fx.state.exists());
+        assert!(fx.pidfile.exists());
+        let _ = fs::remove_dir_all(&fx.base);
     }
 
 }
