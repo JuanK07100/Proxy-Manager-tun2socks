@@ -379,25 +379,25 @@ Fase 0 comprobó en una prueba local aislada que `curl -q --config -` acepta con
 
 ### 5.4. Contraseña WPA del hotspot
 
-La contraseña WPA también es un secreto.
+La contraseña WPA es un secreto y no debe viajar en argumentos de procesos ni en canales internos inseguros.
 
-Actualmente puede pasar:
-- Desde la GUI a `--internal-action`.
-- Desde la aplicación a los argumentos de `nmcli`.
+Estado implementado (SEC-01, validación automatizada con mocks; integración real con NetworkManager pendiente):
 
-Debe eliminarse esta exposición.
+- La GUI transmite la contraseña al proceso `--internal-action repair-hotspot --secret-stdin` únicamente por stdin con el protocolo explícito `PM-WPA-V1 <len>\n<bytes>`; no la incorpora a `extra_args`. Limpia el campo de la GUI al enviar la operación.
+- El parser de stdin limita el tamaño, valida cabecera/versión/longitud UTF-8, rechaza EOF prematuro, contenido adicional y entradas vacías o inválidas.
+- La clave se valida como passphrase ASCII de 8 a 63 caracteres o clave hexadecimal de 64; no se eliminan caracteres silenciosamente y se rechazan controles/saltos de línea.
+- `SecretoWpa` tiene `Debug` redactado y no se incluye en `SolicitudPerfil.add_args` ni `modify_args`; `SolicitudPerfil::validar()` rechaza claves `psk` en argumentos.
+- La creación de perfil wifi con clave usa `nmcli connection edit` alimentado por stdin, descartando stdout/stderr del editor para no capturar su eco, sin usar `--show-secrets`. Se verifica después que el perfil conserva `key-mgmt`/estado de PSK antes de pasar a `owned`; si no puede confirmarse, permanece en `preparing`.
+- La reparación de un perfil existente que no necesita clave nueva no solicita ni transmite secretos innecesariamente.
+- La CLI solicita la clave de forma interactiva con eco desactivado si necesita crear el perfil, y la pasa en memoria a la capa de dominio sin crear argumentos de proceso.
 
-La futura interfaz de comunicación debe transportar secretos por un canal apropiado, como stdin o un mecanismo IPC privado y validado.
+Limitaciones y reglas que siguen vigentes:
 
-Para `nmcli`, investigar un mecanismo compatible que no requiera entregar la contraseña en argv. No inventar opciones ni asumir que una alternativa funciona sin verificarla.
-
-La contraseña no debe aparecer en:
-- Logs.
-- Historial de acciones.
-- Diagnósticos.
-- Manifiestos.
-- Mensajes de error.
-- Volcados de contexto.
+- No se ha validado todavía el flujo end-to-end contra NetworkManager real (V-01/V-02 bloqueados/pendientes por entorno). No asumir que la verificación de PSK o el editor interactivo están comprobados en un sistema real.
+- La verificación posterior a la creación no debe usar `--show-secrets` ni imprimir el valor; si no puede confirmarse de forma fiable, no se declara `owned`.
+- La contraseña no debe aparecer en logs, historial de acciones, diagnósticos, manifiestos, registros `nm-ownership`, mensajes de error ni volcados de contexto.
+- Limpiar un `String` en Rust no garantiza eliminación física del secreto de memoria; no se afirma zeroización.
+- No reintroducir la contraseña en argv de GUI, acciones internas, `nmcli` ni otros procesos.
 
 ### 5.5. Configuración persistente
 

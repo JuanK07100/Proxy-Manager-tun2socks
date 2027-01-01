@@ -48,10 +48,10 @@ use proxy_manager::core::interfaces::{
 use proxy_manager::core::nm::{
     parse_conexiones_activas, parse_listado_conexiones, parse_registro_propiedad_nm,
     parse_valor_terse, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
-    adoptar_perfil_legacy, estado_activo_uuid, inspeccionar_perfil, preparar_adopcion_legacy, AdopcionLegacy,
-    InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas, RecuperacionNm,
-    RegistroPerfilNm, RegistroPropiedadNm, ResultadoPropiedadNm, RolPerfilNm, SolicitudPerfil,
-    NM_TEMP_PLACEHOLDER,
+    adoptar_perfil_legacy, estado_activo_uuid, inspeccionar_perfil, preparar_adopcion_legacy,
+    AdopcionLegacy, InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas,
+    RecuperacionNm, RegistroPerfilNm, RegistroPropiedadNm, ResultadoPropiedadNm, RolPerfilNm,
+    SecretoWpa, SolicitudPerfil, NM_TEMP_PLACEHOLDER,
 };
 use proxy_manager::core::proxy::{
     comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after, RutaUpstream,
@@ -1751,11 +1751,42 @@ impl NmRegistry for StoreNmArchivo {
 
 struct RealNmBackend;
 
-fn ejecutar_nmcli(operacion: &str, args: &[&str]) -> Result<Output, String> {
-    let out = Command::new("nmcli")
-        .args(args)
-        .output()
+fn ejecutar_nmcli_programa(
+    programa: &str,
+    operacion: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    ocultar_salida: bool,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(programa);
+    cmd.args(args);
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    if ocultar_salida {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("no se pudo ejecutar nmcli ({}): {}", operacion, e))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(data).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no se pudo enviar datos a nmcli ({})", operacion));
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("stdin no disponible para nmcli ({})", operacion));
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("no se pudo esperar a nmcli ({}): {}", operacion, e))?;
     if !out.status.success() {
         let code = out
             .status
@@ -1767,6 +1798,93 @@ fn ejecutar_nmcli(operacion: &str, args: &[&str]) -> Result<Output, String> {
     Ok(out)
 }
 
+fn ejecutar_nmcli(operacion: &str, args: &[&str]) -> Result<Output, String> {
+    ejecutar_nmcli_programa("nmcli", operacion, args, None, false)
+}
+
+fn construir_creacion_wifi_editor(
+    args: &[String],
+    secreto: &SecretoWpa,
+) -> Result<(String, Vec<String>), String> {
+    let mut temp_name: Option<String> = None;
+    let mut comandos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let clave = args[i].as_str();
+        let valor = args
+            .get(i + 1)
+            .ok_or_else(|| "argumentos de creacion wifi incompletos".to_string())?;
+        i += 2;
+        match clave {
+            "type" => {
+                if valor != "wifi" {
+                    return Err("tipo inesperado en creacion wifi con secreto".to_string());
+                }
+            }
+            "con-name" => temp_name = Some(valor.clone()),
+            "ifname" => comandos.push(format!("set connection.interface-name {}", valor)),
+            "autoconnect" => comandos.push(format!("set connection.autoconnect {}", valor)),
+            "ssid" => comandos.push(format!("set 802-11-wireless.ssid {}", valor)),
+            "802-11-wireless.mode" => {
+                comandos.push(format!("set 802-11-wireless.mode {}", valor))
+            }
+            "ipv4.method" | "ipv4.addresses" | "ipv6.method" => {
+                comandos.push(format!("set {} {}", clave, valor))
+            }
+            "wifi-sec.key-mgmt" => {
+                comandos.push(format!("set 802-11-wireless-security.key-mgmt {}", valor))
+            }
+            "wifi-sec.psk" | "802-11-wireless-security.psk" => {
+                return Err("la clave WPA no debe viajar en argumentos de nmcli".to_string())
+            }
+            otra => return Err(format!("argumento wifi no soportado en modo seguro: {}", otra)),
+        }
+    }
+    let temp_name =
+        temp_name.ok_or_else(|| "falta nombre temporal en creacion wifi".to_string())?;
+    if !temp_name.starts_with(proxy_manager::core::nm::NM_TEMP_PREFIX)
+        || !validar_perfil_nm(&temp_name)
+    {
+        return Err("nombre temporal invalido en creacion wifi".to_string());
+    }
+    comandos.push("set 802-11-wireless-security.key-mgmt wpa-psk".to_string());
+    comandos.push(format!(
+        "set 802-11-wireless-security.psk {}",
+        secreto.exponer()
+    ));
+    comandos.push("save".to_string());
+    comandos.push("quit yes".to_string());
+    Ok((temp_name, comandos))
+}
+
+fn crear_wifi_por_editor_con_programa(
+    programa: &str,
+    args: &[String],
+    secreto: &SecretoWpa,
+) -> Result<(), String> {
+    let (temp_name, comandos) = construir_creacion_wifi_editor(args, secreto)?;
+    let mut datos = String::new();
+    for c in comandos {
+        datos.push_str(&c);
+        datos.push('\n');
+    }
+    let argv = [
+        "connection",
+        "edit",
+        "type",
+        "wifi",
+        "con-name",
+        temp_name.as_str(),
+    ];
+    ejecutar_nmcli_programa(
+        programa,
+        "crear perfil wifi con secreto por stdin",
+        &argv,
+        Some(datos.as_bytes()),
+        true,
+    )
+    .map(|_| ())
+}
 impl NmBackend for RealNmBackend {
     fn listar(&self) -> Result<Vec<ConexionNm>, String> {
         let out = ejecutar_nmcli(
@@ -1802,7 +1920,10 @@ impl NmBackend for RealNmBackend {
         parse_valor_terse(&out_text(out))
     }
 
-    fn crear(&self, args: &[String]) -> Result<(), String> {
+    fn crear(&self, args: &[String], secreto_wpa: Option<&SecretoWpa>) -> Result<(), String> {
+        if let Some(secreto) = secreto_wpa {
+            return crear_wifi_por_editor_con_programa("nmcli", args, secreto);
+        }
         let mut full: Vec<&str> = vec!["connection", "add"];
         full.extend(args.iter().map(String::as_str));
         ejecutar_nmcli("crear perfil", &full).map(|_| ())
@@ -1830,6 +1951,38 @@ impl NmBackend for RealNmBackend {
             full.extend(["ifname", i]);
         }
         ejecutar_nmcli("activar perfil por UUID", &full).map(|_| ())
+    }
+
+    fn verificar_psk_establecida(&self, uuid: &str) -> Result<(), String> {
+        if !proxy_manager::core::nm::validar_uuid(uuid) {
+            return Err("UUID invalido para verificar PSK".to_string());
+        }
+        let keymgmt = ejecutar_nmcli(
+            "verificar key-mgmt",
+            &["-t", "-g", "802-11-wireless-security.key-mgmt", "connection", "show", "uuid", uuid],
+        )?;
+        let kg = parse_valor_terse(&out_text(keymgmt))?;
+        if kg.trim() != "wpa-psk" {
+            return Err("key-mgmt no es wpa-psk".to_string());
+        }
+        let flags = ejecutar_nmcli(
+            "verificar psk-flags",
+            &["-t", "-g", "802-11-wireless-security.psk-flags", "connection", "show", "uuid", uuid],
+        )?;
+        let fl = parse_valor_terse(&out_text(flags))?;
+        if fl.trim() != "0" && fl.trim() != "none" {
+            return Err("psk-flags no indica secreto almacenado".to_string());
+        }
+        let psk = ejecutar_nmcli(
+            "verificar presencia psk",
+            &["-t", "-g", "802-11-wireless-security.psk", "connection", "show", "uuid", uuid],
+        )?;
+        let valor = parse_valor_terse(&out_text(psk))?;
+        let v = valor.trim();
+        if v.is_empty() || v == "--" || v == "<hidden>" {
+            return Err("la PSK no aparece almacenada en el perfil".to_string());
+        }
+        Ok(())
     }
 
     fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
@@ -6083,15 +6236,9 @@ fn solicitud_hotspot(password: Option<&str>) -> Result<SolicitudPerfil, String> 
         "ipv6.method".into(), "disabled".into(),
     ];
     if let Some(pwd) = password {
-        let pwd = pwd.trim();
         if !pwd.is_empty() {
-            if pwd.len() < 8 || pwd.chars().any(|c| c.is_control()) {
-                return Err("Clave WPA invalida para crear el perfil hotspot.".to_string());
-            }
-            add_args.extend([
-                "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
-                "wifi-sec.psk".into(), pwd.to_string(),
-            ]);
+            SecretoWpa::nuevo(pwd)?;
+            add_args.extend(["wifi-sec.key-mgmt".into(), "wpa-psk".into()]);
         }
     }
     let sol = SolicitudPerfil {
@@ -6256,10 +6403,10 @@ fn reparar_hotspot_con_backend(
             }
         }
         InspeccionPerfilNm::Ausente => {
-            let pwd = password.unwrap_or("").trim();
-            if pwd.len() < 8 {
+            let pwd = password.unwrap_or("");
+            if SecretoWpa::nuevo(pwd).is_err() {
                 println!(
-                    "No existe el perfil '{}'. Indica una clave WPA de al menos 8 caracteres para crearlo.",
+                    "No existe el perfil '{}'. Indica una clave WPA valida (passphrase ASCII 8-63 o hexadecimal 64) para crearlo.",
                     conn
                 );
                 return false;
@@ -6271,8 +6418,19 @@ fn reparar_hotspot_con_backend(
                     return false;
                 }
             };
-            match proxy_manager::core::nm::crear_perfil_gestionado(
-                backend, store, &sol, &generar_op_id(),
+            let secreto = match SecretoWpa::nuevo(pwd) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::crear_perfil_gestionado_con_secreto(
+                backend,
+                store,
+                &sol,
+                Some(&secreto),
+                &generar_op_id(),
             ) {
                 Ok(rec) => {
                     println!("Perfil '{}' creado y registrado (UUID {}).", conn, rec.uuid);
@@ -6568,8 +6726,48 @@ fn adoptar_ethernet_interactivo() -> bool {
     adoptar_ethernet_confirmado(&cand.uuid)
 }
 
+fn leer_password_wpa_interactiva(prompt: &str) -> Result<String, String> {
+    if unsafe { libc::isatty(0) } != 1 {
+        return Err("Se requiere una terminal interactiva para solicitar la clave WPA.".to_string());
+    }
+    use std::io::Write as _;
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut original: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut original) } != 0 {
+        return Err("No se pudo consultar la configuracion de la terminal.".to_string());
+    }
+    let mut sin_eco = original;
+    sin_eco.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &sin_eco) } != 0 {
+        return Err("No se pudo desactivar el eco de la terminal.".to_string());
+    }
+    let leido = read_line("");
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, &original);
+    }
+    println!();
+    let valor = leido.ok_or_else(|| "No se pudo leer la clave WPA.".to_string())?;
+    Ok(valor)
+}
+
 fn reparar_hotspot_interactivo() -> bool {
     match inspeccion_perfil_hotspot() {
+        InspeccionPerfilNm::Ausente => {
+            let pwd = match leer_password_wpa_interactiva("Clave WPA para crear el perfil (no se mostrara): ") {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            reparar_hotspot_con_backend(
+                &RealNmBackend,
+                &StoreNmArchivo::produccion(),
+                Some(&pwd),
+                false,
+            )
+        }
         InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => {
             println!("Perfil hotspot con deriva externa:");
             println!("  UUID: {}", rec.uuid);
@@ -7758,6 +7956,46 @@ fn run_doctor() -> i32 {
     }
 }
 
+const WPA_STDIN_PROTOCOLO: &str = "PM-WPA-V1";
+
+fn serializar_secreto_wpa_stdin(valor: &str) -> Result<Vec<u8>, String> {
+    let secreto = SecretoWpa::nuevo(valor)?;
+    let mut out = format!("{} {}\n", WPA_STDIN_PROTOCOLO, secreto.exponer().len()).into_bytes();
+    out.extend_from_slice(secreto.exponer().as_bytes());
+    Ok(out)
+}
+
+fn parsear_secreto_wpa_stdin(raw: &[u8]) -> Result<SecretoWpa, String> {
+    if raw.is_empty() {
+        return Err("No se recibio la clave WPA esperada por stdin.".to_string());
+    }
+    if raw.len() > 512 {
+        return Err("Entrada de secreto WPA demasiado grande.".to_string());
+    }
+    let pos = raw
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or_else(|| "Entrada de secreto WPA incompleta.".to_string())?;
+    let cabecera = std::str::from_utf8(&raw[..pos])
+        .map_err(|_| "Cabecera de secreto WPA invalida.".to_string())?;
+    let mut partes = cabecera.splitn(2, ' ');
+    let proto = partes.next().unwrap_or("");
+    let len_s = partes.next().unwrap_or("");
+    if proto != WPA_STDIN_PROTOCOLO || partes.next().is_some() {
+        return Err("Protocolo de secreto WPA no valido.".to_string());
+    }
+    let len: usize = len_s
+        .parse()
+        .map_err(|_| "Longitud de secreto WPA invalida.".to_string())?;
+    let cuerpo = &raw[pos + 1..];
+    if cuerpo.len() != len {
+        return Err("Entrada de secreto WPA incompleta o con datos extra.".to_string());
+    }
+    let texto = std::str::from_utf8(cuerpo)
+        .map_err(|_| "Secreto WPA no es UTF-8 valido.".to_string())?;
+    SecretoWpa::nuevo(texto)
+}
+
 // ------------------------- Acciones internas (GUI/CLI) -------------------------
 fn run_internal_action(args: &[String]) -> i32 {
     {
@@ -7948,7 +8186,28 @@ fn run_internal_action(args: &[String]) -> i32 {
             }
         },
         "repair-hotspot" => {
-            let pwd = args.get(1).map(String::as_str);
+            let secreto = match args.get(1).map(String::as_str) {
+                None if args.len() == 1 => None,
+                Some("--secret-stdin") if args.len() == 2 => {
+                    let mut raw = Vec::new();
+                    if io::stdin().take(1024).read_to_end(&mut raw).is_err() {
+                        println!("No se pudo leer la clave WPA por stdin.");
+                        return 1;
+                    }
+                    match parsear_secreto_wpa_stdin(&raw) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            println!("{}", e);
+                            return 1;
+                        }
+                    }
+                }
+                _ => {
+                    println!("Argumentos no validos para repair-hotspot; la clave WPA no se acepta por argv.");
+                    return 1;
+                }
+            };
+            let pwd = secreto.as_ref().map(|s| s.exponer());
             if repair_hotspot_profile(pwd) {
                 0
             } else {
@@ -13190,11 +13449,19 @@ basura=1
     fn auditoria_nmcli_critico_solo_usa_adaptador_uuid() {
         let main_src = include_str!("main.rs");
         let sin_tests = main_src.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(sin_tests.matches("Command::new(\"nmcli\")").count(), 1);
+        assert!(!sin_tests.contains("Command::new(\"nmcli\")"));
+        assert_eq!(sin_tests.matches("Command::new(programa)").count(), 1);
+        assert!(sin_tests.contains("fn ejecutar_nmcli_programa("));
+        assert!(sin_tests.contains("ejecutar_nmcli_programa(\"nmcli\""));
+        assert!(!sin_tests.contains("\"connection\", \"modify\", conn"));
+        assert!(sin_tests.contains("\"connection\", \"modify\", \"uuid\""));
+        assert!(sin_tests.contains("\"connection\", \"up\", \"uuid\""));
+        assert!(sin_tests.contains("\"connection\", \"down\", \"uuid\""));
         assert!(!sin_tests.contains("nmcli_device_connection"));
         assert!(!sin_tests.contains("nmcli_active_connections"));
         assert!(!sin_tests.contains("\"connection\", \"up\", conn"));
         assert!(!sin_tests.contains("\"connection\", \"down\", &ethernet_conn()"));
+        assert!(!sin_tests.contains("--show-secrets"));
     }
 
 
@@ -13253,6 +13520,128 @@ basura=1
         let err = restaurar_perfil_previo_ethernet(Some(&estado_legacy)).unwrap_err();
         assert!(err.contains("legacy") && err.contains("manual"));
         assert!(err.contains("ConexionAntigua"));
+    }
+
+
+    #[test]
+    fn secreto_wpa_protocolo_stdin_valida_y_no_expone_en_cabecera() {
+        let marker = "WPA_SECRET_MARKER_SEC01_7F39";
+        let raw = serializar_secreto_wpa_stdin(marker).unwrap();
+        let cabecera = std::str::from_utf8(&raw[..raw.iter().position(|b| *b == b'\n').unwrap()]).unwrap();
+        assert_eq!(cabecera, format!("PM-WPA-V1 {}", marker.len()));
+        assert!(!cabecera.contains(marker));
+        assert_eq!(parsear_secreto_wpa_stdin(&raw).unwrap().exponer(), marker);
+        assert_eq!(format!("{:?}", SecretoWpa::nuevo(marker).unwrap()), "SecretoWpa(<redactado>)");
+        assert!(parsear_secreto_wpa_stdin(b"").is_err());
+        assert!(parsear_secreto_wpa_stdin(b"PM-WPA-V1 30\n").is_err());
+        let mut incompleto = raw.clone();
+        incompleto.pop();
+        assert!(parsear_secreto_wpa_stdin(&incompleto).is_err());
+        let mut extra = raw.clone();
+        extra.push(b'x');
+        assert!(parsear_secreto_wpa_stdin(&extra).is_err());
+        assert!(parsear_secreto_wpa_stdin(b"OTRO 5\nabcde").is_err());
+        assert!(serializar_secreto_wpa_stdin("").is_err());
+        assert!(serializar_secreto_wpa_stdin("corta").is_err());
+    }
+
+    #[test]
+    fn secreto_wpa_valida_reglas_networkmanager_y_escapa_editor_sin_inyeccion() {
+        let validos = [
+            "Passphrase123".to_string(),
+            "con espacios internos 123".to_string(),
+            "a'b\"c\\d;e$f#g!h&i|j".to_string(),
+            "a".repeat(64),
+            "0123456789abcdef".repeat(4),
+        ];
+        for v in &validos {
+            let sec = SecretoWpa::nuevo(v).unwrap();
+            let args: Vec<String> = vec![
+                "type".into(), "wifi".into(),
+                "con-name".into(), "pm-nm-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                "ifname".into(), "wlan0".into(),
+                "ssid".into(), "P51-Proxy".into(),
+                "802-11-wireless.mode".into(), "ap".into(),
+                "ipv4.method".into(), "shared".into(),
+                "ipv4.addresses".into(), "10.42.0.1/24".into(),
+                "ipv6.method".into(), "disabled".into(),
+                "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
+            ];
+            let (_, comandos) = construir_creacion_wifi_editor(&args, &sec).unwrap();
+            let linea = comandos.iter().find(|c| c.starts_with("set 802-11-wireless-security.psk ")).unwrap();
+            assert_eq!(linea, &format!("set 802-11-wireless-security.psk {}", v));
+            assert_eq!(comandos.iter().filter(|c| c.starts_with("set 802-11-wireless-security.psk ")).count(), 1);
+            assert_eq!(comandos.iter().filter(|c| c.starts_with("save")).count(), 1);
+            assert_eq!(comandos.iter().filter(|c| c.starts_with("quit")).count(), 1);
+            assert!(comandos.iter().all(|c| !c.contains('\n') && !c.contains('\r')));
+        }
+        let invalidos: Vec<String> = vec!["".into(), "corta".into(), "siete77".into(), "a".repeat(65), "x".repeat(64), "linea\nset otra cosa".into(), "con\tcontrol".into(), "ñandú12345".into()];
+        for v in &invalidos {
+            assert!(SecretoWpa::nuevo(v).is_err(), "deberia rechazar {:?}", v);
+        }
+    }
+
+    #[test]
+    fn secreto_wpa_no_aparece_en_argv_de_nmcli_ni_en_errores() {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = "WPA_SECRET_MARKER_SEC01_7F39";
+        let base = dir_temporal_u1a2("sec01-fake");
+        let args_path = base.join("args.txt");
+        let stdin_path = base.join("stdin.bin");
+        let script = base.join("fake-nmcli.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nexit 0\n",
+                args_path.display(),
+                stdin_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let secreto = SecretoWpa::nuevo(marker).unwrap();
+        let args: Vec<String> = vec![
+            "type".into(), "wifi".into(),
+            "ifname".into(), "wlan0".into(),
+            "con-name".into(), "pm-nm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            "autoconnect".into(), "no".into(),
+            "ssid".into(), "P51-Proxy".into(),
+            "802-11-wireless.mode".into(), "ap".into(),
+            "ipv4.method".into(), "shared".into(),
+            "ipv4.addresses".into(), "10.42.0.1/24".into(),
+            "ipv6.method".into(), "disabled".into(),
+            "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
+        ];
+        crear_wifi_por_editor_con_programa(script.to_str().unwrap(), &args, &secreto).unwrap();
+        let argv = fs::read_to_string(&args_path).unwrap();
+        let enviado = fs::read(&stdin_path).unwrap();
+        assert!(!argv.contains(marker));
+        assert!(argv.contains("connection\nedit\ntype\nwifi\ncon-name\npm-nm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(String::from_utf8_lossy(&enviado).contains(&format!("set 802-11-wireless-security.psk {}", marker)));
+        assert!(String::from_utf8_lossy(&enviado).contains("save\n"));
+        // Error de script: el mensaje no contiene el secreto.
+        fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = crear_wifi_por_editor_con_programa(script.to_str().unwrap(), &args, &secreto).unwrap_err();
+        assert!(err.contains("codigo 2"));
+        assert!(!err.contains(marker));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auditoria_gui_no_pasa_wpa_por_argv_y_rechaza_argv_en_internal_action() {
+        let gui_src = include_str!("gui.rs");
+        let main_src = include_str!("main.rs");
+        let sin_tests_gui = gui_src.split("#[cfg(test)]").next().unwrap();
+        assert!(!sin_tests_gui.contains("repair-hotspot\", &[&pwd]"));
+        assert!(sin_tests_gui.contains("--secret-stdin"));
+        assert!(sin_tests_gui.contains("run_action_secreto_wpa"));
+        let sin_tests_main = main_src.split("#[cfg(test)]").next().unwrap();
+        let acc = sin_tests_main.split("fn run_internal_action").nth(1).unwrap();
+        let bloque = &acc[..acc.find("\nfn current_exe").unwrap()];
+        assert!(bloque.contains("--secret-stdin"));
+        assert!(bloque.contains("no se acepta por argv"));
+        assert!(!bloque.contains("args.get(1).map(String::as_str);\n            if repair_hotspot_profile"));
     }
 
 }

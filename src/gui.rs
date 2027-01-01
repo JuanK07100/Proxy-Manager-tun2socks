@@ -571,6 +571,32 @@ impl ProxyApp {
         self.start_job(ctx, JobKind::Action, title, exe, args, None);
     }
 
+    fn run_action_secreto_wpa(
+        &mut self,
+        ctx: &egui::Context,
+        title: &str,
+        pwd: &str,
+    ) {
+        if !self.prepare_edits() {
+            return;
+        }
+        let data = match serializar_secreto_wpa_stdin(pwd) {
+            Ok(d) => d,
+            Err(e) => {
+                self.last_msg = e;
+                self.last_ok = Some(false);
+                return;
+            }
+        };
+        let exe = current_exe().to_string_lossy().into_owned();
+        let args = vec![
+            "--internal-action".to_string(),
+            "repair-hotspot".to_string(),
+            "--secret-stdin".to_string(),
+        ];
+        self.start_job(ctx, JobKind::Action, title, exe, args, Some(data));
+    }
+
     fn run_tool_internal(
         &mut self,
         ctx: &egui::Context,
@@ -1424,10 +1450,11 @@ impl ProxyApp {
             });
             if ui.button("Crear / reparar perfil hotspot").clicked() {
                 let pwd = self.hotspot_password.clone();
+                self.hotspot_password.clear();
                 if pwd.is_empty() {
                     self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[]);
                 } else {
-                    self.run_action(ctx, "Reparar perfil hotspot", "repair-hotspot", &[&pwd]);
+                    self.run_action_secreto_wpa(ctx, "Reparar perfil hotspot", &pwd);
                 }
             }
             ui.label(

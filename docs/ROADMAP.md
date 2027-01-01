@@ -114,23 +114,37 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 
 ### SEC-01. Exposicion de la contraseña WPA en argv e IPC interno
 
-- Estado: PENDIENTE DE CORRECCIÓN.
+- Estado: IMPLEMENTADO CON VALIDACIÓN AUTOMATIZADA (MOCKS); INTEGRACIÓN REAL CON NETWORKMANAGER PENDIENTE.
 - Prioridad: ALTA.
-- Descripción: la contraseña WPA del hotspot se transmite actualmente en argumentos de proceso y puede quedar visible en la línea de comandos.
-- Evidencia comprobada en el código publicado (`0f3fefe550a2e40d579ae55c3f3176d1117593e6`):
-  - `src/gui.rs`, función `run_action()`: la contraseña se incorpora a `extra_args` y se entrega al proceso hijo como argumento de `--internal-action`; la acción `repair-hotspot` puede recibir esa contraseña.
-  - `src/main.rs`, función `run_internal_action()`: recupera la contraseña desde `args` y `solicitud_hotspot()` incorpora `wifi-sec.psk` y el valor secreto a `add_args`.
-  - `src/main.rs`, función `ejecutar_nmcli()`: ejecuta `Command::new("nmcli").args(...)`; la contraseña puede aparecer también en argv del proceso `nmcli` durante la creación/reparación del perfil.
-- Objetivo: eliminar la exposición de la contraseña WPA en argv e IPC interno mediante un canal seguro y validado.
-- Criterio de resolución:
-  - ninguna contraseña WPA en argv del proceso GUI ni de acciones internas;
-  - ninguna contraseña WPA en argv de `nmcli`;
-  - ninguna exposición en logs, historial de acciones, diagnósticos, manifiestos, registros ni mensajes de error;
-  - transporte de secretos por un canal seguro y validado;
-  - pruebas con credenciales ficticias identificables (`SOCKS_USER_MARKER_2026`/marcadores equivalentes para WPA) verificando argv, logs, diagnósticos y errores;
-  - comprobación efectiva con NetworkManager real en entorno aislado;
-  - no asumir que `nmcli --ask` u otra opción resuelve el problema sin demostrarlo.
-- Nota: SEC-01 no está resuelto por NM-01; NM-01 solo documenta la propiedad de perfiles y no modifica la deuda de argv/IPC de la contraseña WPA.
+- Evidencia original corregida (versión `0f3fefe550a2e40d579ae55c3f3176d1117593e6`):
+  - `src/gui.rs` `run_action()` pasaba la contraseña en `extra_args` de `--internal-action repair-hotspot`.
+  - `src/main.rs` `run_internal_action()` la recuperaba de `args`; `solicitud_hotspot()` añadía `wifi-sec.psk` a `add_args`.
+  - `src/main.rs` `ejecutar_nmcli()` la pasaba en argv de `nmcli`.
+- Alternativas investigadas (entorno con `nmcli 1.58.1-3`):
+  - `nmcli --ask`: interactivo; `man nmcli` indica que no debe usarse en modo no interactivo y no se asumió que acepte secretos por stdin para `connection add`. Descartado para creación no interactiva.
+  - `nmcli --passwd-file`: documentado para `connection up` (credenciales de activación), no para `connection add`; descartado para creación.
+  - D-Bus/libnm: requeriría dependencia/implementación amplia no necesaria; descartado por ahora.
+  - `nmcli connection edit` por stdin: editor interactivo documentado, permite `set` y `save`; se descarta su stdout/stderr porque ecoa las órdenes. Elegido para creación wifi con secreto, con verificación posterior conservadora.
+- Solución implementada:
+  - GUI → acción interna por stdin con protocolo `PM-WPA-V1 <len>\n<bytes>`; argumentos únicamente `--internal-action repair-hotspot --secret-stdin`; sin contraseña en argv; limpieza del campo GUI al enviar.
+  - `parsear_secreto_wpa_stdin()` valida tamaño máximo, cabecera/versión/longitud, EOF prematuro, datos extra y UTF-8; rechaza vacío/inválido sin iniciar operación.
+  - `SecretoWpa` con `Debug` redactado; validación WPA compatible: passphrase ASCII 8–63 o hexadecimal 64; sin recorte silencioso; rechazo de controles/saltos de línea.
+  - `SolicitudPerfil::validar()` prohíbe claves PSK en `add_args`/`modify_args`; `nm-ownership` no almacena secretos.
+  - `RealNmBackend::crear()` con secreto usa `nmcli connection edit` por stdin, stdout/stderr descartados (sin eco en logs/GUI), sin `--show-secrets`; errores genéricos sin secreto.
+  - Verificación posterior `verificar_psk_establecida()` consulta `key-mgmt`, `psk-flags` y presencia sin `--show-secrets`; si no se confirma, el registro permanece en `preparing` y no pasa a `owned`.
+  - CLI: si necesita crear perfil hotspot solicita la clave con terminal y eco desactivado y la pasa en memoria a la capa de dominio; reparación existente sin clave sigue funcionando sin secretos.
+  - Archivos afectados: `src/core/nm.rs`, `src/main.rs`, `src/gui.rs`.
+- Comprobaciones automatizadas ejecutadas:
+  - protocolo stdin válido/erróneo/vacío/incompleto/extra/longitud;
+  - marcador ficticio `WPA_SECRET_MARKER_SEC01_7F39` ausente de argv del `nmcli` falso, de mensajes de error y de serialización del registro;
+  - escaping de passphrase con espacios, comillas, barra invertida, `;`, `$`, `#`, `!`, `&`, `|`; rechazo de controles/saltos y longitudes inválidas; clave hexadecimal 64;
+  - `Debug` de `SecretoWpa` redactado; auditoría estática GUI/`--internal-action` sin contraseña por argv;
+  - `cargo test`: 70 pruebas de librería + 122 del binario aprobadas en la ejecución de SEC-01; `cargo check` y `git diff --check` correctos.
+- Limitaciones y validación real:
+  - No se ejecutó integración real con NetworkManager ni se creó un hotspot real; V-01 sigue bloqueado por entorno y V-02 pendiente.
+  - El comportamiento exacto de `nmcli connection edit` por stdin y de la verificación de PSK sin `--show-secrets` debe comprobarse en VM aislada con NetworkManager real. Si la verificación no es fiable en el sistema real, el perfil debe permanecer en `preparing`, nunca marcarse `owned`.
+  - El editor podría requerir ajustes de sintaxis/prompt en versiones concretas de NetworkManager; queda incluido en V-02.
+  - Limpiar `String` no garantiza borrado físico de memoria; no se afirma zeroización.
 
 ### V-01. Validacion real de la version publicada anterior a SEC-01
 

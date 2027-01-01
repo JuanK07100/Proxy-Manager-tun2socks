@@ -689,11 +689,39 @@ pub fn parse_valor_terse(texto: &str) -> Result<String, String> {
     unescape_terse(linea)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretoWpa(String);
+
+impl SecretoWpa {
+    pub fn nuevo(valor: &str) -> Result<Self, String> {
+        let bytes = valor.as_bytes();
+        let hex64 = bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_hexdigit());
+        let passphrase =
+            (8..=63).contains(&bytes.len()) && bytes.iter().all(|b| (32..=126).contains(b));
+        if !hex64 && !passphrase {
+            return Err("Clave WPA invalida: se esperaba passphrase ASCII de 8 a 63 caracteres o clave hexadecimal de 64.".to_string());
+        }
+        Ok(Self(valor.to_string()))
+    }
+    pub fn exponer(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretoWpa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretoWpa(<redactado>)")
+    }
+}
+
 pub trait NmBackend {
     fn listar(&self) -> Result<Vec<ConexionNm>, String>;
     fn activas(&self) -> Result<Vec<ConexionActivaNm>, String>;
     fn campo(&self, uuid: &str, campo: &str) -> Result<String, String>;
-    fn crear(&self, args: &[String]) -> Result<(), String>;
+    fn crear(&self, args: &[String], secreto_wpa: Option<&SecretoWpa>) -> Result<(), String>;
+    fn verificar_psk_establecida(&self, _uuid: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String>;
     fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String>;
     fn desactivar_uuid(&self, uuid: &str) -> Result<(), String>;
@@ -907,6 +935,20 @@ impl SolicitudPerfil {
         if self.modify_args.is_empty() {
             return Err("argumentos de modificacion vacios".to_string());
         }
+        let prohibidos = [
+            "wifi-sec.psk",
+            "802-11-wireless-security.psk",
+            "wifi.psk",
+            "wifi-sec.psk-flags",
+        ];
+        if self
+            .add_args
+            .iter()
+            .chain(self.modify_args.iter())
+            .any(|a| prohibidos.iter().any(|p| a == p))
+        {
+            return Err("los argumentos de perfil no deben contener la clave WPA".to_string());
+        }
         Ok(())
     }
 
@@ -977,6 +1019,16 @@ pub fn crear_perfil_gestionado(
     solicitud: &SolicitudPerfil,
     op_id: &str,
 ) -> Result<RegistroPerfilNm, String> {
+    crear_perfil_gestionado_con_secreto(backend, store, solicitud, None, op_id)
+}
+
+pub fn crear_perfil_gestionado_con_secreto(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+    secreto_wpa: Option<&SecretoWpa>,
+    op_id: &str,
+) -> Result<RegistroPerfilNm, String> {
     solicitud.validar()?;
     if !validar_op_id(op_id) {
         return Err("op_id invalido para crear perfil".to_string());
@@ -1019,7 +1071,7 @@ pub fn crear_perfil_gestionado(
     store.escribir(&reg_creating, reg_actual.as_ref())?;
 
     let args = args_con_nombre_temporal(&solicitud.add_args, &temp_name);
-    backend.crear(&args).map_err(|e| {
+    backend.crear(&args, secreto_wpa).map_err(|e| {
         format!(
             "no se pudo crear el perfil temporal; se conserva estado pendiente: {}",
             e
@@ -1080,6 +1132,14 @@ pub fn crear_perfil_gestionado(
             e
         )
     })?;
+    if solicitud.role == RolPerfilNm::Hotspot && secreto_wpa.is_some() {
+        backend.verificar_psk_establecida(&uuid).map_err(|e| {
+            format!(
+                "no se pudo confirmar la PSK WPA en el perfil ({}); estado preparing conservado",
+                e
+            )
+        })?;
+    }
     let rec_owned = rec_owned_desde(solicitud, &uuid, op_id, &obs);
     let reg_owned = registro_con_perfil(&reg_preparing, rec_owned.clone());
     store.escribir(&reg_owned, Some(&reg_preparing))?;
@@ -1105,10 +1165,12 @@ pub fn reparar_perfil_gestionado(
     })?;
     rec.validar()?;
     match rec.state {
-        EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing => return Err(format!(
+        EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing => {
+            return Err(format!(
             "el perfil tiene una operacion pendiente ({}); use la recuperacion antes de reparar",
             rec.state.como_texto()
-        )),
+        ))
+        }
         EstadoRegistroNm::Owned => {}
     }
     let obs = leer_perfil_por_uuid(backend, &rec.uuid)
@@ -1747,11 +1809,12 @@ mod tests {
                 .cloned()
                 .unwrap_or_default())
         }
-        fn crear(&self, args: &[String]) -> Result<(), String> {
-            self.llamadas
-                .lock()
-                .unwrap()
-                .push(format!("crear {:?}", args));
+        fn crear(&self, args: &[String], secreto_wpa: Option<&SecretoWpa>) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!(
+                "crear secreto={} {:?}",
+                if secreto_wpa.is_some() { "si" } else { "no" },
+                args
+            ));
             Ok(())
         }
         fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String> {
@@ -2229,5 +2292,46 @@ mod tests {
             }
         }
         assert!(preparar_adopcion_legacy(&m, &StoreCorrupto, &sol).is_err());
+    }
+
+    #[test]
+    fn solicitud_rechaza_psk_en_argumentos_y_crear_pasa_secreto_por_canal_separado() {
+        let marker = "WPA_SECRET_MARKER_SEC01_7F39";
+        let p = props_hotspot();
+        let mut sol = SolicitudPerfil {
+            role: RolPerfilNm::Hotspot,
+            name: "Proxy-Hotspot".into(),
+            interface: "wlan0".into(),
+            properties: p,
+            add_args: vec![
+                "type".into(),
+                "wifi".into(),
+                "con-name".into(),
+                NM_TEMP_PLACEHOLDER.into(),
+                "wifi-sec.psk".into(),
+                marker.into(),
+            ],
+            modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
+        };
+        assert!(sol.validar().unwrap_err().contains("clave WPA"));
+        sol.add_args.retain(|a| a != "wifi-sec.psk" && a != marker);
+        sol.modify_args = vec!["connection.id".into(), "Proxy-Hotspot".into()];
+        let m = MockNm::default();
+        let store = MemStore::default();
+        let sec = SecretoWpa::nuevo(marker).unwrap();
+        let _ = crear_perfil_gestionado_con_secreto(&m, &store, &sol, Some(&sec), &"a".repeat(32));
+        let llamadas = m.llamadas.lock().unwrap();
+        assert!(llamadas
+            .iter()
+            .any(|l| l.contains("crear secreto=si") && !l.contains(marker)));
+        assert!(llamadas.iter().all(|l| !l.contains(marker)));
+        let texto = serializar_registro_propiedad_nm(
+            &store
+                .leer()
+                .unwrap()
+                .unwrap_or_else(RegistroPropiedadNm::nuevo),
+        )
+        .unwrap();
+        assert!(!texto.contains(marker));
     }
 }
