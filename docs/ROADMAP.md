@@ -86,9 +86,10 @@ Los hashes siguientes fueron verificados en el repositorio local y en
     `fsync`/`renameat` y comprobación condicional;
   - adaptador tipado único (`NmBackend`/`RealNmBackend`) con selector explícito
     `uuid <uuid>`, ausencia confirmada distinta de error y rechazo de ambigüedad;
-  - creación recuperable `creating` -> `preparing` -> `owned`; una interrupción
-    en `creating` se conserva y requiere recuperación explícita (el nombre
-    temporal no prueba propiedad);
+  - creación recuperable `creating` -> `preparing` -> `owned`; EST-01A
+    anticipa UUID y fingerprint en `creating` y recupera por UUID; los
+    registros legacy sin UUID se conservan y requieren recuperación manual (el
+    nombre temporal no prueba propiedad);
   - adopción legacy explícita en CLI/GUI con confirmación vinculada al UUID y
     revalidación previa; sin ruta en `--internal-action`;
   - deriva externa detectada y reparación distinta, confirmada con
@@ -427,7 +428,7 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   - falta validación de integración real en VM de red, NetworkManager, nftables, TUN, rutas, DNS/systemd-resolved, cierre de GUI, reinicio y caída de tun2socks;
   - no hay supervisor/daemon; una caída de tun2socks con GUI cerrada se detecta en verificación posterior;
   - no hay desinstalador completo;
-  - `creating` interrumpido se conserva conservadoramente y requiere recuperación explícita/manual;
+  - `creating` interrumpido se conservaba conservadoramente y requería recuperación explícita/manual en el HEAD auditado; EST-01A resuelve los nuevos `creating` mediante UUID anticipado, mientras el legacy sin UUID sigue siendo manual;
   - DNS-02 y EST-01 siguen vigentes como limitaciones conocidas;
   - no se encontró una fuga crítica demostrada en el análisis estático; las garantías fail-closed están cubiertas con mocks, no validadas en servicios reales.
 - Próximas unidades propuestas:
@@ -485,6 +486,49 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
 - Clippy: la advertencia adicional (70 vs 69) se identificó en `examples/stab03b_probe.rs` como `clippy::field_reassign_with_default` al construir `Config` con `Default::default()` y asignaciones posteriores; se corrigió usando inicialización de estructura (`Config { ..., ..Config::default() }`) y el total vuelve a 69 warnings heredados, 0 errores.
 - Validaciones finales STAB-03B: `cargo check --locked` correcto; `cargo test --locked` 72 librería + 130 binario = 202 aprobadas, 0 fallidas; `cargo build --release --locked` correcto (5 warnings heredados); `cargo clippy --all-targets --all-features --locked` 69 warnings heredados y 0 errores; `git diff --check` correcto; STAB-03A y STAB-03B reejecutados con PASS en todos sus escenarios aplicables (UDP STAB-03A SKIP como estaba previsto); limpieza verificada sin recursos `stab03a`/`stab03b` residuales ni procesos auxiliares; no se tocó el proceso tun2socks preexistente del usuario.
 - Limitaciones: pruebas solo IPv4, sin fragmentación ni IPv6; no valida ciclo completo de Proxy Manager, NetworkManager, systemd-resolved, DNS ni restauración en VM; V-01/V-02 siguen pendientes. No se usó `sudo`/`pkexec` ni se modificó la red real del P51.
+
+## 11.1. EST-01A — UUID anticipado y recuperación segura de `creating`
+
+- Estado: COMPLETADA LOCALMENTE CON PRUEBAS CON ADAPTADORES FALSOS; VALIDACIÓN CONTRA EL DAEMON REAL DE NETWORKMANAGER PENDIENTE (V-01/V-02).
+- Fecha: 2027-01-01.
+- Problema original: `creating` se persistía antes de crear el perfil sin UUID; tras una respuesta perdida o interrupción, el perfil podía existir sin una identidad inequívoca y la recuperación solo podía observar el nombre temporal, que no demuestra propiedad.
+- Investigación de viabilidad (sin modificar NetworkManager ni la red del host):
+  - `nmcli connection add` documenta `[-- ([+|-]<setting>.<property> <value>)+]` y `connection.uuid` es una propiedad RFC4122 del perfil;
+  - `nmcli --offline connection add` con datos ficticios (Ethernet y Wi-Fi AP con PSK ficticia) conservó el UUID indicado en el keyfile generado;
+  - una sonda C temporal sobre libnm comprobó que la propiedad GObject `uuid` de `NMSettingConnection` es escribible;
+  - no se validó empíricamente contra el daemon real `nmcli connection edit uuid <uuid>` con PSK por stdin; esa comprobación queda para la VM final.
+- Diseño implementado:
+  - UUID v4 generado con `libc::getrandom` (sin dependencias nuevas) antes de crear, con comprobación de versión/variante, lector inyectable en pruebas y manejo de lectura parcial/EINTR/error; `op_id` sigue siendo distinto del UUID.
+  - `schema=1` se conserva porque no hay campos nuevos: el nuevo `creating` usa `uuid` válido y `fingerprint` esperado; el `creating` legacy con ambos vacíos se reconoce y conserva sin recuperación automática; combinaciones intermedias se rechazan.
+  - `crear_perfil_gestionado*` valida UUID y colisiones (registro y backend), calcula `huella_deseada()` antes de crear y persiste `creating` de forma condicional antes de invocar al backend. Si falla la persistencia no se llama a `crear`.
+  - `NmBackend::crear` recibe el UUID previsto. Ethernet y Wi-Fi usan `connection add` con `connection.uuid <uuid>`; el hotspot con secreto crea primero el perfil sin PSK y después configura la PSK con `nmcli connection edit uuid <uuid>` por stdin (`set 802-11-wireless-security.key-mgmt/psk`, `save`, `quit yes`), sin PSK en argv, logs ni registro.
+  - Tras crear se consulta exactamente el UUID (`leer_perfil_por_uuid`) y se verifica UUID, nombre temporal esperado, tipo, interfaz y fingerprint antes de escribir `preparing`.
+  - Recuperación de `creating` por UUID: error de consulta conserva el registro; ausencia confirmada por consulta satisfactoria limpia condicionalmente y devuelve `CreatingSinPerfilLimpiado` (el flujo superior puede reintentar una creación nueva); perfil existente y verificado pasa a `preparing` y devuelve `CreatingAPreparing` (no se presenta como `owned` ni como conexión activada); discrepancias o cambio concurrente de registro conservan `creating`. Un UUID distinto o perfiles con el mismo nombre temporal nunca se adoptan ni modifican.
+  - Los registros legacy sin UUID no se migran ni se adoptan por nombre; el resto de `preparing`/`owned` mantiene su semántica.
+- Pruebas automatizadas añadidas (adaptadores falsos, almacenamiento temporal, sin daemon real):
+  - generador UUID v4: versión/variante, bytes deterministas inyectados, error, lectura parcial, EINTR y unicidad;
+  - persistencia previa y fallo de escritura sin llamada a creación; colisiones de UUID;
+  - creación Ethernet y hotspot con UUID previsto, transición a `preparing` solo tras verificar y llegada a `owned` cuando procede;
+  - PSK fuera de argv/logs/registro, configuración por editor seleccionado por UUID y error de PSK que conserva `preparing`;
+  - respuesta perdida, recuperación por UUID, transición `creating -> preparing`, ausencia de duplicados e idempotencia;
+  - ausencia confirmada frente a error de consulta, carrera de escritura condicional y fallo al persistir `preparing` con reintento;
+  - rechazo de discrepancias de tipo, interfaz, nombre, fingerprint, perfil parcial y UUID observado distinto;
+  - perfiles con mismo nombre temporal/UUID ajeno, roundtrip `schema=1` nuevo/legacy/preparing/owned y registros malformados;
+  - fake `nmcli` verificando `connection add ... connection.uuid`, `connection edit uuid <uuid>`, PSK por stdin, ausencia en argv y fallo del editor.
+- Validación final ejecutada:
+  - `cargo check --locked`: correcto; 5 warnings de compilación del binario, coincidentes con el baseline.
+  - `cargo test --locked`: 214 aprobados, 0 fallidos, 0 ignorados (82 de librería, 132 del binario, 0 doc-tests).
+  - `cargo build --release --locked`: correcto; 5 warnings heredados.
+  - `cargo clippy --all-targets --all-features --locked`: comparación estructurada con formato JSON entre HEAD y el árbol modificado; 69 diagnósticos reales de nivel warning en ambos árboles, 0 diagnósticos nuevos y 0 heredados desaparecidos.
+  - `git diff --check`: correcto.
+  - Formato: `rustfmt --edition 2021 --check src/core/nm.rs` correcto; en `src/main.rs` los bloques nuevos están formateados y las diferencias restantes corresponden únicamente a formato heredado de HEAD.
+- Cierre: la unidad se materializa en un commit local revisable; no se realiza push. EST-01B continúa pendiente. La validación contra el daemon real de NetworkManager (incluido el editor interactivo `connection edit uuid <uuid>`), la VM y las pruebas V-01/V-02 quedan aplazadas para la fase final. Las pruebas con adaptadores falsos y `nmcli --offline` no constituyen integración real validada.
+- Limitaciones que permanecen:
+  - recuperación integral de `preparing` e idempotencia profunda de la preparación (EST-01B);
+  - verificación de PSK (`Present`/`Absent`/`Indeterminate`) durante todas las rutas de recuperación de `preparing` (EST-01B);
+  - validación real del daemon de NetworkManager: `connection add` con `connection.uuid` y editor interactivo `connection edit uuid <uuid>`;
+  - integración D-Bus `GetSecrets`, DNS-02, supervisión de tun2socks y validación final en VM;
+  - los registros `creating` legacy sin UUID requieren intervención manual.
 
 ## 12. Criterio de actualización
 

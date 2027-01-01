@@ -1964,88 +1964,65 @@ fn ejecutar_nmcli(operacion: &str, args: &[&str]) -> Result<Output, String> {
     ejecutar_nmcli_programa("nmcli", operacion, args, None, false)
 }
 
-fn construir_creacion_wifi_editor(
-    args: &[String],
-    secreto: &SecretoWpa,
-) -> Result<(String, Vec<String>), String> {
-    let mut temp_name: Option<String> = None;
-    let mut comandos: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let clave = args[i].as_str();
-        let valor = args
-            .get(i + 1)
-            .ok_or_else(|| "argumentos de creacion wifi incompletos".to_string())?;
-        i += 2;
-        match clave {
-            "type" => {
-                if valor != "wifi" {
-                    return Err("tipo inesperado en creacion wifi con secreto".to_string());
-                }
-            }
-            "con-name" => temp_name = Some(valor.clone()),
-            "ifname" => comandos.push(format!("set connection.interface-name {}", valor)),
-            "autoconnect" => comandos.push(format!("set connection.autoconnect {}", valor)),
-            "ssid" => comandos.push(format!("set 802-11-wireless.ssid {}", valor)),
-            "802-11-wireless.mode" => {
-                comandos.push(format!("set 802-11-wireless.mode {}", valor))
-            }
-            "ipv4.method" | "ipv4.addresses" | "ipv6.method" => {
-                comandos.push(format!("set {} {}", clave, valor))
-            }
-            "wifi-sec.key-mgmt" => {
-                comandos.push(format!("set 802-11-wireless-security.key-mgmt {}", valor))
-            }
-            "wifi-sec.psk" | "802-11-wireless-security.psk" => {
-                return Err("la clave WPA no debe viajar en argumentos de nmcli".to_string())
-            }
-            otra => return Err(format!("argumento wifi no soportado en modo seguro: {}", otra)),
-        }
+fn construir_args_creacion_nmcli(uuid: &str, args: &[String]) -> Result<Vec<String>, String> {
+    if !proxy_manager::core::nm::validar_uuid(uuid) {
+        return Err("UUID invalido para crear perfil".to_string());
     }
-    let temp_name =
-        temp_name.ok_or_else(|| "falta nombre temporal en creacion wifi".to_string())?;
-    if !temp_name.starts_with(proxy_manager::core::nm::NM_TEMP_PREFIX)
-        || !validar_perfil_nm(&temp_name)
-    {
-        return Err("nombre temporal invalido en creacion wifi".to_string());
-    }
-    comandos.push("set 802-11-wireless-security.key-mgmt wpa-psk".to_string());
-    comandos.push(format!(
-        "set 802-11-wireless-security.psk {}",
-        secreto.exponer()
-    ));
-    comandos.push("save".to_string());
-    comandos.push("quit yes".to_string());
-    Ok((temp_name, comandos))
+    let mut full = vec!["connection".to_string(), "add".to_string()];
+    full.extend(args.iter().cloned());
+    full.push("connection.uuid".to_string());
+    full.push(uuid.to_string());
+    Ok(full)
 }
 
-fn crear_wifi_por_editor_con_programa(
+fn construir_editor_psk_wifi(uuid: &str, secreto: &SecretoWpa) -> Result<Vec<String>, String> {
+    if !proxy_manager::core::nm::validar_uuid(uuid) {
+        return Err("UUID invalido para configurar PSK wifi".to_string());
+    }
+    let comandos = vec![
+        "set 802-11-wireless-security.key-mgmt wpa-psk".to_string(),
+        format!("set 802-11-wireless-security.psk {}", secreto.exponer()),
+        "save".to_string(),
+        "quit yes".to_string(),
+    ];
+    Ok(comandos)
+}
+
+fn configurar_psk_wifi_por_uuid_con_programa(
     programa: &str,
-    args: &[String],
+    uuid: &str,
     secreto: &SecretoWpa,
 ) -> Result<(), String> {
-    let (temp_name, comandos) = construir_creacion_wifi_editor(args, secreto)?;
+    let comandos = construir_editor_psk_wifi(uuid, secreto)?;
     let mut datos = String::new();
     for c in comandos {
         datos.push_str(&c);
         datos.push('\n');
     }
-    let argv = [
-        "connection",
-        "edit",
-        "type",
-        "wifi",
-        "con-name",
-        temp_name.as_str(),
-    ];
+    let argv = ["connection", "edit", "uuid", uuid];
     ejecutar_nmcli_programa(
         programa,
-        "crear perfil wifi con secreto por stdin",
+        "configurar PSK wifi por UUID con stdin",
         &argv,
         Some(datos.as_bytes()),
         true,
     )
     .map(|_| ())
+}
+
+fn crear_perfil_con_programa(
+    programa: &str,
+    uuid: &str,
+    args: &[String],
+    secreto_wpa: Option<&SecretoWpa>,
+) -> Result<(), String> {
+    let full = construir_args_creacion_nmcli(uuid, args)?;
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    ejecutar_nmcli_programa(programa, "crear perfil con UUID", &refs, None, false)?;
+    if let Some(secreto) = secreto_wpa {
+        configurar_psk_wifi_por_uuid_con_programa(programa, uuid, secreto)?;
+    }
+    Ok(())
 }
 impl NmBackend for RealNmBackend {
     fn listar(&self) -> Result<Vec<ConexionNm>, String> {
@@ -2082,13 +2059,13 @@ impl NmBackend for RealNmBackend {
         parse_valor_terse(&out_text(out))
     }
 
-    fn crear(&self, args: &[String], secreto_wpa: Option<&SecretoWpa>) -> Result<(), String> {
-        if let Some(secreto) = secreto_wpa {
-            return crear_wifi_por_editor_con_programa("nmcli", args, secreto);
-        }
-        let mut full: Vec<&str> = vec!["connection", "add"];
-        full.extend(args.iter().map(String::as_str));
-        ejecutar_nmcli("crear perfil", &full).map(|_| ())
+    fn crear(
+        &self,
+        uuid: &str,
+        args: &[String],
+        secreto_wpa: Option<&SecretoWpa>,
+    ) -> Result<(), String> {
+        crear_perfil_con_programa("nmcli", uuid, args, secreto_wpa)
     }
 
     fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String> {
@@ -6465,6 +6442,75 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
 }
 
 // ------------------------- Reparacion de perfiles -------------------------
+fn uuid_v4_desde_bytes(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+fn llenar_aleatorio_con_lector<F>(buf: &mut [u8], mut leer: F) -> Result<(), String>
+where
+    F: FnMut(&mut [u8]) -> io::Result<usize>,
+{
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        match leer(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err("la fuente aleatoria del sistema no devolvio datos".to_string());
+            }
+            Ok(n) => {
+                if n > buf.len() - offset {
+                    return Err(
+                        "la fuente aleatoria devolvio mas bytes de los solicitados".to_string()
+                    );
+                }
+                offset += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!("no se pudo obtener aleatoriedad segura: {}", e));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn llenar_aleatorio_seguro(buf: &mut [u8]) -> Result<(), String> {
+    llenar_aleatorio_con_lector(buf, |dest| {
+        let n = unsafe { libc::getrandom(dest.as_mut_ptr() as *mut libc::c_void, dest.len(), 0) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
+fn generar_uuid_v4_con_lector<F>(mut lector: F) -> Result<String, String>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    let mut bytes = [0u8; 16];
+    lector(&mut bytes)?;
+    let uuid = uuid_v4_desde_bytes(bytes);
+    if !proxy_manager::core::nm::validar_uuid_v4(&uuid) {
+        return Err("UUID v4 generado invalido".to_string());
+    }
+    Ok(uuid)
+}
+
+fn generar_uuid_v4() -> Result<String, String> {
+    generar_uuid_v4_con_lector(llenar_aleatorio_seguro)
+}
+
 fn generar_op_id() -> String {
     use std::sync::atomic::AtomicU64;
     static C: AtomicU64 = AtomicU64::new(0);
@@ -6686,6 +6732,13 @@ fn reparar_hotspot_con_backend(
                     println!("Creacion interrumpida sin perfil asociado; se puede crear de nuevo.");
                     reparar_hotspot_con_backend(backend, store, password, false)
                 }
+                Ok(RecuperacionNm::CreatingAPreparing(rec)) => {
+                    println!(
+                        "Perfil hotspot verificado por UUID {}; registro actualizado a preparing. Repita la recuperacion para completar la preparacion.",
+                        rec.uuid
+                    );
+                    false
+                }
                 Ok(RecuperacionNm::SinPendiente) => {
                     println!("No hay operacion pendiente; reintente la reparacion.");
                     false
@@ -6719,12 +6772,20 @@ fn reparar_hotspot_con_backend(
                     return false;
                 }
             };
+            let uuid_previsto = match generar_uuid_v4() {
+                Ok(u) => u,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
             match proxy_manager::core::nm::crear_perfil_gestionado_con_secreto(
                 backend,
                 store,
                 &sol,
                 Some(&secreto),
                 &generar_op_id(),
+                &uuid_previsto,
             ) {
                 Ok(rec) => {
                     println!("Perfil '{}' creado y registrado (UUID {}).", conn, rec.uuid);
@@ -6852,6 +6913,13 @@ fn reparar_ethernet_con_backend(
                     println!("Creacion interrumpida sin perfil asociado; se puede crear de nuevo.");
                     reparar_ethernet_con_backend(backend, store, false)
                 }
+                Ok(RecuperacionNm::CreatingAPreparing(rec)) => {
+                    println!(
+                        "Perfil Ethernet verificado por UUID {}; registro actualizado a preparing. Repita la recuperacion para completar la preparacion.",
+                        rec.uuid
+                    );
+                    false
+                }
                 Ok(RecuperacionNm::SinPendiente) => {
                     println!("No hay operacion pendiente; reintente la reparacion.");
                     false
@@ -6870,8 +6938,19 @@ fn reparar_ethernet_con_backend(
                     return false;
                 }
             };
+            let uuid_previsto = match generar_uuid_v4() {
+                Ok(u) => u,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
             match proxy_manager::core::nm::crear_perfil_gestionado(
-                backend, store, &sol, &generar_op_id(),
+                backend,
+                store,
+                &sol,
+                &generar_op_id(),
+                &uuid_previsto,
             ) {
                 Ok(rec) => {
                     println!("Perfil '{}' creado y registrado (UUID {}).", conn, rec.uuid);
@@ -13856,28 +13935,42 @@ basura=1
             "a".repeat(64),
             "0123456789abcdef".repeat(4),
         ];
+        let uuid = "44444444-4444-4444-8444-444444444444";
         for v in &validos {
             let sec = SecretoWpa::nuevo(v).unwrap();
-            let args: Vec<String> = vec![
-                "type".into(), "wifi".into(),
-                "con-name".into(), "pm-nm-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                "ifname".into(), "wlan0".into(),
-                "ssid".into(), "P51-Proxy".into(),
-                "802-11-wireless.mode".into(), "ap".into(),
-                "ipv4.method".into(), "shared".into(),
-                "ipv4.addresses".into(), "10.42.0.1/24".into(),
-                "ipv6.method".into(), "disabled".into(),
-                "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
-            ];
-            let (_, comandos) = construir_creacion_wifi_editor(&args, &sec).unwrap();
-            let linea = comandos.iter().find(|c| c.starts_with("set 802-11-wireless-security.psk ")).unwrap();
+            let comandos = construir_editor_psk_wifi(uuid, &sec).unwrap();
+            let linea = comandos
+                .iter()
+                .find(|c| c.starts_with("set 802-11-wireless-security.psk "))
+                .unwrap();
             assert_eq!(linea, &format!("set 802-11-wireless-security.psk {}", v));
-            assert_eq!(comandos.iter().filter(|c| c.starts_with("set 802-11-wireless-security.psk ")).count(), 1);
+            assert_eq!(
+                comandos
+                    .iter()
+                    .filter(|c| c.starts_with("set 802-11-wireless-security.psk "))
+                    .count(),
+                1
+            );
             assert_eq!(comandos.iter().filter(|c| c.starts_with("save")).count(), 1);
             assert_eq!(comandos.iter().filter(|c| c.starts_with("quit")).count(), 1);
-            assert!(comandos.iter().all(|c| !c.contains('\n') && !c.contains('\r')));
+            assert!(comandos
+                .iter()
+                .all(|c| !c.contains('\n') && !c.contains('\r')));
         }
-        let invalidos: Vec<String> = vec!["".into(), "corta".into(), "siete77".into(), "a".repeat(65), "x".repeat(64), "linea\nset otra cosa".into(), "con\tcontrol".into(), "ñandú12345".into()];
+        assert!(
+            construir_editor_psk_wifi("no-uuid", &SecretoWpa::nuevo("Passphrase123").unwrap())
+                .is_err()
+        );
+        let invalidos: Vec<String> = vec![
+            "".into(),
+            "corta".into(),
+            "siete77".into(),
+            "a".repeat(65),
+            "x".repeat(64),
+            "linea\nset otra cosa".into(),
+            "con\tcontrol".into(),
+            "ñandú12345".into(),
+        ];
         for v in &invalidos {
             assert!(SecretoWpa::nuevo(v).is_err(), "deberia rechazar {:?}", v);
         }
@@ -13902,31 +13995,35 @@ basura=1
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let secreto = SecretoWpa::nuevo(marker).unwrap();
-        let args: Vec<String> = vec![
-            "type".into(), "wifi".into(),
-            "ifname".into(), "wlan0".into(),
-            "con-name".into(), "pm-nm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            "autoconnect".into(), "no".into(),
-            "ssid".into(), "P51-Proxy".into(),
-            "802-11-wireless.mode".into(), "ap".into(),
-            "ipv4.method".into(), "shared".into(),
-            "ipv4.addresses".into(), "10.42.0.1/24".into(),
-            "ipv6.method".into(), "disabled".into(),
-            "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
-        ];
-        crear_wifi_por_editor_con_programa(script.to_str().unwrap(), &args, &secreto).unwrap();
+        let uuid = "55555555-5555-4555-8555-555555555555";
+        configurar_psk_wifi_por_uuid_con_programa(script.to_str().unwrap(), uuid, &secreto)
+            .unwrap();
         let argv = fs::read_to_string(&args_path).unwrap();
         let enviado = fs::read(&stdin_path).unwrap();
         assert!(!argv.contains(marker));
-        assert!(argv.contains("connection\nedit\ntype\nwifi\ncon-name\npm-nm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert!(String::from_utf8_lossy(&enviado).contains(&format!("set 802-11-wireless-security.psk {}", marker)));
+        assert!(argv.contains(&format!("connection\nedit\nuuid\n{}", uuid)));
+        assert!(!argv.contains("con-name"));
+        assert!(String::from_utf8_lossy(&enviado)
+            .contains(&format!("set 802-11-wireless-security.psk {}", marker)));
         assert!(String::from_utf8_lossy(&enviado).contains("save\n"));
         // Error de script: el mensaje no contiene el secreto.
         fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let err = crear_wifi_por_editor_con_programa(script.to_str().unwrap(), &args, &secreto).unwrap_err();
+        let err =
+            configurar_psk_wifi_por_uuid_con_programa(script.to_str().unwrap(), uuid, &secreto)
+                .unwrap_err();
         assert!(err.contains("codigo 2"));
         assert!(!err.contains(marker));
+        // Creacion Ethernet/Wi-Fi no secreta incluye exactamente connection.uuid.
+        let args = vec![
+            "type".to_string(),
+            "ethernet".to_string(),
+            "con-name".to_string(),
+            "pm-nm-tmp".to_string(),
+        ];
+        let full = construir_args_creacion_nmcli(uuid, &args).unwrap();
+        assert!(full.windows(2).any(|w| w == ["connection.uuid", uuid]));
+        assert!(construir_args_creacion_nmcli("invalido", &args).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -14167,8 +14264,12 @@ basura=1
             Ok(self.activas.lock().unwrap().clone())
         }
         fn campo(&self, _: &str, _: &str) -> Result<String, String> { Ok(String::new()) }
-        fn crear(&self, _: &[String], _: Option<&SecretoWpa>) -> Result<(), String> {
-            self.llamadas.lock().unwrap().push("crear".into()); Ok(())
+        fn crear(&self, uuid: &str, _: &[String], _: Option<&SecretoWpa>) -> Result<(), String> {
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("crear:{}", uuid));
+            Ok(())
         }
         fn modificar_uuid(&self, _: &str, _: &[String]) -> Result<(), String> {
             self.llamadas.lock().unwrap().push("modificar".into()); Ok(())
@@ -14266,4 +14367,163 @@ basura=1
         assert!(!llamadas.iter().any(|l| l == "crear" || l == "modificar" || l == "desactivar" || l.starts_with("activar:")));
     }
 
+    #[test]
+    fn est01a_generador_uuid_v4_bits_fuente_inyectada_parcial_e_interrupcion() {
+        use proxy_manager::core::nm::validar_uuid_v4;
+        let cero = uuid_v4_desde_bytes([0u8; 16]);
+        assert_eq!(cero, "00000000-0000-4000-8000-000000000000");
+        assert!(validar_uuid_v4(&cero));
+        let ff = uuid_v4_desde_bytes([0xffu8; 16]);
+        assert_eq!(ff, "ffffffff-ffff-4fff-bfff-ffffffffffff");
+        assert!(validar_uuid_v4(&ff));
+
+        let inyectado = generar_uuid_v4_con_lector(|buf| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            inyectado,
+            uuid_v4_desde_bytes((0u8..16).collect::<Vec<_>>().try_into().unwrap())
+        );
+        let err = generar_uuid_v4_con_lector(|_| Err("getrandom fallo".into())).unwrap_err();
+        assert!(err.contains("getrandom fallo"));
+
+        // Lectura parcial + EINTR: se completa el buffer sin aceptar basura.
+        let mut buf = [0u8; 16];
+        let mut llamadas = 0usize;
+        llenar_aleatorio_con_lector(&mut buf, |dest| {
+            llamadas += 1;
+            match llamadas {
+                1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                2 => {
+                    let n = dest.len().min(5);
+                    for b in &mut dest[..n] {
+                        *b = 0xaa;
+                    }
+                    Ok(n)
+                }
+                3 => {
+                    let n = dest.len().min(3);
+                    for b in &mut dest[..n] {
+                        *b = 0xbb;
+                    }
+                    Ok(n)
+                }
+                _ => {
+                    let n = dest.len();
+                    for b in &mut dest[..n] {
+                        *b = 0xcc;
+                    }
+                    Ok(n)
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(&buf[..5], &[0xaa; 5]);
+        assert_eq!(&buf[5..8], &[0xbb; 3]);
+        assert_eq!(&buf[8..], &[0xcc; 8]);
+        assert_eq!(llamadas, 4);
+
+        let mut b2 = [0u8; 16];
+        assert!(llenar_aleatorio_con_lector(&mut b2, |_| Ok(0)).is_err());
+        let mut b3 = [0u8; 16];
+        let err = llenar_aleatorio_con_lector(&mut b3, |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denegado"))
+        })
+        .unwrap_err();
+        assert!(err.contains("denegado"));
+
+        let real1 = generar_uuid_v4().unwrap();
+        let real2 = generar_uuid_v4().unwrap();
+        assert!(validar_uuid_v4(&real1));
+        assert!(validar_uuid_v4(&real2));
+        assert_ne!(real1, real2);
+    }
+
+    #[test]
+    fn est01a_backend_crea_con_uuid_y_configura_psk_por_stdio_sin_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = "WPA_SECRET_MARKER_EST01A_BACKEND_42";
+        let uuid = "66666666-6666-4666-8666-666666666666";
+        let base = dir_temporal_u1a2("est01a-backend-fake");
+        let log = base.join("calls.log");
+        let stdin_path = base.join("stdin.txt");
+        let script = base.join("fake-nmcli.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'CALL:%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"connection\" ] && [ \"$2\" = \"add\" ]; then exit 0; fi\ncat > '{}'\nexit 0\n",
+                log.display(),
+                stdin_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let secreto = SecretoWpa::nuevo(marker).unwrap();
+        let args: Vec<String> = vec![
+            "type".into(),
+            "wifi".into(),
+            "ifname".into(),
+            "wlan0".into(),
+            "con-name".into(),
+            "pm-nm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            "autoconnect".into(),
+            "no".into(),
+            "ssid".into(),
+            "P51-Proxy".into(),
+            "802-11-wireless.mode".into(),
+            "ap".into(),
+            "ipv4.method".into(),
+            "shared".into(),
+            "ipv4.addresses".into(),
+            "10.42.0.1/24".into(),
+            "ipv6.method".into(),
+            "disabled".into(),
+            "wifi-sec.key-mgmt".into(),
+            "wpa-psk".into(),
+        ];
+        crear_perfil_con_programa(script.to_str().unwrap(), uuid, &args, Some(&secreto)).unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        let enviado = fs::read_to_string(&stdin_path).unwrap();
+        assert!(calls.contains("CALL:connection add "));
+        assert!(calls.contains(&format!("connection.uuid {}", uuid)));
+        assert!(calls.contains(&format!("CALL:connection edit uuid {}", uuid)));
+        assert!(!calls.contains(marker));
+        assert!(!enviado.contains("CALL:"));
+        assert!(enviado.contains(&format!("set 802-11-wireless-security.psk {}", marker)));
+        assert!(enviado.contains("save\n"));
+        assert!(!calls.contains("connection modify"));
+
+        // Ethernet sin secreto: una unica llamada connection add con UUID.
+        let _ = fs::remove_file(&log);
+        let eth_args: Vec<String> = vec![
+            "type".into(),
+            "ethernet".into(),
+            "ifname".into(),
+            "eth0".into(),
+            "con-name".into(),
+            "pm-nm-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        ];
+        crear_perfil_con_programa(script.to_str().unwrap(), uuid, &eth_args, None).unwrap();
+        let calls_eth = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls_eth.lines().count(), 1);
+        assert!(calls_eth.contains(&format!("connection.uuid {}", uuid)));
+        assert!(!calls_eth.contains("connection edit"));
+
+        // Fallo del editor tras crear el perfil no expone el secreto.
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf 'CALL:%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"connection\" ] && [ \"$2\" = \"add\" ]; then exit 0; fi\nexit 2\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = crear_perfil_con_programa(script.to_str().unwrap(), uuid, &args, Some(&secreto))
+            .unwrap_err();
+        assert!(err.contains("codigo 2"));
+        assert!(!err.contains(marker));
+        let _ = fs::remove_dir_all(&base);
+    }
 }
