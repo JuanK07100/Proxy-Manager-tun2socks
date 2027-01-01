@@ -765,6 +765,9 @@ pub trait NmBackend {
     fn verificar_psk_establecida(&self, _uuid: &str) -> EstadoPsk {
         EstadoPsk::Indeterminate("backend sin verificacion de PSK".to_string())
     }
+    fn configurar_psk_uuid(&self, _uuid: &str, _secreto: &SecretoWpa) -> Result<(), String> {
+        Err("backend sin configuracion segura de PSK".to_string())
+    }
     fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String>;
     fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String>;
     fn desactivar_uuid(&self, uuid: &str) -> Result<(), String>;
@@ -1197,7 +1200,7 @@ pub fn crear_perfil_gestionado_con_secreto(
             e
         )
     })?;
-    if solicitud.role == RolPerfilNm::Hotspot && secreto_wpa.is_some() {
+    if solicitud.role == RolPerfilNm::Hotspot {
         evaluar_estado_psk(&backend.verificar_psk_establecida(uuid_previsto))?;
     }
     let rec_owned = rec_owned_desde(solicitud, uuid_previsto, op_id, &obs);
@@ -1206,26 +1209,14 @@ pub fn crear_perfil_gestionado_con_secreto(
     Ok(rec_owned)
 }
 
-fn verificar_creado_creating(
+fn verificar_identidad_base_nm(
     rec: &RegistroPerfilNm,
     obs: &PerfilNmObservado,
 ) -> Result<(), String> {
-    if rec.state != EstadoRegistroNm::Creating {
-        return Err("el registro no esta en estado creating".to_string());
-    }
-    if rec.uuid.is_empty() || rec.fingerprint.is_empty() {
-        return Err("registro creating legacy sin UUID o huella verificable".to_string());
-    }
     if obs.uuid != rec.uuid {
         return Err(format!(
-            "UUID observado '{}' distinto del previsto '{}'",
+            "UUID observado '{}' distinto del registrado '{}'",
             obs.uuid, rec.uuid
-        ));
-    }
-    if obs.name != rec.temp_name {
-        return Err(format!(
-            "nombre observado '{}' distinto del nombre temporal '{}'",
-            obs.name, rec.temp_name
         ));
     }
     let tipo_obs = normalizar_tipo_nm(&obs.conn_type);
@@ -1241,11 +1232,58 @@ fn verificar_creado_creating(
             obs.properties.interface, rec.interface
         ));
     }
-    let huella = huella_propiedades(rec.role, &obs.properties);
-    if huella != rec.fingerprint {
-        return Err("propiedades administradas no coinciden con la huella prevista".to_string());
+    if !rec.fingerprint.is_empty() {
+        let huella = huella_propiedades(rec.role, &obs.properties);
+        if huella != rec.fingerprint {
+            return Err(
+                "propiedades administradas no coinciden con la huella registrada".to_string(),
+            );
+        }
     }
     Ok(())
+}
+
+fn verificar_creado_creating(
+    rec: &RegistroPerfilNm,
+    obs: &PerfilNmObservado,
+) -> Result<(), String> {
+    if rec.state != EstadoRegistroNm::Creating {
+        return Err("el registro no esta en estado creating".to_string());
+    }
+    if rec.uuid.is_empty() || rec.fingerprint.is_empty() {
+        return Err("registro creating legacy sin UUID o huella verificable".to_string());
+    }
+    if obs.name != rec.temp_name {
+        return Err(format!(
+            "nombre observado '{}' distinto del nombre temporal '{}'",
+            obs.name, rec.temp_name
+        ));
+    }
+    verificar_identidad_base_nm(rec, obs)
+}
+
+fn verificar_preparing_observado(
+    rec: &RegistroPerfilNm,
+    obs: &PerfilNmObservado,
+) -> Result<(), String> {
+    if rec.state != EstadoRegistroNm::Preparing {
+        return Err("el registro no esta en estado preparing".to_string());
+    }
+    if rec.uuid.is_empty() {
+        return Err("registro preparing sin UUID".to_string());
+    }
+    let nombre_ok = if rec.temp_name.is_empty() {
+        obs.name == rec.name
+    } else {
+        obs.name == rec.temp_name || obs.name == rec.name
+    };
+    if !nombre_ok {
+        return Err(format!(
+            "nombre observado '{}' distinto del esperado '{}' o '{}'",
+            obs.name, rec.temp_name, rec.name
+        ));
+    }
+    verificar_identidad_base_nm(rec, obs)
 }
 
 pub fn reparar_perfil_gestionado(
@@ -1301,6 +1339,9 @@ pub fn reparar_perfil_gestionado(
     solicitud
         .verificar_observado(&obs2)
         .map_err(|e| format!("perfil reparado no verificado ({}); registro conservado", e))?;
+    if solicitud.role == RolPerfilNm::Hotspot {
+        evaluar_estado_psk(&backend.verificar_psk_establecida(&rec.uuid))?;
+    }
     let nuevo_rec = rec_owned_desde(solicitud, &rec.uuid, &rec.op_id, &obs2);
     let reg_nuevo = registro_con_perfil(reg, nuevo_rec.clone());
     store.escribir(&reg_nuevo, reg_actual.as_ref())?;
@@ -1409,6 +1450,9 @@ pub fn adoptar_perfil_legacy(
     {
         return Err("el perfil cambio entre la primera y la segunda verificacion".to_string());
     }
+    if solicitud.role == RolPerfilNm::Hotspot {
+        evaluar_estado_psk(&backend.verificar_psk_establecida(uuid_esperado))?;
+    }
     let rec = rec_owned_desde(solicitud, uuid_esperado, op_id, &obs2);
     rec.validar()?;
     let base = reg_actual
@@ -1431,6 +1475,15 @@ pub fn recuperar_perfil_pendiente(
     backend: &dyn NmBackend,
     store: &dyn NmRegistry,
     solicitud: &SolicitudPerfil,
+) -> Result<RecuperacionNm, String> {
+    recuperar_perfil_pendiente_con_secreto(backend, store, solicitud, None)
+}
+
+pub fn recuperar_perfil_pendiente_con_secreto(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+    secreto_wpa: Option<&SecretoWpa>,
 ) -> Result<RecuperacionNm, String> {
     solicitud.validar()?;
     let reg_actual = store.leer()?;
@@ -1497,16 +1550,32 @@ pub fn recuperar_perfil_pendiente(
             if rec.uuid.is_empty() {
                 return Err("registro preparing sin UUID; registro conservado".to_string());
             }
-            leer_perfil_por_uuid(backend, &rec.uuid)
-                .map_err(|e| format!("no se pudo consultar UUID preparing: {}", e))?
-                .ok_or_else(|| {
-                    "UUID registrado en preparing no existe; registro conservado sin buscar por nombre"
-                        .to_string()
-                })?;
+            let obs_previo = match leer_perfil_por_uuid(backend, &rec.uuid) {
+                Err(e) => {
+                    return Err(format!(
+                        "no se pudo consultar UUID preparing {}: {}; registro conservado",
+                        rec.uuid, e
+                    ))
+                }
+                Ok(None) => {
+                    return Err(
+                        "UUID registrado en preparing no existe; registro conservado sin buscar por nombre"
+                            .to_string(),
+                    )
+                }
+                Ok(Some(o)) => o,
+            };
+            verificar_preparing_observado(&rec, &obs_previo).map_err(|e| {
+                format!(
+                    "perfil preparing con UUID {} no verificado ({}); registro conservado",
+                    rec.uuid, e
+                )
+            })?;
             backend
                 .modificar_uuid(&rec.uuid, &solicitud.modify_args)
                 .map_err(|e| format!("no se pudo completar preparing por UUID: {}", e))?;
-            let obs2 = leer_perfil_por_uuid(backend, &rec.uuid)?
+            let obs2 = leer_perfil_por_uuid(backend, &rec.uuid)
+                .map_err(|e| format!("no se pudo verificar preparing tras modificar: {}", e))?
                 .ok_or_else(|| "perfil desaparecio completando preparing".to_string())?;
             solicitud.verificar_observado(&obs2).map_err(|e| {
                 format!(
@@ -1514,9 +1583,33 @@ pub fn recuperar_perfil_pendiente(
                     e
                 )
             })?;
+            if solicitud.role == RolPerfilNm::Hotspot {
+                let mut estado = backend.verificar_psk_establecida(&rec.uuid);
+                if matches!(estado, EstadoPsk::Absent) {
+                    if let Some(secreto) = secreto_wpa {
+                        backend
+                            .configurar_psk_uuid(&rec.uuid, secreto)
+                            .map_err(|e| {
+                                format!(
+                                    "no se pudo configurar PSK por UUID; estado preparing conservado: {}",
+                                    e
+                                )
+                            })?;
+                        estado = backend.verificar_psk_establecida(&rec.uuid);
+                    }
+                }
+                evaluar_estado_psk(&estado)?;
+            }
             let owned = rec_owned_desde(solicitud, &rec.uuid, &rec.op_id, &obs2);
             let reg_owned = registro_con_perfil(reg, owned.clone());
-            store.escribir(&reg_owned, reg_actual.as_ref())?;
+            store
+                .escribir(&reg_owned, reg_actual.as_ref())
+                .map_err(|e| {
+                    format!(
+                        "no se pudo persistir preparing a owned; estado preparing conservado: {}",
+                        e
+                    )
+                })?;
             Ok(RecuperacionNm::Completado(owned))
         }
     }
@@ -1944,6 +2037,9 @@ mod tests {
         fallo_crear_sin_efecto: std::sync::Mutex<Option<String>>,
         respuesta_perdida_crear: std::sync::Mutex<Option<String>>,
         estado_psk: std::sync::Mutex<Option<EstadoPsk>>,
+        psk_por_uuid: std::sync::Mutex<std::collections::HashMap<String, EstadoPsk>>,
+        resultado_configurar_psk: std::sync::Mutex<Option<EstadoPsk>>,
+        fallo_configurar_psk: std::sync::Mutex<Option<String>>,
     }
 
     fn nombre_campo_nm(
@@ -2049,12 +2145,44 @@ mod tests {
             }
             Ok(())
         }
-        fn verificar_psk_establecida(&self, _uuid: &str) -> EstadoPsk {
+        fn verificar_psk_establecida(&self, uuid: &str) -> EstadoPsk {
+            self.llamadas
+                .lock()
+                .unwrap()
+                .push(format!("verificar_psk {}", uuid));
+            if let Some(e) = self.psk_por_uuid.lock().unwrap().get(uuid).cloned() {
+                return e;
+            }
             self.estado_psk
                 .lock()
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| EstadoPsk::Indeterminate("mock sin estado psk".into()))
+        }
+        fn configurar_psk_uuid(&self, uuid: &str, secreto: &SecretoWpa) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!(
+                "configurar_psk uuid={} secreto_presente={}",
+                uuid,
+                if secreto.exponer().is_empty() {
+                    "no"
+                } else {
+                    "si"
+                }
+            ));
+            if let Some(e) = self.fallo_configurar_psk.lock().unwrap().clone() {
+                return Err(e);
+            }
+            let estado = self
+                .resultado_configurar_psk
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(EstadoPsk::Present);
+            self.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(uuid.to_string(), estado);
+            Ok(())
         }
         fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String> {
             self.llamadas
@@ -2248,6 +2376,7 @@ mod tests {
         let rec_base = rec_owned();
         let uuid_n = rec_base.uuid.clone();
         let m = mock_con_hotspot(&rec_base, &p);
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
         let mut prep = rec_base.clone();
         prep.state = EstadoRegistroNm::Preparing;
         prep.temp_name = nombre_temporal(&prep.op_id);
@@ -2422,6 +2551,7 @@ mod tests {
         let rec_base = rec_owned();
         let uuid_n = rec_base.uuid.clone();
         let m = mock_con_hotspot(&rec_base, &p);
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
         let store = MemStore::default();
         let cand = preparar_adopcion_legacy(&m, &store, &sol).unwrap();
         assert_eq!(cand.uuid, uuid_n);
@@ -2437,7 +2567,40 @@ mod tests {
         // Confirmada: registra owned sin modificar propiedades.
         let rec = adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"a".repeat(32), true).unwrap();
         assert_eq!(rec.state, EstadoRegistroNm::Owned);
-        assert!(m.llamadas.lock().unwrap().is_empty());
+        {
+            let llamadas = m.llamadas.lock().unwrap();
+            assert_eq!(llamadas.len(), 1);
+            assert_eq!(llamadas[0], format!("verificar_psk {}", uuid_n));
+            assert!(llamadas.iter().all(|l| !l.contains("crear")
+                && !l.contains("modificar")
+                && !l.contains("configurar_psk")));
+        }
+        // Sin PSK Present no se adopta ni se escribe owned.
+        let m_sin_psk = mock_con_hotspot(&rec_base, &p);
+        *m_sin_psk.estado_psk.lock().unwrap() = Some(EstadoPsk::Absent);
+        let store_sin_psk = MemStore::default();
+        assert!(adoptar_perfil_legacy(
+            &m_sin_psk,
+            &store_sin_psk,
+            &sol,
+            &uuid_n,
+            &"a".repeat(32),
+            true
+        )
+        .is_err());
+        assert!(store_sin_psk.leer().unwrap().is_none());
+        *m_sin_psk.estado_psk.lock().unwrap() =
+            Some(EstadoPsk::Indeterminate("dbus timeout".into()));
+        assert!(adoptar_perfil_legacy(
+            &m_sin_psk,
+            &store_sin_psk,
+            &sol,
+            &uuid_n,
+            &"a".repeat(32),
+            true
+        )
+        .is_err());
+        assert!(store_sin_psk.leer().unwrap().is_none());
         // Repeticion idempotente rechazada por registro existente.
         assert!(adoptar_perfil_legacy(&m, &store, &sol, &uuid_n, &"b".repeat(32), true).is_err());
         // Perfil invalido no se adopta.
@@ -2833,6 +2996,9 @@ mod tests {
                 "e".repeat(32)
             };
             let m = MockNm::default();
+            if rol == RolPerfilNm::Hotspot {
+                *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
+            }
             *m.respuesta_perdida_crear.lock().unwrap() = Some("respuesta perdida".into());
             let store = MemStore::default();
             assert!(crear_perfil_gestionado(&m, &store, &sol, &op, &u).is_err());
@@ -3167,6 +3333,470 @@ mod tests {
         match recuperar_perfil_pendiente(&m, &store, &sol).unwrap() {
             RecuperacionNm::CreatingAPreparing(r) => assert_eq!(r.uuid, u),
             otro => panic!("se esperaba CreatingAPreparing, obtenido {:?}", otro),
+        }
+    }
+
+    #[test]
+    fn est01b_recuperacion_preparing_hotspot_exige_psk_present_y_conserva_pendiente() {
+        let p = props_hotspot();
+        let rec_base = rec_owned();
+        let mut prep = rec_base.clone();
+        prep.state = EstadoRegistroNm::Preparing;
+        prep.temp_name = nombre_temporal(&prep.op_id);
+        let reg_prep = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let solicitud = solicitud_hotspot_prueba();
+
+        // Present: verifica y completa a owned; repeticion idempotente.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Present);
+            match recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap() {
+                RecuperacionNm::Completado(r) => assert_eq!(r.state, EstadoRegistroNm::Owned),
+                otro => panic!("se esperaba Completado, obtenido {:?}", otro),
+            }
+            assert_eq!(
+                store
+                    .leer()
+                    .unwrap()
+                    .unwrap()
+                    .obtener(RolPerfilNm::Hotspot)
+                    .unwrap()
+                    .state,
+                EstadoRegistroNm::Owned
+            );
+            assert_eq!(m.lista.lock().unwrap().len(), 1);
+            let llamadas = m.llamadas.lock().unwrap().clone();
+            assert!(llamadas
+                .iter()
+                .any(|l| l == &format!("verificar_psk {}", prep.uuid)));
+            assert!(llamadas
+                .iter()
+                .all(|l| !l.starts_with("crear") && !l.starts_with("configurar_psk")));
+            let antes = m.llamadas.lock().unwrap().len();
+            assert_eq!(
+                recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap(),
+                RecuperacionNm::SinPendiente
+            );
+            assert_eq!(m.llamadas.lock().unwrap().len(), antes);
+        }
+
+        // Absent: conserva preparing; repeticion idempotente; luego Present completa.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Absent);
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err.contains("PSK") && err.contains("preparing"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            let err2 = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err2.contains("PSK") && err2.contains("preparing"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            assert_eq!(m.lista.lock().unwrap().len(), 1);
+            assert!(m
+                .llamadas
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.starts_with("configurar_psk")));
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Present);
+            assert!(matches!(
+                recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap(),
+                RecuperacionNm::Completado(_)
+            ));
+            assert_eq!(m.lista.lock().unwrap().len(), 1);
+        }
+
+        // Indeterminate (D-Bus, timeout, permisos): conserva preparing.
+        for motivo in [
+            "dbus timeout",
+            "permisos insuficientes",
+            "respuesta malformada",
+        ] {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Indeterminate(motivo.into()));
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err.contains("no se pudo confirmar la PSK") && err.contains("preparing"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            assert_eq!(m.lista.lock().unwrap().len(), 1);
+        }
+
+        // PSK Present solo para otro UUID: no confirma el perfil actual.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            let otro = uuid_v4('9');
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(otro.clone(), EstadoPsk::Present);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Absent);
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err.contains("PSK") && err.contains("preparing"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            let llamadas = m.llamadas.lock().unwrap();
+            assert!(llamadas
+                .iter()
+                .any(|l| l == &format!("verificar_psk {}", prep.uuid)));
+            assert!(!llamadas.iter().any(|l| l.contains(&otro)));
+        }
+    }
+
+    #[test]
+    fn est01b_recuperacion_preparing_rechaza_identidad_y_conserva_ante_errores() {
+        let p = props_hotspot();
+        let mut prep = rec_owned();
+        prep.state = EstadoRegistroNm::Preparing;
+        prep.temp_name = nombre_temporal(&prep.op_id);
+        let reg_prep = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let solicitud = solicitud_hotspot_prueba();
+
+        // Discrepancias de identidad/configuracion/nombre: no modifica ni owned.
+        for etiqueta in ["tipo", "interfaz", "huella", "nombre"] {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Present);
+            match etiqueta {
+                "tipo" => m.lista.lock().unwrap()[0].tipo = "ethernet".into(),
+                "interfaz" => {
+                    m.campos_por_uuid
+                        .lock()
+                        .unwrap()
+                        .get_mut(&prep.uuid)
+                        .unwrap()
+                        .insert("connection.interface-name".into(), "wlan1".into());
+                }
+                "huella" => {
+                    m.campos_por_uuid
+                        .lock()
+                        .unwrap()
+                        .get_mut(&prep.uuid)
+                        .unwrap()
+                        .insert("802-11-wireless.ssid".into(), "OtroSSID".into());
+                }
+                "nombre" => m.lista.lock().unwrap()[0].name = "NombreAjeno".into(),
+                _ => unreachable!(),
+            }
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(
+                err.contains("no verificado") && err.contains("conservado"),
+                "{}: {}",
+                etiqueta,
+                err
+            );
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            assert!(m
+                .llamadas
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.starts_with("modificar") && !l.starts_with("crear")));
+            assert!(m.lista.lock().unwrap().len() == 1);
+        }
+
+        // UUID ausente o error de consulta: conserva sin buscar por nombre.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            // Mismo nombre temporal pero UUID ajeno.
+            m.lista.lock().unwrap()[0].uuid = uuid_v4('8');
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err.contains("no existe") && err.contains("conservado"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            assert!(m.llamadas.lock().unwrap().is_empty());
+
+            *m.fallo_listar.lock().unwrap() = true;
+            let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+            assert!(err.contains("no se pudo consultar") && err.contains("conservado"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+        }
+
+        // Cambio concurrente al escribir owned: conserva preparing y reintenta.
+        struct StoreCarreraUnaVez {
+            reg: std::sync::Mutex<Option<RegistroPropiedadNm>>,
+            fallar: std::sync::atomic::AtomicBool,
+        }
+        impl NmRegistry for StoreCarreraUnaVez {
+            fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> {
+                Ok(self.reg.lock().unwrap().clone())
+            }
+            fn escribir(
+                &self,
+                nuevo: &RegistroPropiedadNm,
+                esperado: Option<&RegistroPropiedadNm>,
+            ) -> Result<(), String> {
+                if self.fallar.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err("cambio concurrente".into());
+                }
+                let mut g = self.reg.lock().unwrap();
+                if g.as_ref() != esperado {
+                    return Err("cambio concurrente".into());
+                }
+                *g = Some(nuevo.clone());
+                Ok(())
+            }
+        }
+        let store = StoreCarreraUnaVez {
+            reg: std::sync::Mutex::new(Some(reg_prep.clone())),
+            fallar: std::sync::atomic::AtomicBool::new(true),
+        };
+        let m = mock_con_creado(&prep, &p, &prep.temp_name);
+        m.psk_por_uuid
+            .lock()
+            .unwrap()
+            .insert(prep.uuid.clone(), EstadoPsk::Present);
+        let err = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap_err();
+        assert!(err.contains("cambio concurrente") && err.contains("preparing"));
+        assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+        assert!(matches!(
+            recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap(),
+            RecuperacionNm::Completado(_)
+        ));
+    }
+
+    #[test]
+    fn est01b_recuperacion_preparing_configura_psk_con_secreto_y_reverifica() {
+        let p = props_hotspot();
+        let mut prep = rec_owned();
+        prep.state = EstadoRegistroNm::Preparing;
+        prep.temp_name = nombre_temporal(&prep.op_id);
+        let reg_prep = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let solicitud = solicitud_hotspot_prueba();
+        let marker = "WPA_SECRET_MARKER_EST01B_7A11";
+        let sec = SecretoWpa::nuevo(marker).unwrap();
+        assert!(!format!("{:?}", sec).contains(marker));
+
+        // Absent + secreto en memoria: configura por UUID, reverifica Present y owned.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Absent);
+            match recuperar_perfil_pendiente_con_secreto(&m, &store, &solicitud, Some(&sec))
+                .unwrap()
+            {
+                RecuperacionNm::Completado(r) => assert_eq!(r.state, EstadoRegistroNm::Owned),
+                otro => panic!("se esperaba Completado, obtenido {:?}", otro),
+            }
+            let llamadas = m.llamadas.lock().unwrap().clone();
+            assert!(llamadas
+                .iter()
+                .any(|l| l == &format!("configurar_psk uuid={} secreto_presente=si", prep.uuid)));
+            assert_eq!(
+                llamadas
+                    .iter()
+                    .filter(|l| l.as_str() == format!("verificar_psk {}", prep.uuid))
+                    .count(),
+                2
+            );
+            assert!(llamadas.iter().all(|l| !l.contains(marker)));
+            let texto = serializar_registro_propiedad_nm(&store.leer().unwrap().unwrap()).unwrap();
+            assert!(!texto.contains(marker));
+        }
+
+        // Fallo de configuracion: conserva preparing y no expone el secreto.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Absent);
+            *m.fallo_configurar_psk.lock().unwrap() = Some("stdin fallo".into());
+            let err = recuperar_perfil_pendiente_con_secreto(&m, &store, &solicitud, Some(&sec))
+                .unwrap_err();
+            assert!(err.contains("no se pudo configurar PSK") && err.contains("preparing"));
+            assert!(!err.contains(marker));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            assert!(m
+                .llamadas
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.contains(marker)));
+        }
+
+        // Configuracion aplicada pero reverificacion Absent/Indeterminate: conserva.
+        for resultado in [
+            EstadoPsk::Absent,
+            EstadoPsk::Indeterminate("dbus timeout".into()),
+        ] {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid
+                .lock()
+                .unwrap()
+                .insert(prep.uuid.clone(), EstadoPsk::Absent);
+            *m.resultado_configurar_psk.lock().unwrap() = Some(resultado);
+            let err = recuperar_perfil_pendiente_con_secreto(&m, &store, &solicitud, Some(&sec))
+                .unwrap_err();
+            assert!(err.contains("preparing"));
+            assert!(!err.contains(marker));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+            let llamadas = m.llamadas.lock().unwrap();
+            assert!(llamadas.iter().any(|l| l.starts_with("configurar_psk")));
+            assert_eq!(
+                llamadas
+                    .iter()
+                    .filter(|l| l.as_str().starts_with("verificar_psk"))
+                    .count(),
+                2
+            );
+        }
+
+        // Indeterminate inicial: no intenta configurar ni reconstruir el secreto.
+        {
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_prep.clone());
+            let m = mock_con_creado(&prep, &p, &prep.temp_name);
+            m.psk_por_uuid.lock().unwrap().insert(
+                prep.uuid.clone(),
+                EstadoPsk::Indeterminate("dbus caido".into()),
+            );
+            let err = recuperar_perfil_pendiente_con_secreto(&m, &store, &solicitud, Some(&sec))
+                .unwrap_err();
+            assert!(err.contains("no se pudo confirmar la PSK") && err.contains("preparing"));
+            assert!(!err.contains(marker));
+            assert!(m
+                .llamadas
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.starts_with("configurar_psk")));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_prep);
+        }
+    }
+
+    #[test]
+    fn est01b_recuperacion_preparing_ethernet_no_requiere_psk() {
+        let sol = solicitud_ethernet_prueba();
+        let u = uuid_v4('7');
+        let op = "5".repeat(32);
+        let mut prep = rec_creating_nuevo(&sol, &u, &op);
+        prep.state = EstadoRegistroNm::Preparing;
+        let reg_prep = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let store = MemStore::default();
+        *store.reg.lock().unwrap() = Some(reg_prep.clone());
+        let m = mock_con_creado(&prep, &props_ethernet(), &prep.temp_name);
+        // El mock devuelve Indeterminate por defecto si se consulta PSK.
+        match recuperar_perfil_pendiente(&m, &store, &sol).unwrap() {
+            RecuperacionNm::Completado(r) => assert_eq!(r.state, EstadoRegistroNm::Owned),
+            otro => panic!("se esperaba Completado, obtenido {:?}", otro),
+        }
+        let llamadas = m.llamadas.lock().unwrap().clone();
+        assert!(llamadas
+            .iter()
+            .all(|l| !l.starts_with("verificar_psk") && !l.starts_with("configurar_psk")));
+        assert_eq!(m.lista.lock().unwrap().len(), 1);
+
+        // Discrepancia de fingerprint en Ethernet: conserva preparing sin modificar.
+        prep.fingerprint = "0".repeat(64);
+        let reg_malo = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let store2 = MemStore::default();
+        *store2.reg.lock().unwrap() = Some(reg_malo.clone());
+        let m2 = mock_con_creado(&prep, &props_ethernet(), &prep.temp_name);
+        let err = recuperar_perfil_pendiente(&m2, &store2, &sol).unwrap_err();
+        assert!(err.contains("no verificado") && err.contains("conservado"));
+        assert_eq!(store2.leer().unwrap().unwrap(), reg_malo);
+        assert!(m2.llamadas.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn est01b_creacion_reparacion_hotspot_no_escriben_owned_sin_psk_present() {
+        let p = props_hotspot();
+        let sol = solicitud_hotspot_prueba();
+        for estado in [
+            EstadoPsk::Absent,
+            EstadoPsk::Indeterminate("dbus error".into()),
+        ] {
+            // Creacion (sin secreto): queda preparing, nunca owned.
+            let u = uuid_v4('6');
+            let m = MockNm::default();
+            *m.estado_psk.lock().unwrap() = Some(estado.clone());
+            let store = MemStore::default();
+            let err = crear_perfil_gestionado(&m, &store, &sol, &"7".repeat(32), &u).unwrap_err();
+            assert!(err.contains("preparing"));
+            let reg = store.leer().unwrap().unwrap();
+            assert_eq!(
+                reg.obtener(RolPerfilNm::Hotspot).unwrap().state,
+                EstadoRegistroNm::Preparing
+            );
+            assert_eq!(m.lista.lock().unwrap().len(), 1);
+        }
+
+        // Reparacion de perfil owned hotspot: no reescribe owned sin Present.
+        let rec = rec_owned();
+        let reg_owned = RegistroPropiedadNm::nuevo().con_perfil(rec.clone());
+        for estado in [
+            EstadoPsk::Absent,
+            EstadoPsk::Indeterminate("dbus error".into()),
+        ] {
+            let m = mock_con_hotspot(&rec, &p);
+            *m.estado_psk.lock().unwrap() = Some(estado);
+            let store = MemStore::default();
+            *store.reg.lock().unwrap() = Some(reg_owned.clone());
+            let err = reparar_perfil_gestionado(&m, &store, &sol, false).unwrap_err();
+            assert!(err.contains("preparing"));
+            assert_eq!(store.leer().unwrap().unwrap(), reg_owned);
+            assert!(m
+                .llamadas
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| !l.starts_with("configurar_psk")));
+        }
+        let m_ok = mock_con_hotspot(&rec, &p);
+        *m_ok.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
+        let store_ok = MemStore::default();
+        *store_ok.reg.lock().unwrap() = Some(reg_owned.clone());
+        assert!(reparar_perfil_gestionado(&m_ok, &store_ok, &sol, false).is_ok());
+    }
+
+    #[test]
+    fn est01b_preparing_legacy_sin_temp_name_se_recupera_por_uuid() {
+        let p = props_hotspot();
+        let mut prep = rec_owned();
+        prep.state = EstadoRegistroNm::Preparing;
+        prep.temp_name.clear();
+        let reg_prep = RegistroPropiedadNm::nuevo().con_perfil(prep.clone());
+        let store = MemStore::default();
+        *store.reg.lock().unwrap() = Some(reg_prep);
+        let m = mock_con_hotspot(&prep, &p);
+        *m.estado_psk.lock().unwrap() = Some(EstadoPsk::Present);
+        let sol = solicitud_hotspot_prueba();
+        match recuperar_perfil_pendiente(&m, &store, &sol).unwrap() {
+            RecuperacionNm::Completado(r) => assert_eq!(r.uuid, prep.uuid),
+            otro => panic!("se esperaba Completado, obtenido {:?}", otro),
         }
     }
 

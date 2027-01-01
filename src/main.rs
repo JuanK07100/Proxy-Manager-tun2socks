@@ -2096,6 +2096,10 @@ impl NmBackend for RealNmBackend {
         verificar_psk_establecida_real(uuid)
     }
 
+    fn configurar_psk_uuid(&self, uuid: &str, secreto: &SecretoWpa) -> Result<(), String> {
+        configurar_psk_wifi_por_uuid_con_programa("nmcli", uuid, secreto)
+    }
+
     fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
         if !proxy_manager::core::nm::validar_uuid(uuid) {
             return Err("UUID invalido para desactivar perfil".to_string());
@@ -6723,7 +6727,22 @@ fn reparar_hotspot_con_backend(
                     return false;
                 }
             };
-            match proxy_manager::core::nm::recuperar_perfil_pendiente(backend, store, &sol) {
+            let secreto = match password {
+                Some(pwd) => match SecretoWpa::nuevo(pwd) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        println!("{}", e);
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            match proxy_manager::core::nm::recuperar_perfil_pendiente_con_secreto(
+                backend,
+                store,
+                &sol,
+                secreto.as_ref(),
+            ) {
                 Ok(RecuperacionNm::Completado(rec)) => {
                     println!("Recuperacion completada para hotspot (UUID {}).", rec.uuid);
                     true

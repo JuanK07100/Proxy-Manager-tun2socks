@@ -522,13 +522,52 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   - `cargo clippy --all-targets --all-features --locked`: comparación estructurada con formato JSON entre HEAD y el árbol modificado; 69 diagnósticos reales de nivel warning en ambos árboles, 0 diagnósticos nuevos y 0 heredados desaparecidos.
   - `git diff --check`: correcto.
   - Formato: `rustfmt --edition 2021 --check src/core/nm.rs` correcto; en `src/main.rs` los bloques nuevos están formateados y las diferencias restantes corresponden únicamente a formato heredado de HEAD.
-- Cierre: la unidad se materializa en un commit local revisable; no se realiza push. EST-01B continúa pendiente. La validación contra el daemon real de NetworkManager (incluido el editor interactivo `connection edit uuid <uuid>`), la VM y las pruebas V-01/V-02 quedan aplazadas para la fase final. Las pruebas con adaptadores falsos y `nmcli --offline` no constituyen integración real validada.
-- Limitaciones que permanecen:
+- Cierre: la unidad se materializa en un commit local revisable; no se realiza push. EST-01B se aborda en la sección 11.2. La validación contra el daemon real de NetworkManager (incluido el editor interactivo `connection edit uuid <uuid>`), la VM y las pruebas V-01/V-02 quedan aplazadas para la fase final. Las pruebas con adaptadores falsos y `nmcli --offline` no constituyen integración real validada.
+- Limitaciones que permanecen (la recuperación de `preparing` y la verificación PSK en esa ruta se amplían en EST-01B):
   - recuperación integral de `preparing` e idempotencia profunda de la preparación (EST-01B);
   - verificación de PSK (`Present`/`Absent`/`Indeterminate`) durante todas las rutas de recuperación de `preparing` (EST-01B);
   - validación real del daemon de NetworkManager: `connection add` con `connection.uuid` y editor interactivo `connection edit uuid <uuid>`;
   - integración D-Bus `GetSecrets`, DNS-02, supervisión de tun2socks y validación final en VM;
   - los registros `creating` legacy sin UUID requieren intervención manual.
+
+## 11.2. EST-01B — Verificación del PSK en la recuperación de `preparing`
+
+- Estado: COMPLETADA LOCALMENTE CON PRUEBAS CON ADAPTADORES FALSOS; VALIDACIÓN CONTRA NETWORKMANAGER, D-BUS Y EDITOR REALES PENDIENTE (V-01/V-02).
+- Fecha: 2027-01-01.
+- Problema: la recuperación de `preparing` podía escribir `owned` tras aplicar y verificar las propiedades sin comprobar que el perfil hotspot conservaba un PSK verificable; además no verificaba la identidad/configuración previa antes de modificar el perfil.
+- Rutas revisadas de escritura/transición a `owned`:
+  - creación (`crear_perfil_gestionado*`): verifica perfil por UUID y exige `Present` para hotspot;
+  - recuperación `preparing` (`recuperar_perfil_pendiente*`): verifica identidad/fingerprint antes de modificar, reverifica propiedades tras `modify_args` y exige `Present` para hotspot;
+  - reparación (`reparar_perfil_gestionado`): exige `Present` para hotspot antes de reescribir `owned`;
+  - adopción legacy (`adoptar_perfil_legacy`): exige `Present` para hotspot antes de registrar `owned`, sin configurar ni modificar propiedades.
+- Implementación:
+  - `verificar_identidad_base_nm()` reutiliza UUID, tipo, interfaz y fingerprint; `verificar_preparing_observado()` admite nombre temporal o final y `temp_name` vacío en registros legacy, sin identificar por nombre;
+  - en `preparing` se consulta el perfil por UUID, se valida identidad/configuración antes de modificar, se aplica `modify_args`, se reverifican propiedades finales y luego se evalúa PSK;
+  - `Present` permite escribir `owned`; `Absent` sin secreto e `Indeterminate` devuelven error y conservan `preparing`;
+  - `Absent` con `SecretoWpa` disponible en memoria permite configurar el PSK por UUID mediante `NmBackend::configurar_psk_uuid()` y volver a consultar `verificar_psk_establecida()`; solo un segundo resultado `Present` permite `owned`. El secreto viaja por stdin en el editor `nmcli connection edit uuid <uuid>`, nunca por argv, logs, errores ni registro;
+  - Ethernet no consulta ni exige PSK;
+  - la escritura final de `owned` mantiene la comprobación condicional del registro; un cambio concurrente o fallo de persistencia conserva `preparing`.
+- Pruebas añadidas (adaptadores falsos, sin daemon real):
+  - `preparing` hotspot con `Present` completa e idempotencia; `Absent`/`Indeterminate` (timeout, permisos, respuesta malformada) conservan `preparing` y no duplican perfiles;
+  - PSK `Present` de otro UUID no confirma el perfil actual;
+  - discrepancias de tipo, interfaz, fingerprint, nombre, UUID ausente/ajeno y error de consulta no modifican ni escriben `owned`;
+  - cambio concurrente al persistir `owned` conserva `preparing` y permite reintento;
+  - reconfiguración con secreto en memoria: llamada al UUID exacto, verificación posterior obligatoria, fallo de configuración y reverificación `Absent`/`Indeterminate` conservan `preparing`, sin filtrar el marcador secreto;
+  - Ethernet recupera `preparing` sin llamadas a PSK y conserva el registro ante fingerprint incorrecto;
+  - creación/reparación/adopción hotspot no escriben `owned` con `Absent` o `Indeterminate`; adopción no configura PSK ni modifica propiedades;
+  - `preparing` legacy con `temp_name` vacío se recupera por UUID con configuración y PSK presentes.
+- Validación final ejecutada sobre el código final:
+  - `cargo check --locked`: correcto; 5 warnings de compilación del binario, coincidentes con el baseline.
+  - `cargo test --locked`: 220 aprobados, 0 fallidos, 0 ignorados (88 de librería, 132 del binario, 0 doc-tests).
+  - `cargo build --release --locked`: correcto; 5 warnings heredados.
+  - `cargo clippy --all-targets --all-features --locked`: comparación estructurada JSON contra EST-01A (`85e9319253bc735368b513f6ebf3d40349dd74d7`); 69 diagnósticos reales de nivel warning en ambos árboles, 0 nuevos y 0 heredados desaparecidos.
+  - `git diff --check`: correcto.
+  - Formato: `rustfmt --edition 2021 --check src/core/nm.rs` correcto; en `src/main.rs` no hay diferencias nuevas respecto al baseline de EST-01A (se conservan solo las heredadas).
+- Limitaciones pendientes:
+  - validación real contra el daemon de NetworkManager del editor `nmcli connection edit uuid <uuid>` con PSK por stdin;
+  - validación real de D-Bus `GetSecrets` y permisos bajo root;
+  - integración real y V-01/V-02 en VM;
+  - DNS-02, supervisión de tun2socks y desinstalador siguen fuera de alcance.
 
 ## 12. Criterio de actualización
 
