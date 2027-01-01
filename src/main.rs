@@ -46,7 +46,9 @@ use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
 };
 use proxy_manager::core::nm::{
-    parse_registro_propiedad_nm, serializar_registro_propiedad_nm, RegistroPropiedadNm,
+    parse_listado_conexiones, parse_valor_terse, parse_registro_propiedad_nm,
+    parse_conexiones_activas, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
+    NmBackend, NmRegistry, RegistroPerfilNm, RegistroPropiedadNm,
 };
 use proxy_manager::core::proxy::{
     comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after, RutaUpstream,
@@ -1714,6 +1716,134 @@ fn escribir_registro_nm_actual(
     esperado: Option<&RegistroPropiedadNm>,
 ) -> Result<(), String> {
     escribir_registro_nm_en(Path::new(NFT_OWNER_DIR), UID_ROOT, nuevo, esperado)
+}
+
+struct StoreNmArchivo {
+    dir: PathBuf,
+    uid: u32,
+}
+
+impl StoreNmArchivo {
+    fn produccion() -> Self {
+        Self {
+            dir: PathBuf::from(NFT_OWNER_DIR),
+            uid: UID_ROOT,
+        }
+    }
+}
+
+impl NmRegistry for StoreNmArchivo {
+    fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> {
+        leer_registro_nm_en(&self.dir, self.uid)
+    }
+
+    fn escribir(
+        &self,
+        nuevo: &RegistroPropiedadNm,
+        esperado: Option<&RegistroPropiedadNm>,
+    ) -> Result<(), String> {
+        escribir_registro_nm_en(&self.dir, self.uid, nuevo, esperado)
+    }
+}
+
+struct RealNmBackend;
+
+fn ejecutar_nmcli(operacion: &str, args: &[&str]) -> Result<Output, String> {
+    let out = Command::new("nmcli")
+        .args(args)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar nmcli ({}): {}", operacion, e))?;
+    if !out.status.success() {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "desconocido".to_string());
+        return Err(format!("nmcli ({}) fallo con codigo {}", operacion, code));
+    }
+    Ok(out)
+}
+
+impl NmBackend for RealNmBackend {
+    fn listar(&self) -> Result<Vec<ConexionNm>, String> {
+        let out = ejecutar_nmcli(
+            "listar conexiones",
+            &["-t", "-f", "UUID,TYPE,NAME", "connection", "show"],
+        )?;
+        parse_listado_conexiones(&out_text(out))
+    }
+
+    fn activas(&self) -> Result<Vec<ConexionActivaNm>, String> {
+        let out = ejecutar_nmcli(
+            "listar conexiones activas",
+            &[
+                "-t",
+                "-f",
+                "UUID,NAME,DEVICE",
+                "connection",
+                "show",
+                "--active",
+            ],
+        )?;
+        parse_conexiones_activas(&out_text(out))
+    }
+
+    fn campo(&self, uuid: &str, campo: &str) -> Result<String, String> {
+        if !proxy_manager::core::nm::validar_uuid(uuid) {
+            return Err("UUID invalido en consulta nmcli".to_string());
+        }
+        let out = ejecutar_nmcli(
+            "consultar campo",
+            &["-t", "-g", campo, "connection", "show", "uuid", uuid],
+        )?;
+        parse_valor_terse(&out_text(out))
+    }
+
+    fn crear(&self, args: &[String]) -> Result<(), String> {
+        let mut full: Vec<&str> = vec!["connection", "add"];
+        full.extend(args.iter().map(String::as_str));
+        ejecutar_nmcli("crear perfil", &full).map(|_| ())
+    }
+
+    fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String> {
+        if !proxy_manager::core::nm::validar_uuid(uuid) {
+            return Err("UUID invalido para modificar perfil".to_string());
+        }
+        let mut full: Vec<&str> = vec!["connection", "modify", "uuid", uuid];
+        full.extend(args.iter().map(String::as_str));
+        ejecutar_nmcli("modificar perfil por UUID", &full).map(|_| ())
+    }
+
+    fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String> {
+        if !proxy_manager::core::nm::validar_uuid(uuid) {
+            return Err("UUID invalido para activar perfil".to_string());
+        }
+        let mut full: Vec<&str> = Vec::new();
+        if ask {
+            full.push("--ask");
+        }
+        full.extend(["connection", "up", "uuid", uuid]);
+        if let Some(i) = iface {
+            full.extend(["ifname", i]);
+        }
+        ejecutar_nmcli("activar perfil por UUID", &full).map(|_| ())
+    }
+
+    fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
+        if !proxy_manager::core::nm::validar_uuid(uuid) {
+            return Err("UUID invalido para desactivar perfil".to_string());
+        }
+        ejecutar_nmcli(
+            "desactivar perfil por UUID",
+            &["connection", "down", "uuid", uuid],
+        )
+        .map(|_| ())
+    }
+}
+
+fn nm_registro_por_rol(role: proxy_manager::core::nm::RolPerfilNm) -> Result<Option<RegistroPerfilNm>, String> {
+    let reg = leer_registro_nm_actual()?;
+    Ok(reg.and_then(|r| r.obtener(role).cloned()))
 }
 
 fn consultar_existencia_tabla_con<N: NftBackend>(nft: &N, tabla: &str) -> ExistenciaTabla {

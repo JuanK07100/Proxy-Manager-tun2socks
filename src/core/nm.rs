@@ -686,6 +686,564 @@ pub fn parse_valor_terse(texto: &str) -> Result<String, String> {
     unescape_terse(linea)
 }
 
+pub trait NmBackend {
+    fn listar(&self) -> Result<Vec<ConexionNm>, String>;
+    fn activas(&self) -> Result<Vec<ConexionActivaNm>, String>;
+    fn campo(&self, uuid: &str, campo: &str) -> Result<String, String>;
+    fn crear(&self, args: &[String]) -> Result<(), String>;
+    fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String>;
+    fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String>;
+    fn desactivar_uuid(&self, uuid: &str) -> Result<(), String>;
+}
+
+pub trait NmRegistry {
+    fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String>;
+    fn escribir(
+        &self,
+        nuevo: &RegistroPropiedadNm,
+        esperado: Option<&RegistroPropiedadNm>,
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EstadoActivoNm {
+    Activo { device: String },
+    Inactivo,
+}
+
+pub fn estado_activo_uuid(backend: &dyn NmBackend, uuid: &str) -> Result<EstadoActivoNm, String> {
+    if !validar_uuid(uuid) {
+        return Err("UUID invalido para consultar estado activo".to_string());
+    }
+    let activas = backend.activas()?;
+    let mut encontradas: Vec<&ConexionActivaNm> =
+        activas.iter().filter(|a| a.uuid == uuid).collect();
+    if encontradas.len() > 1 {
+        return Err("varias conexiones activas con el mismo UUID".to_string());
+    }
+    match encontradas.pop() {
+        Some(a) => Ok(EstadoActivoNm::Activo {
+            device: a.device.clone(),
+        }),
+        None => Ok(EstadoActivoNm::Inactivo),
+    }
+}
+
+pub fn leer_perfil_por_uuid(
+    backend: &dyn NmBackend,
+    uuid: &str,
+) -> Result<Option<PerfilNmObservado>, String> {
+    if !validar_uuid(uuid) {
+        return Err("UUID invalido para consultar perfil".to_string());
+    }
+    let lista = backend.listar()?;
+    let coincidencias: Vec<&ConexionNm> = lista.iter().filter(|c| c.uuid == uuid).collect();
+    if coincidencias.len() > 1 {
+        return Err("varias conexiones con el mismo UUID en NetworkManager".to_string());
+    }
+    let conexion = match coincidencias.first() {
+        Some(c) => *c,
+        None => return Ok(None),
+    };
+    let get = |campo: &str| -> Result<String, String> {
+        backend
+            .campo(uuid, campo)
+            .map_err(|e| format!("no se pudo consultar {} de '{}': {}", campo, uuid, e))
+    };
+    let properties = PropiedadesGestionadas {
+        interface: get("connection.interface-name")?,
+        conn_type: conexion.tipo.clone(),
+        autoconnect: get("connection.autoconnect")?,
+        mode: get("802-11-wireless.mode")?,
+        ssid: get("802-11-wireless.ssid")?,
+        ipv4_method: get("ipv4.method")?,
+        ipv4_addresses: get("ipv4.addresses")?,
+        shared_dhcp_range: get("ipv4.shared-dhcp-range")?,
+        ipv4_never_default: get("ipv4.never-default")?,
+        ipv6_method: get("ipv6.method")?,
+    };
+    if conexion.name.is_empty() || properties.interface.is_empty() {
+        return Err("perfil NetworkManager con identidad incompleta".to_string());
+    }
+    if !valid_iface(&properties.interface) {
+        return Err("interfaz invalida en perfil NetworkManager".to_string());
+    }
+    Ok(Some(PerfilNmObservado {
+        uuid: conexion.uuid.clone(),
+        name: conexion.name.clone(),
+        conn_type: conexion.tipo.clone(),
+        properties,
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspeccionPerfilNm {
+    Propio(RegistroPerfilNm, PerfilNmObservado),
+    PropioConDeriva(RegistroPerfilNm, PerfilNmObservado, Vec<String>),
+    Pendiente(RegistroPerfilNm),
+    Desaparecido(RegistroPerfilNm),
+    Legacy { uuid: String, name: String },
+    AjenoNombre { uuid: String, tipo: String, motivo: String },
+    Ausente,
+    Indeterminado { motivo: String },
+}
+
+pub fn inspeccionar_perfil(
+    backend: &dyn NmBackend,
+    role: RolPerfilNm,
+    nombre_deseado: &str,
+    registro: Result<Option<RegistroPerfilNm>, String>,
+) -> InspeccionPerfilNm {
+    let rec = match registro {
+        Err(e) => return InspeccionPerfilNm::Indeterminado { motivo: e },
+        Ok(None) => None,
+        Ok(Some(r)) => {
+            if let Err(e) = r.validar() {
+                return InspeccionPerfilNm::Indeterminado { motivo: e };
+            }
+            if r.role != role {
+                return InspeccionPerfilNm::Indeterminado {
+                    motivo: "el registro pertenece a otro rol".to_string(),
+                };
+            }
+            Some(r)
+        }
+    };
+    if let Some(rec) = rec {
+        if matches!(
+            rec.state,
+            EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing
+        ) {
+            return InspeccionPerfilNm::Pendiente(rec);
+        }
+        let obs = match leer_perfil_por_uuid(backend, &rec.uuid) {
+            Err(e) => return InspeccionPerfilNm::Indeterminado { motivo: e },
+            Ok(None) => return InspeccionPerfilNm::Desaparecido(rec),
+            Ok(Some(o)) => o,
+        };
+        let motivos = motivos_deriva(&rec, &obs);
+        if motivos.is_empty() {
+            return InspeccionPerfilNm::Propio(rec, obs);
+        }
+        return InspeccionPerfilNm::PropioConDeriva(rec, obs, motivos);
+    }
+    let lista = match backend.listar() {
+        Ok(l) => l,
+        Err(e) => return InspeccionPerfilNm::Indeterminado { motivo: e },
+    };
+    let mut candidatos: Vec<&ConexionNm> = lista
+        .iter()
+        .filter(|c| c.name == nombre_deseado)
+        .collect();
+    candidatos.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    candidatos.dedup_by(|a, b| a.uuid == b.uuid);
+    match candidatos.len() {
+        0 => InspeccionPerfilNm::Ausente,
+        1 => {
+            let c = candidatos[0];
+            if c.tipo == role.tipo_esperado() {
+                InspeccionPerfilNm::Legacy {
+                    uuid: c.uuid.clone(),
+                    name: c.name.clone(),
+                }
+            } else {
+                InspeccionPerfilNm::AjenoNombre {
+                    uuid: c.uuid.clone(),
+                    tipo: c.tipo.clone(),
+                    motivo: format!(
+                        "el perfil '{}' tiene tipo '{}' y no '{}'",
+                        c.name,
+                        c.tipo,
+                        role.tipo_esperado()
+                    ),
+                }
+            }
+        }
+        _ => InspeccionPerfilNm::Indeterminado {
+            motivo: "varios perfiles coinciden con el nombre esperado".to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SolicitudPerfil {
+    pub role: RolPerfilNm,
+    pub name: String,
+    pub interface: String,
+    pub properties: PropiedadesGestionadas,
+    pub add_args: Vec<String>,
+    pub modify_args: Vec<String>,
+}
+
+pub const NM_TEMP_PLACEHOLDER: &str = "__PM_NM_TEMP_NAME__";
+
+impl SolicitudPerfil {
+    pub fn validar(&self) -> Result<(), String> {
+        if !validar_perfil_nm(&self.name) {
+            return Err("nombre de perfil deseado invalido".to_string());
+        }
+        if !valid_iface(&self.interface) {
+            return Err("interfaz de perfil deseada invalida".to_string());
+        }
+        if self.properties.interface != self.interface {
+            return Err("propiedades deseadas no coinciden con la interfaz".to_string());
+        }
+        if self.properties.conn_type != self.role.tipo_esperado() {
+            return Err("propiedades deseadas no coinciden con el tipo de rol".to_string());
+        }
+        if !self.add_args.iter().any(|a| a == NM_TEMP_PLACEHOLDER) {
+            return Err("argumentos de creacion sin nombre temporal".to_string());
+        }
+        if self.modify_args.is_empty() {
+            return Err("argumentos de modificacion vacios".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn huella_deseada(&self) -> String {
+        huella_propiedades(self.role, &self.properties)
+    }
+
+    pub fn verificar_observado(&self, obs: &PerfilNmObservado) -> Result<(), String> {
+        if obs.name != self.name {
+            return Err(format!(
+                "perfil resultante con nombre '{}' (esperado '{}')",
+                obs.name, self.name
+            ));
+        }
+        if obs.conn_type != self.role.tipo_esperado() {
+            return Err("tipo de perfil resultante incorrecto".to_string());
+        }
+        if obs.properties.interface != self.interface {
+            return Err("interfaz del perfil resultante incorrecta".to_string());
+        }
+        if huella_propiedades(self.role, &obs.properties) != self.huella_deseada() {
+            return Err("propiedades del perfil resultante no coinciden con la solicitud".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn args_con_nombre_temporal(args: &[String], temp_name: &str) -> Vec<String> {
+    args.iter()
+        .map(|a| {
+            if a == NM_TEMP_PLACEHOLDER {
+                temp_name.to_string()
+            } else {
+                a.clone()
+            }
+        })
+        .collect()
+}
+
+fn registro_con_perfil(
+    actual: &RegistroPropiedadNm,
+    rec: RegistroPerfilNm,
+) -> RegistroPropiedadNm {
+    actual.con_perfil(rec)
+}
+
+fn rec_owned_desde(
+    solicitud: &SolicitudPerfil,
+    uuid: &str,
+    op_id: &str,
+    obs: &PerfilNmObservado,
+) -> RegistroPerfilNm {
+    RegistroPerfilNm {
+        state: EstadoRegistroNm::Owned,
+        role: solicitud.role,
+        op_id: op_id.to_string(),
+        uuid: uuid.to_string(),
+        name: solicitud.name.clone(),
+        temp_name: String::new(),
+        profile_type: solicitud.role.tipo_esperado().to_string(),
+        interface: solicitud.interface.clone(),
+        fingerprint: huella_propiedades(solicitud.role, &obs.properties),
+    }
+}
+
+pub fn crear_perfil_gestionado(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+    op_id: &str,
+) -> Result<RegistroPerfilNm, String> {
+    solicitud.validar()?;
+    if !validar_op_id(op_id) {
+        return Err("op_id invalido para crear perfil".to_string());
+    }
+    let reg_actual = store.leer()?;
+    if let Some(previo) = reg_actual.as_ref().and_then(|r| r.obtener(solicitud.role)) {
+        return Err(format!(
+            "ya existe un registro NetworkManager para el rol {} en estado {}",
+            solicitud.role.como_texto(),
+            previo.state.como_texto()
+        ));
+    }
+    let temp_name = nombre_temporal(op_id);
+    let lista = backend.listar()?;
+    if lista
+        .iter()
+        .any(|c| c.name == solicitud.name || c.name == temp_name)
+    {
+        return Err(format!(
+            "conflicto de nombre: ya existe un perfil NetworkManager llamado '{}' o '{}'; no se modifica",
+            solicitud.name, temp_name
+        ));
+    }
+    let base = reg_actual.clone().unwrap_or_else(RegistroPropiedadNm::nuevo);
+    let rec_creating = RegistroPerfilNm {
+        state: EstadoRegistroNm::Creating,
+        role: solicitud.role,
+        op_id: op_id.to_string(),
+        uuid: String::new(),
+        name: solicitud.name.clone(),
+        temp_name: temp_name.clone(),
+        profile_type: solicitud.role.tipo_esperado().to_string(),
+        interface: solicitud.interface.clone(),
+        fingerprint: String::new(),
+    };
+    rec_creating.validar()?;
+    let reg_creating = registro_con_perfil(&base, rec_creating.clone());
+    store.escribir(&reg_creating, reg_actual.as_ref())?;
+
+    let args = args_con_nombre_temporal(&solicitud.add_args, &temp_name);
+    backend
+        .crear(&args)
+        .map_err(|e| format!("no se pudo crear el perfil temporal; se conserva estado pendiente: {}", e))?;
+
+    let lista2 = backend
+        .listar()
+        .map_err(|e| format!("no se pudo confirmar la creacion; estado creating conservado: {}", e))?;
+    let mut cands: Vec<&ConexionNm> = lista2
+        .iter()
+        .filter(|c| c.name == temp_name && c.tipo == solicitud.role.tipo_esperado())
+        .collect();
+    cands.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    cands.dedup_by(|a, b| a.uuid == b.uuid);
+    if cands.len() != 1 {
+        return Err(format!(
+            "creacion con {} candidatos para el nombre temporal; registro creating conservado para recuperacion",
+            cands.len()
+        ));
+    }
+    let uuid = cands[0].uuid.clone();
+    let rec_preparing = RegistroPerfilNm {
+        state: EstadoRegistroNm::Preparing,
+        uuid: uuid.clone(),
+        temp_name: temp_name.clone(),
+        fingerprint: solicitud.huella_deseada(),
+        ..rec_creating.clone()
+    };
+    rec_preparing.validar()?;
+    let reg_preparing = registro_con_perfil(&reg_creating, rec_preparing.clone());
+    store.escribir(&reg_preparing, Some(&reg_creating))?;
+
+    backend
+        .modificar_uuid(&uuid, &solicitud.modify_args)
+        .map_err(|e| format!("no se pudo configurar el perfil por UUID; estado preparing conservado: {}", e))?;
+    let obs = leer_perfil_por_uuid(backend, &uuid)
+        .map_err(|e| format!("no se pudo verificar el perfil por UUID; estado preparing conservado: {}", e))?
+        .ok_or_else(|| "perfil desaparecio tras crearlo; estado preparing conservado".to_string())?;
+    solicitud
+        .verificar_observado(&obs)
+        .map_err(|e| format!("perfil creado no verificado ({}); estado preparing conservado", e))?;
+    let rec_owned = rec_owned_desde(solicitud, &uuid, op_id, &obs);
+    let reg_owned = registro_con_perfil(&reg_preparing, rec_owned.clone());
+    store.escribir(&reg_owned, Some(&reg_preparing))?;
+    Ok(rec_owned)
+}
+
+pub fn reparar_perfil_gestionado(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+    confirmar_deriva: bool,
+) -> Result<RegistroPerfilNm, String> {
+    solicitud.validar()?;
+    let reg_actual = store.leer()?;
+    let reg = reg_actual.as_ref().ok_or_else(|| "no existe registro de propiedad".to_string())?;
+    let rec = reg
+        .obtener(solicitud.role)
+        .cloned()
+        .ok_or_else(|| format!("no existe registro de propiedad para {}", solicitud.role.como_texto()))?;
+    rec.validar()?;
+    match rec.state {
+        EstadoRegistroNm::Creating | EstadoRegistroNm::Preparing => {
+            return Err(format!(
+                "el perfil tiene una operacion pendiente ({}); use la recuperacion antes de reparar",
+                rec.state.como_texto()
+            ))
+        }
+        EstadoRegistroNm::Owned => {}
+    }
+    let obs = leer_perfil_por_uuid(backend, &rec.uuid)
+        .map_err(|e| format!("no se pudo consultar el perfil registrado: {}", e))?;
+    let obs = obs.ok_or_else(|| {
+        format!(
+            "el UUID registrado {} no existe en NetworkManager; registro conservado",
+            rec.uuid
+        )
+    })?;
+    let motivos = motivos_deriva(&rec, &obs);
+    if !motivos.is_empty() && !confirmar_deriva {
+        return Err(format!(
+            "el perfil {} con UUID {} presenta deriva externa ({}); reparacion explicita requerida",
+            rec.name,
+            rec.uuid,
+            motivos.join("; ")
+        ));
+    }
+    backend
+        .modificar_uuid(&rec.uuid, &solicitud.modify_args)
+        .map_err(|e| format!("no se pudo modificar el perfil verificado por UUID: {}", e))?;
+    let obs2 = leer_perfil_por_uuid(backend, &rec.uuid)
+        .map_err(|e| format!("no se pudo verificar el perfil tras reparar: {}", e))?
+        .ok_or_else(|| "perfil desaparecio tras reparar; registro conservado".to_string())?;
+    solicitud
+        .verificar_observado(&obs2)
+        .map_err(|e| format!("perfil reparado no verificado ({}); registro conservado", e))?;
+    let nuevo_rec = rec_owned_desde(solicitud, &rec.uuid, &rec.op_id, &obs2);
+    let reg_nuevo = registro_con_perfil(reg, nuevo_rec.clone());
+    store.escribir(&reg_nuevo, reg_actual.as_ref())?;
+    Ok(nuevo_rec)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecuperacionNm {
+    SinPendiente,
+    CreatingSinPerfilLimpiado,
+    Completado(RegistroPerfilNm),
+}
+
+pub fn recuperar_perfil_pendiente(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    solicitud: &SolicitudPerfil,
+) -> Result<RecuperacionNm, String> {
+    solicitud.validar()?;
+    let reg_actual = store.leer()?;
+    let reg = match reg_actual.as_ref() {
+        Some(r) => r,
+        None => return Ok(RecuperacionNm::SinPendiente),
+    };
+    let rec = match reg.obtener(solicitud.role) {
+        Some(r) => r.clone(),
+        None => return Ok(RecuperacionNm::SinPendiente),
+    };
+    rec.validar()?;
+    match rec.state {
+        EstadoRegistroNm::Owned => Ok(RecuperacionNm::SinPendiente),
+        EstadoRegistroNm::Creating => {
+            let lista = backend.listar()?;
+            let mut cands: Vec<&ConexionNm> = lista
+                .iter()
+                .filter(|c| {
+                    c.name == rec.temp_name
+                        && c.tipo == solicitud.role.tipo_esperado()
+                })
+                .collect();
+            cands.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+            cands.dedup_by(|a, b| a.uuid == b.uuid);
+            match cands.len() {
+                0 => {
+                    let reg_limpio = reg.sin_perfil(solicitud.role);
+                    store.escribir(&reg_limpio, reg_actual.as_ref())?;
+                    Ok(RecuperacionNm::CreatingSinPerfilLimpiado)
+                }
+                1 => {
+                    let uuid = cands[0].uuid.clone();
+                    let obs = leer_perfil_por_uuid(backend, &uuid)
+                        .map_err(|e| format!("no se pudo verificar candidato creating: {}", e))?
+                        .ok_or_else(|| "candidato creating desaparecio; registro conservado".to_string())?;
+                    if obs.properties.interface != solicitud.interface {
+                        return Err(
+                            "candidato creating con interfaz distinta; registro conserving para recuperacion explicita"
+                                .to_string(),
+                        );
+                    }
+                    let rec_prep = RegistroPerfilNm {
+                        state: EstadoRegistroNm::Preparing,
+                        uuid: uuid.clone(),
+                        fingerprint: solicitud.huella_deseada(),
+                        ..rec.clone()
+                    };
+                    let reg_prep = registro_con_perfil(reg, rec_prep.clone());
+                    store.escribir(&reg_prep, reg_actual.as_ref())?;
+                    backend
+                        .modificar_uuid(&uuid, &solicitud.modify_args)
+                        .map_err(|e| format!("no se pudo configurar durante recuperacion; preparing conservado: {}", e))?;
+                    let obs2 = leer_perfil_por_uuid(backend, &uuid)?
+                        .ok_or_else(|| "perfil desaparecio durante recuperacion; preparing conservado".to_string())?;
+                    solicitud
+                        .verificar_observado(&obs2)
+                        .map_err(|e| format!("verificacion fallida durante recuperacion ({}); preparing conservado", e))?;
+                    let owned = rec_owned_desde(solicitud, &uuid, &rec.op_id, &obs2);
+                    let reg_owned = registro_con_perfil(&reg_prep, owned.clone());
+                    store.escribir(&reg_owned, Some(&reg_prep))?;
+                    Ok(RecuperacionNm::Completado(owned))
+                }
+                _ => Err(
+                    "varios candidatos para el nombre temporal creating; registro conservado y requiere intervencion manual"
+                        .to_string(),
+                ),
+            }
+        }
+        EstadoRegistroNm::Preparing => {
+            if rec.uuid.is_empty() {
+                return Err("registro preparing sin UUID; registro conservado".to_string());
+            }
+            leer_perfil_por_uuid(backend, &rec.uuid)
+                .map_err(|e| format!("no se pudo consultar UUID preparing: {}", e))?
+                .ok_or_else(|| {
+                    "UUID registrado en preparing no existe; registro conservado sin buscar por nombre"
+                        .to_string()
+                })?;
+            backend
+                .modificar_uuid(&rec.uuid, &solicitud.modify_args)
+                .map_err(|e| format!("no se pudo completar preparing por UUID: {}", e))?;
+            let obs2 = leer_perfil_por_uuid(backend, &rec.uuid)?
+                .ok_or_else(|| "perfil desaparecio completando preparing".to_string())?;
+            solicitud
+                .verificar_observado(&obs2)
+                .map_err(|e| format!("verificacion preparing fallida ({}); registro conservado", e))?;
+            let owned = rec_owned_desde(solicitud, &rec.uuid, &rec.op_id, &obs2);
+            let reg_owned = registro_con_perfil(reg, owned.clone());
+            store.escribir(&reg_owned, reg_actual.as_ref())?;
+            Ok(RecuperacionNm::Completado(owned))
+        }
+    }
+}
+
+pub fn verificar_owned_para_operacion(
+    backend: &dyn NmBackend,
+    registro: Result<Option<RegistroPerfilNm>, String>,
+    role: RolPerfilNm,
+) -> Result<(RegistroPerfilNm, PerfilNmObservado), String> {
+    let rec = registro?
+        .ok_or_else(|| format!("no existe registro de propiedad para {}", role.como_texto()))?;
+    rec.validar()?;
+    if rec.role != role {
+        return Err("el registro de propiedad corresponde a otro rol".to_string());
+    }
+    if rec.state != EstadoRegistroNm::Owned {
+        return Err(format!(
+            "el registro esta en estado pendiente {}; recuperacion requerida",
+            rec.state.como_texto()
+        ));
+    }
+    let obs = leer_perfil_por_uuid(backend, &rec.uuid)?
+        .ok_or_else(|| format!("el UUID registrado {} no existe", rec.uuid))?;
+    let motivos = motivos_deriva(&rec, &obs);
+    if !motivos.is_empty() {
+        return Err(format!(
+            "perfil propio modificado externamente: {}",
+            motivos.join("; ")
+        ));
+    }
+    Ok((rec, obs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,4 +1600,205 @@ mod tests {
         assert!(n.starts_with(NM_TEMP_PREFIX));
         assert!(validar_perfil_nm(&n));
     }
+
+    #[derive(Default)]
+    struct MockNm {
+        lista: std::sync::Mutex<Vec<ConexionNm>>,
+        activas: std::sync::Mutex<Vec<ConexionActivaNm>>,
+        campos: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        llamadas: std::sync::Mutex<Vec<String>>,
+        fallo_listar: std::sync::Mutex<bool>,
+    }
+
+    impl NmBackend for MockNm {
+        fn listar(&self) -> Result<Vec<ConexionNm>, String> {
+            if *self.fallo_listar.lock().unwrap() {
+                return Err("error simulado".to_string());
+            }
+            Ok(self.lista.lock().unwrap().clone())
+        }
+        fn activas(&self) -> Result<Vec<ConexionActivaNm>, String> {
+            Ok(self.activas.lock().unwrap().clone())
+        }
+        fn campo(&self, _uuid: &str, campo: &str) -> Result<String, String> {
+            Ok(self.campos.lock().unwrap().get(campo).cloned().unwrap_or_default())
+        }
+        fn crear(&self, args: &[String]) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!("crear {:?}", args));
+            Ok(())
+        }
+        fn modificar_uuid(&self, uuid: &str, args: &[String]) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!("modificar {} {:?}", uuid, args));
+            if let Some(pos) = args.iter().position(|a| a == "connection.id") {
+                if let Some(nombre) = args.get(pos + 1) {
+                    for c in self.lista.lock().unwrap().iter_mut() {
+                        if c.uuid == uuid {
+                            c.name = nombre.clone();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn activar_uuid(&self, uuid: &str, iface: Option<&str>, ask: bool) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!("activar {} {:?} {}", uuid, iface, ask));
+            Ok(())
+        }
+        fn desactivar_uuid(&self, uuid: &str) -> Result<(), String> {
+            self.llamadas.lock().unwrap().push(format!("desactivar {}", uuid));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemStore {
+        reg: std::sync::Mutex<Option<RegistroPropiedadNm>>,
+    }
+
+    impl NmRegistry for MemStore {
+        fn leer(&self) -> Result<Option<RegistroPropiedadNm>, String> {
+            Ok(self.reg.lock().unwrap().clone())
+        }
+        fn escribir(
+            &self,
+            nuevo: &RegistroPropiedadNm,
+            esperado: Option<&RegistroPropiedadNm>,
+        ) -> Result<(), String> {
+            let mut g = self.reg.lock().unwrap();
+            if g.as_ref() != esperado {
+                return Err("cambio concurrente".to_string());
+            }
+            *g = Some(nuevo.clone());
+            Ok(())
+        }
+    }
+
+    fn mock_con_hotspot(rec: &RegistroPerfilNm, p: &PropiedadesGestionadas) -> MockNm {
+        let m = MockNm::default();
+        m.lista.lock().unwrap().push(ConexionNm {
+            uuid: rec.uuid.clone(),
+            tipo: "wifi".to_string(),
+            name: rec.name.clone(),
+        });
+        let mut c = m.campos.lock().unwrap();
+        c.insert("connection.interface-name".into(), p.interface.clone());
+        c.insert("connection.autoconnect".into(), p.autoconnect.clone());
+        c.insert("802-11-wireless.mode".into(), p.mode.clone());
+        c.insert("802-11-wireless.ssid".into(), p.ssid.clone());
+        c.insert("ipv4.method".into(), p.ipv4_method.clone());
+        c.insert("ipv4.addresses".into(), p.ipv4_addresses.clone());
+        c.insert("ipv4.shared-dhcp-range".into(), p.shared_dhcp_range.clone());
+        c.insert("ipv4.never-default".into(), p.ipv4_never_default.clone());
+        c.insert("ipv6.method".into(), p.ipv6_method.clone());
+        drop(c);
+        m
+    }
+
+    #[test]
+    fn adaptador_inspecciona_propio_deriva_legacy_y_errores() {
+        let rec = rec_owned();
+        let p = props_hotspot();
+        let m = mock_con_hotspot(&rec, &p);
+        assert!(matches!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            InspeccionPerfilNm::Propio(_, _)
+        ));
+        let mut mal = p.clone();
+        mal.ssid = "Otro".into();
+        let m2 = mock_con_hotspot(&rec, &mal);
+        assert!(matches!(
+            inspeccionar_perfil(&m2, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            InspeccionPerfilNm::PropioConDeriva(_, _, _)
+        ));
+        let m3 = mock_con_hotspot(&rec, &p);
+        m3.lista.lock().unwrap().clear();
+        assert!(matches!(
+            inspeccionar_perfil(&m3, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(Some(rec.clone()))),
+            InspeccionPerfilNm::Desaparecido(_)
+        ));
+        assert!(matches!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None)),
+            InspeccionPerfilNm::Legacy { .. }
+        ));
+        *m.fallo_listar.lock().unwrap() = true;
+        assert!(matches!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None)),
+            InspeccionPerfilNm::Indeterminado { .. }
+        ));
+        assert!(matches!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Err("corrupto".into())),
+            InspeccionPerfilNm::Indeterminado { .. }
+        ));
+    }
+
+    #[test]
+    fn adaptador_estado_activo_exige_uuid_y_rechaza_ambiguos() {
+        let m = MockNm::default();
+        assert_eq!(estado_activo_uuid(&m, &uuid('1')).unwrap(), EstadoActivoNm::Inactivo);
+        m.activas.lock().unwrap().push(ConexionActivaNm {
+            uuid: uuid('1'),
+            name: "Proxy-Hotspot".into(),
+            device: "wlan0".into(),
+        });
+        assert_eq!(
+            estado_activo_uuid(&m, &uuid('1')).unwrap(),
+            EstadoActivoNm::Activo { device: "wlan0".into() }
+        );
+        m.activas.lock().unwrap().push(ConexionActivaNm {
+            uuid: uuid('1'),
+            name: "Proxy-Hotspot".into(),
+            device: "wlan1".into(),
+        });
+        assert!(estado_activo_uuid(&m, &uuid('1')).is_err());
+        assert!(estado_activo_uuid(&m, "no-uuid").is_err());
+    }
+
+    #[test]
+    fn creacion_recuperable_registra_creating_preparing_y_owned_por_uuid() {
+        let p = props_hotspot();
+        let rec_base = rec_owned();
+        let uuid_n = rec_base.uuid.clone();
+        let m = MockNm::default();
+        let store = MemStore::default();
+        let mut props = p.clone();
+        props.interface = "wlan0".into();
+        let solicitud = SolicitudPerfil {
+            role: RolPerfilNm::Hotspot,
+            name: "Proxy-Hotspot".into(),
+            interface: "wlan0".into(),
+            properties: props,
+            add_args: vec![
+                "type".into(), "wifi".into(), "con-name".into(), NM_TEMP_PLACEHOLDER.into(),
+                "ifname".into(), "wlan0".into(),
+            ],
+            modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
+        };
+        // El mock no crea el perfil: debe conservar creating.
+        let err = crear_perfil_gestionado(&m, &store, &solicitud, &"a".repeat(32)).unwrap_err();
+        assert!(err.contains("creating") || err.contains("candidatos"));
+        let reg = store.leer().unwrap().unwrap();
+        assert_eq!(reg.obtener(RolPerfilNm::Hotspot).unwrap().state, EstadoRegistroNm::Creating);
+        // Simula que el perfil temporal aparecio en NM: recuperacion lo pasa a owned.
+        let temp = nombre_temporal(&"a".repeat(32));
+        *m.lista.lock().unwrap() = vec![ConexionNm {
+            uuid: uuid_n.clone(),
+            tipo: "wifi".into(),
+            name: temp,
+        }];
+        let mut campos = m.campos.lock().unwrap();
+        campos.insert("connection.interface-name".into(), "wlan0".into());
+        campos.insert("connection.autoconnect".into(), "no".into());
+        campos.insert("802-11-wireless.mode".into(), "ap".into());
+        campos.insert("802-11-wireless.ssid".into(), "P51-Proxy".into());
+        campos.insert("ipv4.method".into(), "shared".into());
+        campos.insert("ipv4.addresses".into(), "10.42.0.1/24".into());
+        campos.insert("ipv6.method".into(), "disabled".into());
+        drop(campos);
+        let res = recuperar_perfil_pendiente(&m, &store, &solicitud).unwrap();
+        assert!(matches!(res, RecuperacionNm::Completado(_)));
+        let reg2 = store.leer().unwrap().unwrap();
+        assert_eq!(reg2.obtener(RolPerfilNm::Hotspot).unwrap().state, EstadoRegistroNm::Owned);
+        assert!(m.llamadas.lock().unwrap().iter().any(|l| l.contains("modificar") && l.contains(&uuid_n)));
+    }
+
 }

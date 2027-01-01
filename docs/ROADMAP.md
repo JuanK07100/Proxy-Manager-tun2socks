@@ -83,7 +83,7 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 - Progreso de implementación:
   - NM-01A: modelo puro de propiedad y registro en `src/core/nm.rs` (completado).
   - NM-01B: persistencia atómica con bloqueo exclusivo en `src/main.rs` (completado).
-  - NM-01C: pendiente.
+  - NM-01C: adaptador tipado `NmBackend`/`NmRegistry` y `RealNmBackend` (completado, probado con mocks).
   - NM-01D: pendiente.
   - NM-01E: pendiente.
   - NM-01F: pendiente.
