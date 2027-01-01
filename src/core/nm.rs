@@ -1801,4 +1801,55 @@ mod tests {
         assert!(m.llamadas.lock().unwrap().iter().any(|l| l.contains("modificar") && l.contains(&uuid_n)));
     }
 
+
+    #[test]
+    fn perfil_ajeno_legacy_indeterminado_y_deriva_no_ejecutan_modificaciones() {
+        let p = props_hotspot();
+        let sol = SolicitudPerfil {
+            role: RolPerfilNm::Hotspot,
+            name: "Proxy-Hotspot".into(),
+            interface: "wlan0".into(),
+            properties: p.clone(),
+            add_args: vec!["con-name".into(), NM_TEMP_PLACEHOLDER.into()],
+            modify_args: vec!["connection.id".into(), "Proxy-Hotspot".into()],
+        };
+        // Nombre ocupado por perfil ajeno: no crear ni modificar.
+        let m = MockNm::default();
+        m.lista.lock().unwrap().push(ConexionNm {
+            uuid: uuid('9'),
+            tipo: "wifi".into(),
+            name: "Proxy-Hotspot".into(),
+        });
+        let store = MemStore::default();
+        assert!(crear_perfil_gestionado(&m, &store, &sol, &"a".repeat(32)).is_err());
+        assert!(m.llamadas.lock().unwrap().is_empty());
+        assert!(inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None))
+            .eq(&InspeccionPerfilNm::Legacy { uuid: uuid('9'), name: "Proxy-Hotspot".into() }));
+
+        // Error de consulta: indeterminado, sin llamadas de escritura.
+        *m.fallo_listar.lock().unwrap() = true;
+        assert!(crear_perfil_gestionado(&m, &store, &sol, &"a".repeat(32)).is_err());
+        assert!(m.llamadas.lock().unwrap().is_empty());
+        assert!(matches!(
+            inspeccionar_perfil(&m, RolPerfilNm::Hotspot, "Proxy-Hotspot", Ok(None)),
+            InspeccionPerfilNm::Indeterminado { .. }
+        ));
+
+        // Deriva externa sin confirmacion: no modificar.
+        let rec = rec_owned();
+        let m2 = mock_con_hotspot(&rec, &p);
+        let mut params = p.clone();
+        params.ssid = "Cambiado".into();
+        *m2.campos.lock().unwrap().entry("802-11-wireless.ssid".into()).or_default() = "Cambiado".into();
+        let store2 = MemStore::default();
+        *store2.reg.lock().unwrap() = Some(RegistroPropiedadNm::nuevo().con_perfil(rec.clone()));
+        assert!(reparar_perfil_gestionado(&m2, &store2, &sol, false).is_err());
+        assert!(m2.llamadas.lock().unwrap().is_empty());
+        assert!(matches!(
+            m2.activar_uuid(&rec.uuid, None, false),
+            Ok(())
+        )); // operacion directa permitida solo si se invoca con UUID verificado externamente
+        let _ = params;
+    }
+
 }

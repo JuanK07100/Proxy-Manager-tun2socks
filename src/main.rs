@@ -46,9 +46,11 @@ use proxy_manager::core::interfaces::{
     seleccionar_interfaz, valid_iface, AtributosInterfaz, CandidatoInterfaz, TipoInterfaz,
 };
 use proxy_manager::core::nm::{
-    parse_listado_conexiones, parse_valor_terse, parse_registro_propiedad_nm,
-    parse_conexiones_activas, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
-    NmBackend, NmRegistry, RegistroPerfilNm, RegistroPropiedadNm,
+    parse_conexiones_activas, parse_listado_conexiones, parse_registro_propiedad_nm,
+    parse_valor_terse, serializar_registro_propiedad_nm, ConexionActivaNm, ConexionNm,
+    inspeccionar_perfil, InspeccionPerfilNm, NmBackend, NmRegistry, PropiedadesGestionadas, RecuperacionNm,
+    RegistroPerfilNm, RegistroPropiedadNm, ResultadoPropiedadNm, RolPerfilNm, SolicitudPerfil,
+    NM_TEMP_PLACEHOLDER,
 };
 use proxy_manager::core::proxy::{
     comprobar_upstream_para_comparticion_con, ruta_upstream_para_ip_con, token_after, RutaUpstream,
@@ -4596,19 +4598,106 @@ fn nmcli_get(conn: &str, field: &str) -> String {
         .unwrap_or_default()
 }
 
-fn check_perfil_hotspot() -> Result<(), String> {
-    let conn = hotspot_conn();
-    if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
-        return Err(format!("No existe el perfil NetworkManager '{}'.", conn));
-    }
+fn inspeccion_perfil_hotspot() -> InspeccionPerfilNm {
+    let role = RolPerfilNm::Hotspot;
+    inspeccionar_perfil(
+        &RealNmBackend,
+        role,
+        &hotspot_conn(),
+        nm_registro_por_rol(role),
+    )
+}
+
+fn inspeccion_perfil_ethernet() -> InspeccionPerfilNm {
+    let role = RolPerfilNm::Ethernet;
+    inspeccionar_perfil(
+        &RealNmBackend,
+        role,
+        &ethernet_conn(),
+        nm_registro_por_rol(role),
+    )
+}
+
+fn perfil_hotspot_validado(obs: &proxy_manager::core::nm::PerfilNmObservado) -> Result<(), String> {
     let perfil = HotspotProfile {
-        interface: nmcli_get(&conn, "connection.interface-name"),
-        mode: nmcli_get(&conn, "802-11-wireless.mode"),
-        ipv4_method: nmcli_get(&conn, "ipv4.method"),
-        ipv6_method: nmcli_get(&conn, "ipv6.method"),
+        interface: obs.properties.interface.clone(),
+        mode: obs.properties.mode.clone(),
+        ipv4_method: obs.properties.ipv4_method.clone(),
+        ipv6_method: obs.properties.ipv6_method.clone(),
     };
-    let hot = hotspot_iface();
-    proxy_manager::core::hotspot::validar_perfil_hotspot(&perfil, &hot, &conn)
+    proxy_manager::core::hotspot::validar_perfil_hotspot(&perfil, &hotspot_iface(), &hotspot_conn())
+}
+
+fn perfil_ethernet_validado(
+    obs: &proxy_manager::core::nm::PerfilNmObservado,
+) -> Result<(), String> {
+    let perfil = EthernetProfile {
+        interface: obs.properties.interface.clone(),
+        ipv4_method: obs.properties.ipv4_method.clone(),
+        ipv4_addresses: obs.properties.ipv4_addresses.clone(),
+        ipv4_shared_dhcp_range: obs.properties.shared_dhcp_range.clone(),
+        ipv6_method: obs.properties.ipv6_method.clone(),
+        ipv4_never_default: obs.properties.ipv4_never_default.clone(),
+        autoconnect: obs.properties.autoconnect.clone(),
+    };
+    proxy_manager::core::ethernet::validar_perfil_ethernet(
+        &perfil,
+        &ethernet_iface(),
+        &ethernet_conn(),
+        &ethernet_address(),
+        &ethernet_dhcp_range(),
+    )
+}
+
+fn describir_inspeccion_perfil(role: RolPerfilNm, insp: &InspeccionPerfilNm) -> Result<String, String> {
+    let etiqueta = role.como_texto();
+    match insp {
+        InspeccionPerfilNm::Propio(rec, _) => {
+            Ok(format!("Perfil {} propio verificado (UUID {}).", etiqueta, rec.uuid))
+        }
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => Err(format!(
+            "Perfil {} con UUID {} modificado externamente: {}",
+            etiqueta,
+            rec.uuid,
+            motivos.join("; ")
+        )),
+        InspeccionPerfilNm::Pendiente(rec) => Err(format!(
+            "Perfil {} con operacion pendiente ({}); sera recuperado antes de continuar.",
+            etiqueta,
+            rec.state.como_texto()
+        )),
+        InspeccionPerfilNm::Desaparecido(rec) => Err(format!(
+            "El UUID registrado {} para {} no existe en NetworkManager; registro conservado.",
+            rec.uuid, etiqueta
+        )),
+        InspeccionPerfilNm::Legacy { uuid, name } => Err(format!(
+            "El perfil {} '{}' (UUID {}) existe sin registro de propiedad; no se modifica. Use la adopcion explicita.",
+            etiqueta, name, uuid
+        )),
+        InspeccionPerfilNm::AjenoNombre { uuid, motivo, .. } => Err(format!(
+            "Conflicto con perfil ajeno {} (UUID {}): {}; no se modifica.",
+            etiqueta, uuid, motivo
+        )),
+        InspeccionPerfilNm::Ausente => Err(format!(
+            "No existe el perfil NetworkManager para {}.",
+            etiqueta
+        )),
+        InspeccionPerfilNm::Indeterminado { motivo } => Err(format!(
+            "Estado indeterminado para perfil {}: {}; no se modifica.",
+            etiqueta, motivo
+        )),
+    }
+}
+
+fn check_perfil_hotspot_insp(insp: &InspeccionPerfilNm) -> Result<(), String> {
+    match insp {
+        InspeccionPerfilNm::Propio(_, obs) => perfil_hotspot_validado(obs),
+        otra => describir_inspeccion_perfil(RolPerfilNm::Hotspot, otra).map(|_| ()),
+    }
+}
+
+fn check_perfil_hotspot() -> Result<(), String> {
+    check_perfil_hotspot_insp(&inspeccion_perfil_hotspot())
 }
 
 fn validar_perfil_hotspot() -> bool {
@@ -4621,30 +4710,15 @@ fn validar_perfil_hotspot() -> bool {
     }
 }
 
-fn check_perfil_ethernet() -> Result<(), String> {
-    let conn = ethernet_conn();
-    if !ok_cmd("nmcli", &["connection", "show", conn.as_str()]) {
-        return Err(format!("No existe el perfil NetworkManager '{}'.", conn));
+fn check_perfil_ethernet_insp(insp: &InspeccionPerfilNm) -> Result<(), String> {
+    match insp {
+        InspeccionPerfilNm::Propio(_, obs) => perfil_ethernet_validado(obs),
+        otra => describir_inspeccion_perfil(RolPerfilNm::Ethernet, otra).map(|_| ()),
     }
-    let perfil = EthernetProfile {
-        interface: nmcli_get(&conn, "connection.interface-name"),
-        ipv4_method: nmcli_get(&conn, "ipv4.method"),
-        ipv4_addresses: nmcli_get(&conn, "ipv4.addresses"),
-        ipv4_shared_dhcp_range: nmcli_get(&conn, "ipv4.shared-dhcp-range"),
-        ipv6_method: nmcli_get(&conn, "ipv6.method"),
-        ipv4_never_default: nmcli_get(&conn, "ipv4.never-default"),
-        autoconnect: nmcli_get(&conn, "connection.autoconnect"),
-    };
-    let eth = ethernet_iface();
-    let eth_addr = ethernet_address();
-    let expected_range = ethernet_dhcp_range();
-    proxy_manager::core::ethernet::validar_perfil_ethernet(
-        &perfil,
-        &eth,
-        &conn,
-        &eth_addr,
-        &expected_range,
-    )
+}
+
+fn check_perfil_ethernet() -> Result<(), String> {
+    check_perfil_ethernet_insp(&inspeccion_perfil_ethernet())
 }
 
 fn validar_perfil_ethernet() -> bool {
@@ -5726,170 +5800,443 @@ fn instalar_tun2socks(cfg: &mut Config, metodo_previo: Option<&str>) -> bool {
 }
 
 // ------------------------- Reparacion de perfiles -------------------------
-fn repair_hotspot_profile(password: Option<&str>) -> bool {
+fn generar_op_id() -> String {
+    use std::sync::atomic::AtomicU64;
+    static C: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = C.fetch_add(1, Ordering::SeqCst);
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_err() {
+            bytes = [0u8; 16];
+        }
+    }
+    if bytes.iter().all(|b| *b == 0) {
+        let h = Sha256::digest(format!("{}-{}-{}", std::process::id(), nanos, n).as_bytes());
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = h[i];
+        }
+    }
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn solicitud_hotspot(password: Option<&str>) -> Result<SolicitudPerfil, String> {
     let hot = hotspot_iface();
     let conn = hotspot_conn();
     let ssid = hotspot_ssid();
-    let hotspot_addr = hotspot_gateway_cidr();
-    let exists = ok_cmd("nmcli", &["connection", "show", conn.as_str()]);
-    if exists {
-        let ok = Command::new("nmcli")
-            .args([
-                "connection",
-                "modify",
-                conn.as_str(),
-                "connection.interface-name",
-                hot.as_str(),
-                "connection.autoconnect",
-                "no",
-                "802-11-wireless.mode",
-                "ap",
-                "802-11-wireless.ssid",
-                ssid.as_str(),
-                "ipv4.method",
-                "shared",
-                "ipv4.addresses",
-                hotspot_addr.as_str(),
-                "ipv6.method",
-                "disabled",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            println!("No se pudo modificar el perfil '{}'.", conn);
-            return false;
-        }
-        println!("Perfil '{}' reparado.", conn);
-    } else {
-        let pwd = password.unwrap_or("").trim();
-        if pwd.len() < 8 {
-            println!(
-                "No existe el perfil '{}'. Indica una clave WPA de al menos 8 caracteres para crearlo.",
-                conn
-            );
-            return false;
-        }
-        let ok = Command::new("nmcli")
-            .args([
-                "connection",
-                "add",
-                "type",
-                "wifi",
-                "ifname",
-                hot.as_str(),
-                "con-name",
-                conn.as_str(),
-                "autoconnect",
-                "no",
-                "ssid",
-                ssid.as_str(),
-                "802-11-wireless.mode",
-                "ap",
-                "ipv4.method",
-                "shared",
-                "ipv4.addresses",
-                hotspot_addr.as_str(),
-                "ipv6.method",
-                "disabled",
-                "wifi-sec.key-mgmt",
-                "wpa-psk",
-                "wifi-sec.psk",
-                pwd,
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !ok {
-            println!("No se pudo crear el perfil '{}'.", conn);
-            return false;
-        }
-        println!("Perfil '{}' creado.", conn);
+    let addr = hotspot_gateway_cidr();
+    if !validar_perfil_nm(&conn) || !valid_iface(&hot) {
+        return Err("Perfil o interfaz hotspot no validos.".to_string());
     }
-    match check_perfil_hotspot() {
-        Ok(()) => {
-            println!("Perfil hotspot validado correctamente.");
-            true
+    let props = PropiedadesGestionadas {
+        interface: hot.clone(),
+        conn_type: "wifi".to_string(),
+        autoconnect: "no".to_string(),
+        mode: "ap".to_string(),
+        ssid: ssid.clone(),
+        ipv4_method: "shared".to_string(),
+        ipv4_addresses: addr.clone(),
+        shared_dhcp_range: String::new(),
+        ipv4_never_default: String::new(),
+        ipv6_method: "disabled".to_string(),
+    };
+    let modify_args = vec![
+        "connection.id".into(), conn.clone(),
+        "connection.interface-name".into(), hot.clone(),
+        "connection.autoconnect".into(), "no".into(),
+        "802-11-wireless.mode".into(), "ap".into(),
+        "802-11-wireless.ssid".into(), ssid.clone(),
+        "ipv4.method".into(), "shared".into(),
+        "ipv4.addresses".into(), addr.clone(),
+        "ipv6.method".into(), "disabled".into(),
+    ];
+    let mut add_args = vec![
+        "type".into(), "wifi".into(),
+        "ifname".into(), hot.clone(),
+        "con-name".into(), NM_TEMP_PLACEHOLDER.to_string(),
+        "autoconnect".into(), "no".into(),
+        "ssid".into(), ssid.clone(),
+        "802-11-wireless.mode".into(), "ap".into(),
+        "ipv4.method".into(), "shared".into(),
+        "ipv4.addresses".into(), addr,
+        "ipv6.method".into(), "disabled".into(),
+    ];
+    if let Some(pwd) = password {
+        let pwd = pwd.trim();
+        if !pwd.is_empty() {
+            if pwd.len() < 8 || pwd.chars().any(|c| c.is_control()) {
+                return Err("Clave WPA invalida para crear el perfil hotspot.".to_string());
+            }
+            add_args.extend([
+                "wifi-sec.key-mgmt".into(), "wpa-psk".into(),
+                "wifi-sec.psk".into(), pwd.to_string(),
+            ]);
         }
-        Err(e) => {
-            println!("{}", e);
-            false
+    }
+    let sol = SolicitudPerfil {
+        role: RolPerfilNm::Hotspot,
+        name: conn,
+        interface: hot,
+        properties: props,
+        add_args,
+        modify_args,
+    };
+    sol.validar()?;
+    Ok(sol)
+}
+
+fn solicitud_ethernet() -> Result<SolicitudPerfil, String> {
+    let eth = ethernet_iface();
+    let conn = ethernet_conn();
+    let addr = ethernet_address();
+    let dhcp = ethernet_dhcp_range();
+    if !validar_perfil_nm(&conn) || !valid_iface(&eth) {
+        return Err("Perfil o interfaz Ethernet no validos.".to_string());
+    }
+    let props = PropiedadesGestionadas {
+        interface: eth.clone(),
+        conn_type: "ethernet".to_string(),
+        autoconnect: "no".to_string(),
+        mode: String::new(),
+        ssid: String::new(),
+        ipv4_method: "shared".to_string(),
+        ipv4_addresses: addr.clone(),
+        shared_dhcp_range: dhcp.clone(),
+        ipv4_never_default: "yes".to_string(),
+        ipv6_method: "disabled".to_string(),
+    };
+    let modify_args = vec![
+        "connection.id".into(), conn.clone(),
+        "connection.interface-name".into(), eth.clone(),
+        "connection.autoconnect".into(), "no".into(),
+        "ipv4.method".into(), "shared".into(),
+        "ipv4.addresses".into(), addr.clone(),
+        "ipv4.shared-dhcp-range".into(), dhcp.clone(),
+        "ipv4.never-default".into(), "yes".into(),
+        "ipv6.method".into(), "disabled".into(),
+    ];
+    let add_args = vec![
+        "type".into(), "ethernet".into(),
+        "ifname".into(), eth.clone(),
+        "con-name".into(), NM_TEMP_PLACEHOLDER.to_string(),
+        "autoconnect".into(), "no".into(),
+        "ipv4.method".into(), "shared".into(),
+        "ipv4.addresses".into(), addr,
+        "ipv4.shared-dhcp-range".into(), dhcp,
+        "ipv4.never-default".into(), "yes".into(),
+        "ipv6.method".into(), "disabled".into(),
+    ];
+    let sol = SolicitudPerfil {
+        role: RolPerfilNm::Ethernet,
+        name: conn,
+        interface: eth,
+        properties: props,
+        add_args,
+        modify_args,
+    };
+    sol.validar()?;
+    Ok(sol)
+}
+
+fn reparar_hotspot_con_backend(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    password: Option<&str>,
+    confirmar_deriva: bool,
+) -> bool {
+    let role = RolPerfilNm::Hotspot;
+    let conn = hotspot_conn();
+    let insp = inspeccionar_perfil(backend, role, &conn, nm_registro_por_rol(role));
+    match insp {
+        InspeccionPerfilNm::Propio(_, obs) => {
+            if let Err(e) = perfil_hotspot_validado(&obs) {
+                println!("{}", e);
+                return false;
+            }
+            let sol = match solicitud_hotspot(None) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::reparar_perfil_gestionado(backend, store, &sol, false) {
+                Ok(rec) => {
+                    println!("Perfil '{}' reparado por UUID {}.", conn, rec.uuid);
+                    match check_perfil_hotspot() {
+                        Ok(()) => {
+                            println!("Perfil hotspot validado correctamente.");
+                            true
+                        }
+                        Err(e) => {
+                            println!("{}", e);
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
         }
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => {
+            if !confirmar_deriva {
+                println!(
+                    "El perfil hotspot con UUID {} presenta deriva externa ({}); se requiere reparacion explicita confirmada.",
+                    rec.uuid,
+                    motivos.join("; ")
+                );
+                return false;
+            }
+            let sol = match solicitud_hotspot(None) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::reparar_perfil_gestionado(backend, store, &sol, true) {
+                Ok(rec) => {
+                    println!("Perfil '{}' reparado explicitamente por UUID {}.", conn, rec.uuid);
+                    true
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        InspeccionPerfilNm::Pendiente(_) => {
+            let sol = match solicitud_hotspot(None) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::recuperar_perfil_pendiente(backend, store, &sol) {
+                Ok(RecuperacionNm::Completado(rec)) => {
+                    println!("Recuperacion completada para hotspot (UUID {}).", rec.uuid);
+                    true
+                }
+                Ok(RecuperacionNm::CreatingSinPerfilLimpiado) => {
+                    println!("Creacion interrumpida sin perfil asociado; se puede crear de nuevo.");
+                    reparar_hotspot_con_backend(backend, store, password, false)
+                }
+                Ok(RecuperacionNm::SinPendiente) => {
+                    println!("No hay operacion pendiente; reintente la reparacion.");
+                    false
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        InspeccionPerfilNm::Ausente => {
+            let pwd = password.unwrap_or("").trim();
+            if pwd.len() < 8 {
+                println!(
+                    "No existe el perfil '{}'. Indica una clave WPA de al menos 8 caracteres para crearlo.",
+                    conn
+                );
+                return false;
+            }
+            let sol = match solicitud_hotspot(Some(pwd)) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::crear_perfil_gestionado(
+                backend, store, &sol, &generar_op_id(),
+            ) {
+                Ok(rec) => {
+                    println!("Perfil '{}' creado y registrado (UUID {}).", conn, rec.uuid);
+                    match check_perfil_hotspot() {
+                        Ok(()) => {
+                            println!("Perfil hotspot validado correctamente.");
+                            true
+                        }
+                        Err(e) => {
+                            println!("{}", e);
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        otra => match describir_inspeccion_perfil(role, &otra) {
+            Ok(m) => {
+                println!("{}", m);
+                false
+            }
+            Err(e) => {
+                println!("{}", e);
+                false
+            }
+        },
+    }
+}
+
+fn repair_hotspot_profile(password: Option<&str>) -> bool {
+    reparar_hotspot_con_backend(
+        &RealNmBackend,
+        &StoreNmArchivo::produccion(),
+        password,
+        false,
+    )
+}
+
+fn reparar_ethernet_con_backend(
+    backend: &dyn NmBackend,
+    store: &dyn NmRegistry,
+    confirmar_deriva: bool,
+) -> bool {
+    let role = RolPerfilNm::Ethernet;
+    let conn = ethernet_conn();
+    let insp = inspeccionar_perfil(backend, role, &conn, nm_registro_por_rol(role));
+    match insp {
+        InspeccionPerfilNm::Propio(_, obs) => {
+            if let Err(e) = perfil_ethernet_validado(&obs) {
+                println!("{}", e);
+                return false;
+            }
+            let sol = match solicitud_ethernet() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::reparar_perfil_gestionado(backend, store, &sol, false) {
+                Ok(rec) => {
+                    println!("Perfil '{}' reparado por UUID {}.", conn, rec.uuid);
+                    match check_perfil_ethernet() {
+                        Ok(()) => {
+                            println!("Perfil Ethernet validado correctamente.");
+                            true
+                        }
+                        Err(e) => {
+                            println!("{}", e);
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        InspeccionPerfilNm::PropioConDeriva(rec, _, motivos) => {
+            if !confirmar_deriva {
+                println!(
+                    "El perfil Ethernet con UUID {} presenta deriva externa ({}); se requiere reparacion explicita confirmada.",
+                    rec.uuid,
+                    motivos.join("; ")
+                );
+                return false;
+            }
+            let sol = match solicitud_ethernet() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::reparar_perfil_gestionado(backend, store, &sol, true) {
+                Ok(rec) => {
+                    println!("Perfil '{}' reparado explicitamente por UUID {}.", conn, rec.uuid);
+                    true
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        InspeccionPerfilNm::Pendiente(_) => {
+            let sol = match solicitud_ethernet() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::recuperar_perfil_pendiente(backend, store, &sol) {
+                Ok(RecuperacionNm::Completado(rec)) => {
+                    println!("Recuperacion completada para Ethernet (UUID {}).", rec.uuid);
+                    true
+                }
+                Ok(RecuperacionNm::CreatingSinPerfilLimpiado) => {
+                    println!("Creacion interrumpida sin perfil asociado; se puede crear de nuevo.");
+                    reparar_ethernet_con_backend(backend, store, false)
+                }
+                Ok(RecuperacionNm::SinPendiente) => {
+                    println!("No hay operacion pendiente; reintente la reparacion.");
+                    false
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        InspeccionPerfilNm::Ausente => {
+            let sol = match solicitud_ethernet() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{}", e);
+                    return false;
+                }
+            };
+            match proxy_manager::core::nm::crear_perfil_gestionado(
+                backend, store, &sol, &generar_op_id(),
+            ) {
+                Ok(rec) => {
+                    println!("Perfil '{}' creado y registrado (UUID {}).", conn, rec.uuid);
+                    match check_perfil_ethernet() {
+                        Ok(()) => {
+                            println!("Perfil Ethernet validado correctamente.");
+                            true
+                        }
+                        Err(e) => {
+                            println!("{}", e);
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("{}", e);
+                    false
+                }
+            }
+        }
+        otra => match describir_inspeccion_perfil(role, &otra) {
+            Ok(m) => {
+                println!("{}", m);
+                false
+            }
+            Err(e) => {
+                println!("{}", e);
+                false
+            }
+        },
     }
 }
 
 fn repair_ethernet_profile() -> bool {
-    let eth = ethernet_iface();
-    let conn = ethernet_conn();
-    let eth_addr = ethernet_address();
-    let eth_dhcp = ethernet_dhcp_range();
-    let exists = ok_cmd("nmcli", &["connection", "show", conn.as_str()]);
-    let ok = if exists {
-        Command::new("nmcli")
-            .args([
-                "connection",
-                "modify",
-                conn.as_str(),
-                "connection.interface-name",
-                eth.as_str(),
-                "connection.autoconnect",
-                "no",
-                "ipv4.method",
-                "shared",
-                "ipv4.addresses",
-                eth_addr.as_str(),
-                "ipv4.shared-dhcp-range",
-                eth_dhcp.as_str(),
-                "ipv4.never-default",
-                "yes",
-                "ipv6.method",
-                "disabled",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    } else {
-        Command::new("nmcli")
-            .args([
-                "connection",
-                "add",
-                "type",
-                "ethernet",
-                "ifname",
-                eth.as_str(),
-                "con-name",
-                conn.as_str(),
-                "autoconnect",
-                "no",
-                "ipv4.method",
-                "shared",
-                "ipv4.addresses",
-                eth_addr.as_str(),
-                "ipv4.shared-dhcp-range",
-                eth_dhcp.as_str(),
-                "ipv4.never-default",
-                "yes",
-                "ipv6.method",
-                "disabled",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    if !ok {
-        println!("No se pudo crear/reparar el perfil '{}'.", conn);
-        return false;
-    }
-    match check_perfil_ethernet() {
-        Ok(()) => {
-            println!("Perfil Ethernet validado correctamente.");
-            true
-        }
-        Err(e) => {
-            println!("{}", e);
-            false
-        }
-    }
+    reparar_ethernet_con_backend(&RealNmBackend, &StoreNmArchivo::produccion(), false)
 }
 
 // ------------------------- CLI: version y doctor -------------------------
