@@ -1852,4 +1852,58 @@ mod tests {
         let _ = params;
     }
 
+
+    #[test]
+    fn ethernet_ajeno_y_uuid_desaparecido_no_permiten_modificar() {
+        let props = PropiedadesGestionadas {
+            interface: "eth0".into(),
+            conn_type: "ethernet".into(),
+            autoconnect: "no".into(),
+            mode: String::new(),
+            ssid: String::new(),
+            ipv4_method: "shared".into(),
+            ipv4_addresses: "192.168.1.2/24".into(),
+            shared_dhcp_range: "192.168.1.117,192.168.1.254".into(),
+            ipv4_never_default: "yes".into(),
+            ipv6_method: "disabled".into(),
+        };
+        let sol = SolicitudPerfil {
+            role: RolPerfilNm::Ethernet,
+            name: "Proxy-Ethernet".into(),
+            interface: "eth0".into(),
+            properties: props.clone(),
+            add_args: vec!["type".into(), "ethernet".into(), "con-name".into(), NM_TEMP_PLACEHOLDER.into()],
+            modify_args: vec!["connection.id".into(), "Proxy-Ethernet".into()],
+        };
+        let m = MockNm::default();
+        m.lista.lock().unwrap().push(ConexionNm {
+            uuid: uuid('8'),
+            tipo: "ethernet".into(),
+            name: "Proxy-Ethernet".into(),
+        });
+        let store = MemStore::default();
+        assert!(crear_perfil_gestionado(&m, &store, &sol, &"b".repeat(32)).is_err());
+        assert!(m.llamadas.lock().unwrap().is_empty());
+
+        let rec = RegistroPerfilNm {
+            state: EstadoRegistroNm::Owned,
+            role: RolPerfilNm::Ethernet,
+            op_id: "c".repeat(32),
+            uuid: uuid('7'),
+            name: "Proxy-Ethernet".into(),
+            temp_name: String::new(),
+            profile_type: "ethernet".into(),
+            interface: "eth0".into(),
+            fingerprint: huella_propiedades(RolPerfilNm::Ethernet, &props),
+        };
+        *store.reg.lock().unwrap() = Some(RegistroPropiedadNm::nuevo().con_perfil(rec.clone()));
+        let m2 = MockNm::default();
+        assert!(reparar_perfil_gestionado(&m2, &store, &sol, true).is_err());
+        assert!(m2.llamadas.lock().unwrap().is_empty());
+        assert!(matches!(
+            inspeccionar_perfil(&m2, RolPerfilNm::Ethernet, "Proxy-Ethernet", Ok(Some(rec))),
+            InspeccionPerfilNm::Desaparecido(_)
+        ));
+    }
+
 }
