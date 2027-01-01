@@ -415,7 +415,28 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
 - Debe validarse en un entorno aislado o equipo autorizado, sin convertir las
   pruebas simuladas en afirmaciones de validación real.
 
-## 8. Criterio de actualización
+## 8. STAB-01 — Auditoría funcional integral y matriz de cobertura
+
+- Estado: COMPLETADA (auditoría de análisis y documentación; sin cambios de código).
+- Fecha: 2027-01-01.
+- HEAD auditado: `8380b52685eb3afacd22cbc096417cea754ba5ad`.
+- Informe: [docs/STAB-01_AUDITORIA_FUNCIONAL.md](STAB-01_AUDITORIA_FUNCIONAL.md).
+- Método: inspección de flujos GUI/CLI/dominio/adaptadores/persistencia, revisión de tests existentes y ejecución de `cargo check --locked` y `cargo test --locked` (71 librería + 128 binario = 199 aprobadas, 0 fallidas).
+- Principales hallazgos:
+  - implementación amplia y cobertura automatizada sólida para lógica pura, SOCKS5/curl simulados, YAML, persistencia segura, propiedad NM, adopción legacy, protocolo WPA, DNS conservador y limpieza/rollback con mocks;
+  - falta validación de integración real en VM de red, NetworkManager, nftables, TUN, rutas, DNS/systemd-resolved, cierre de GUI, reinicio y caída de tun2socks;
+  - no hay supervisor/daemon; una caída de tun2socks con GUI cerrada se detecta en verificación posterior;
+  - no hay desinstalador completo;
+  - `creating` interrumpido se conserva conservadoramente y requiere recuperación explícita/manual;
+  - DNS-02 y EST-01 siguen vigentes como limitaciones conocidas;
+  - no se encontró una fuga crítica demostrada en el análisis estático; las garantías fail-closed están cubiertas con mocks, no validadas en servicios reales.
+- Próximas unidades propuestas:
+  - STAB-02: cerrar cobertura interna con adaptadores falsos para activación/desactivación, rollback, restauración y diagnóstico sin servicios reales;
+  - STAB-03: preparar y ejecutar V-01/V-02 en VM aislada para validar servicios reales;
+  - STAB-04 (posterior): evaluar DNS-02, EST-01, resolución explícita de `creating`, supervisión y desinstalador.
+- V-01 sigue bloqueado por entorno y V-02 pendiente; DNS-02 y EST-01 no se declaran resueltos.
+
+## 9. Criterio de actualización
 
 Actualizar este documento cuando:
 - Se resuelva un incumplimiento o limitación.
