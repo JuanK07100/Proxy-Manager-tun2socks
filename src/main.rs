@@ -67,7 +67,7 @@ use proxy_manager::core::state::{
     set_ethernet_address, set_ethernet_conn, set_ethernet_dhcp_range, set_ethernet_iface,
     set_ethernet_network, set_hotspot_conn, set_hotspot_iface, set_hotspot_network,
     set_hotspot_ssid, set_killswitch_table, set_metric, set_proxy_port_runtime, set_tun,
-    set_tun_address, tun, tun_address, validar_estado_proxy, ProxyState,
+    set_tun_address, tun, tun_address, udp_soportado_para_endpoint, validar_estado_proxy, ProxyState,
 };
 use proxy_manager::core::tun2socks::Tun2socksYaml;
 
@@ -4235,8 +4235,17 @@ fn activar_proxy(cfg: &mut Config) -> bool {
     };
     if proxy_activo(cfg) {
         println!("El proxy ya esta activo.");
+        if let Some(s) = proxy_state_read() {
+            if s.ip != cfg.proxy_ip {
+                println!(
+                    "El estado persistente corresponde al servidor {} pero la configuracion actual apunta a {}; no se reutiliza la capacidad UDP del servidor anterior.",
+                    s.ip, cfg.proxy_ip
+                );
+                return false;
+            }
+        }
         let udp_ok = proxy_state_read()
-            .map(|s| s.udp_supported == "1")
+            .map(|s| udp_soportado_para_endpoint(&s, &cfg.proxy_ip, cfg.proxy_port))
             .unwrap_or(false);
         println!(
             "UDP ASSOCIATE: {}",
@@ -4480,6 +4489,7 @@ fn activar_proxy(cfg: &mut Config) -> bool {
         ipv6: ipv6.to_string(),
         route_added: ruta_agregada.to_string(),
         udp_supported: udp_flag.to_string(),
+        proxy_port: Some(cfg.proxy_port),
     };
     if let Err(e) = write_private(STATE, &serializar_proxy_state(&estado_proxy)) {
         println!("No se pudo escribir el estado: {}", e);
@@ -5994,8 +6004,16 @@ fn estado_proxy(cfg: &mut Config) {
             );
         }
     }
+    if let Some(s) = proxy_state_read() {
+        if s.ip != cfg.proxy_ip {
+            println!(
+                "ADVERTENCIA: el estado persistente corresponde a {} y la configuracion actual a {}; udp_supported no se considera valido para el endpoint actual.",
+                s.ip, cfg.proxy_ip
+            );
+        }
+    }
     let udp_ok = proxy_state_read()
-        .map(|s| s.udp_supported == "1")
+        .map(|s| udp_soportado_para_endpoint(&s, &cfg.proxy_ip, cfg.proxy_port))
         .unwrap_or(false);
     let estado_dns =
         evaluar_estado_resolved(&text_cmd("resolvectl", &["status", tun_dev.as_str()]));
@@ -10455,6 +10473,7 @@ mod tests {
             ipv6: "0".to_string(),
             route_added: "1".to_string(),
             udp_supported: "1".to_string(),
+            proxy_port: Some(1080),
         }
     }
 

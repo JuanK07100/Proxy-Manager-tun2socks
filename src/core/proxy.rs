@@ -175,6 +175,7 @@ mod tests {
             ipv6: "0".to_string(),
             route_added: "1".to_string(),
             udp_supported: "1".to_string(),
+            proxy_port: Some(1080),
         }
     }
 

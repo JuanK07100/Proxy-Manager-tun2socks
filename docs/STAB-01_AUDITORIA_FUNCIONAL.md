@@ -136,6 +136,13 @@ Hallazgos de calidad heredados de QA-01/QA-02 (69 warnings Clippy y formato glob
 - Resultados reales: TUN PASS; rutas PASS; nftables PASS; tun2socks 2.7.0 TCP real a través de TUN y SOCKS5 local PASS; UDP SKIP (UDP ASSOCIATE no implementado); limpieza PASS.
 - Esto mejora la evidencia de componentes reales aislados (TUN, rutas, nftables básico y tun2socks TCP), pero **no** valida producción completa, NetworkManager, systemd-resolved, DNS ni el ciclo de vida de Proxy Manager; V-01/V-02 en VM siguen pendientes.
 
+## 6.2. Resultados STAB-03B (UDP aislado y fail-closed)
+
+- Script reproducible: `scripts/stab03b_udp_lab.py` + `examples/stab03b_probe.rs`; comando `cargo build --example stab03b_probe --locked && python3 scripts/stab03b_udp_lab.py`.
+- Resultados reales en netns aislado: UDP compatible PASS (3 datagramas ida/vuelta con tun2socks 2.7.0, SOCKS5 UDP ASSOCIATE y relay/echo local; auth usuario/password PASS); TCP-only PASS (TCP operativo, REP 0x07 → `Ok(false)`, UDP cliente sin respuesta); indeterminado PASS (`Err`, no `Ok(true)`); kill switch dinámico PASS con reglas exactas de producción (UDP directo no permitido bloqueado con contador `drop`; UDP al endpoint SOCKS5 autorizado contador `accept`); limpieza PASS.
+- Cambio de estado: `STATE` v2 guarda `proxy_port`; `udp_soportado_para_endpoint()` exige IP y puerto coincidentes; los estados heredados de 5/6 campos no confirman UDP (`proxy_port=None`, `udp_supported="0"`) pero siguen siendo válidos para recuperación. Las credenciales no se guardan en STATE; la capacidad UDP pertenece a la sesión/túnel activo y se revalida en nueva activación. Clippy vuelve a 69 warnings heredados tras corregir `clippy::field_reassign_with_default` en `examples/stab03b_probe.rs`.
+- Limitaciones: solo IPv4 y sin fragmentación; no valida NetworkManager/systemd-resolved/DNS ni ciclo completo; las pruebas de integración real de producción en VM siguen pendientes.
+
 ## 7. Conclusión
 
 Proxy Manager tiene implementación amplia y una base de pruebas automatizadas sólida para lógica pura, persistencia segura, propiedad de perfiles, protocolos simulados y recuperación conservadora con mocks. No se puede declarar estable para uso personal todavía: falta la validación de integración real en una VM aislada de los flujos de red y de NetworkManager/systemd-resolved, y existen limitaciones conocidas (DNS-02, EST-01, resolución manual de `creating`, ausencia de supervisor y de desinstalador). El orden razonable es cerrar cobertura interna con adaptadores falsos (STAB-02), ejecutar la validación real en VM (STAB-03) y después decidir mejoras estructurales no bloqueantes.

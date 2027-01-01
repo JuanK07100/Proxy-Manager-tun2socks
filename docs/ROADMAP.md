@@ -468,7 +468,25 @@ EST-01 y DNS-02 se conservan como limitaciones conocidas y pueden considerarse t
   - Limpieza: PASS — sin interfaces, tablas nftables ni procesos auxiliares residuales; verificación posterior en el host sin interfaces/tablas `stab03a` ni procesos `tun2socks` asociados.
 - Limitaciones: no se validó el ciclo completo de Proxy Manager, NetworkManager, systemd-resolved, DNS, firewall completo de producción, ni tráfico UDP; no sustituye V-01/V-02 en VM. No se usó `sudo`/`pkexec` ni se modificó la red real del P51.
 
-## 11. Criterio de actualización
+## 11. STAB-03B — Validación UDP real y comportamiento fail-closed
+
+- Estado: COMPLETADO CON LABORATORIO AISLADO (IPv4; validación VM/NetworkManager/DNS completa sigue pendiente).
+- Fecha: 2027-01-01.
+- Herramientas: `scripts/stab03b_udp_lab.py` (auto-aislado con `unshare --user --map-root-user --net`), `examples/stab03b_probe.rs` (arnés mínimo que invoca `probar_proxy_tcp`, `probar_proxy_udp` y `generar_reglas_nft` reales sin leer configuración del usuario).
+- Comando: `cargo build --example stab03b_probe --locked && python3 scripts/stab03b_udp_lab.py`.
+- Resultados reales:
+  - Aislamiento: exterior `net:[4026531833]` != interior `net:[4026532742]`; solo `lo` inicialmente; hijos en el mismo netns.
+  - Compatible UDP: `probar_proxy_udp` sin auth y con auth usuario/password devolvieron `Ok(true)`; tun2socks 2.7.0 real transportó 3 datagramas `udp-one`/`udp-two`/`udp-three` por TUN → tun2socks → SOCKS5 UDP ASSOCIATE → relay UDP → echo local y respuestas de vuelta; canal de control permaneció abierto.
+  - TCP-only: `probar_proxy_tcp` `Ok(true)`; `probar_proxy_udp` rechazo explícito REP `0x07` → `Ok(false)`; TCP real PING/PONG operativo a través de tun2socks; UDP de cliente quedó sin respuesta (timeout controlado), sin relay directo.
+  - Indeterminado: negociación de método correcta y respuesta UDP incompleta → `probar_proxy_udp` devolvió `Err`, nunca `Ok(true)`.
+  - Kill switch dinámico con reglas exactas de producción (`construir_spec_killswitch`/`generar_reglas_nft`): en netns con upstream dummy, tráfico UDP directo a `198.51.100.1:9999` fue bloqueado y el contador de la regla final `drop` de `output_guard` aumentó; UDP al endpoint SOCKS5 autorizado (`192.0.2.2:1080`) incrementó el contador de la regla `accept`; tabla de prueba eliminada al finalizar.
+  - Limpieza: PASS; sin interfaces, tablas ni procesos auxiliares residuales. No se tocó el proceso tun2socks preexistente del usuario.
+- Cambio de producción: `ProxyState` incorpora `proxy_port: Option<u16>` y el formato `STATE` pasa a `v2 ip iface gw ipv6 route_added udp_supported port`. `parse_proxy_state()` acepta el formato v2 y los formatos heredados de 5/6 campos; los heredados se interpretan con `proxy_port=None` y `udp_supported="0"` (un estado sin identidad de puerto no confirma UDP). `udp_soportado_para_endpoint(estado, ip, port)` exige IP y puerto coincidentes y `udp_supported=1`; `activar_proxy()` rechaza estado activo con IP distinta y `estado_proxy()` advierte si el estado corresponde a otro endpoint. Las credenciales no se almacenan en STATE: la capacidad UDP detectada pertenece a la sesión/túnel activo con las credenciales de su YAML; una nueva activación vuelve a ejecutar `probar_proxy_udp` con las credenciales actuales. El formato v2 conserva la compatibilidad de recuperación (los estados heredados siguen siendo válidos para limpiar recursos, solo no confirman UDP).
+- Clippy: la advertencia adicional (70 vs 69) se identificó en `examples/stab03b_probe.rs` como `clippy::field_reassign_with_default` al construir `Config` con `Default::default()` y asignaciones posteriores; se corrigió usando inicialización de estructura (`Config { ..., ..Config::default() }`) y el total vuelve a 69 warnings heredados, 0 errores.
+- Validaciones finales STAB-03B: `cargo check --locked` correcto; `cargo test --locked` 72 librería + 130 binario = 202 aprobadas, 0 fallidas; `cargo build --release --locked` correcto (5 warnings heredados); `cargo clippy --all-targets --all-features --locked` 69 warnings heredados y 0 errores; `git diff --check` correcto; STAB-03A y STAB-03B reejecutados con PASS en todos sus escenarios aplicables (UDP STAB-03A SKIP como estaba previsto); limpieza verificada sin recursos `stab03a`/`stab03b` residuales ni procesos auxiliares; no se tocó el proceso tun2socks preexistente del usuario.
+- Limitaciones: pruebas solo IPv4, sin fragmentación ni IPv6; no valida ciclo completo de Proxy Manager, NetworkManager, systemd-resolved, DNS ni restauración en VM; V-01/V-02 siguen pendientes. No se usó `sudo`/`pkexec` ni se modificó la red real del P51.
+
+## 12. Criterio de actualización
 
 Actualizar este documento cuando:
 - Se resuelva un incumplimiento o limitación.

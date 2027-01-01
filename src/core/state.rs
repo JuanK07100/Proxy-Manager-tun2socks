@@ -489,9 +489,46 @@ pub struct ProxyState {
     pub ipv6: String,
     pub route_added: String,
     pub udp_supported: String,
+    pub proxy_port: Option<u16>,
 }
 
 pub fn parse_proxy_state(content: &str) -> Option<ProxyState> {
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens[0] == "v2" {
+        if tokens.len() != 8 {
+            return None;
+        }
+        let ip = tokens[1].to_string();
+        let iface = tokens[2].to_string();
+        if ip.is_empty() || iface.is_empty() {
+            return None;
+        }
+        let gw = if tokens[3] == "-" {
+            String::new()
+        } else {
+            tokens[3].to_string()
+        };
+        let ipv6 = tokens[4].to_string();
+        let route_added = tokens[5].to_string();
+        let udp_supported = tokens[6].to_string();
+        let port: u16 = tokens[7].parse().ok()?;
+        if port == 0 || ipv6.is_empty() || route_added.is_empty() || udp_supported.is_empty() {
+            return None;
+        }
+        return Some(ProxyState {
+            ip,
+            upstream_iface: iface,
+            upstream_gw: gw,
+            ipv6,
+            route_added,
+            udp_supported,
+            proxy_port: Some(port),
+        });
+    }
+    // Formato heredado de 5 o 6 campos sin identidad de puerto.
     let mut it = content.split_whitespace();
     let ip = it.next()?.to_string();
     let iface = it.next()?.to_string();
@@ -506,15 +543,16 @@ pub fn parse_proxy_state(content: &str) -> Option<ProxyState> {
     };
     let ipv6 = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
     let route_added = it.next().filter(|s| !s.is_empty()).unwrap_or("1").to_string();
-    // Estados antiguos: asumir que UDP no esta soportado.
-    let udp_supported = it.next().filter(|s| !s.is_empty()).unwrap_or("0").to_string();
+    // Sin puerto persistido no se puede confirmar la capacidad UDP del endpoint.
+    let _legacy_udp = it.next();
     Some(ProxyState {
         ip,
         upstream_iface: iface,
         upstream_gw: gw,
         ipv6,
         route_added,
-        udp_supported,
+        udp_supported: "0".to_string(),
+        proxy_port: None,
     })
 }
 
@@ -524,10 +562,18 @@ pub fn serializar_proxy_state(st: &ProxyState) -> String {
     } else {
         st.upstream_gw.as_str()
     };
+    let port = st.proxy_port.unwrap_or_default();
     format!(
-        "{} {} {} {} {} {}\n",
-        st.ip, st.upstream_iface, gw_state, st.ipv6, st.route_added, st.udp_supported
+        "v2 {} {} {} {} {} {} {}
+",
+        st.ip, st.upstream_iface, gw_state, st.ipv6, st.route_added, st.udp_supported, port
     )
+}
+
+pub fn udp_soportado_para_endpoint(estado: &ProxyState, proxy_ip: &str, proxy_port: u16) -> bool {
+    estado.ip == proxy_ip
+        && estado.proxy_port == Some(proxy_port)
+        && estado.udp_supported == "1"
 }
 
 pub fn validar_estado_proxy(st: &ProxyState, tun_dev: &str) -> Result<(), String> {
@@ -549,6 +595,9 @@ pub fn validar_estado_proxy(st: &ProxyState, tun_dev: &str) -> Result<(), String
             tun_dev
         ));
     }
+    if matches!(st.proxy_port, Some(0)) {
+        return Err("puerto SOCKS5 invalido en el estado".to_string());
+    }
     Ok(())
 }
 
@@ -564,6 +613,7 @@ mod tests {
             ipv6: "0".to_string(),
             route_added: "1".to_string(),
             udp_supported: "1".to_string(),
+            proxy_port: Some(1080),
         }
     }
 
@@ -677,7 +727,7 @@ mod tests {
 
     #[test]
     fn proxy_state_parsea_actual_legacy_y_campos_por_defecto() {
-        let actual = parse_proxy_state("10.221.171.82 wlp4s0 192.168.1.1 0 1 1\n").unwrap();
+        let actual = parse_proxy_state("v2 10.221.171.82 wlp4s0 192.168.1.1 0 1 1 1080\n").unwrap();
         assert_eq!(actual, estado_prueba());
 
         let legacy = parse_proxy_state("10.221.171.82 wlp4s0 192.168.1.1 0 1\n").unwrap();
@@ -703,19 +753,23 @@ mod tests {
         assert!(parse_proxy_state("   \n").is_none());
         assert!(parse_proxy_state("10.221.171.82\n").is_none());
         assert!(parse_proxy_state("10.221.171.82 wlp4s0 -\n").is_some());
+        assert!(parse_proxy_state("v2 10.221.171.82 wlp4s0 - 0 1 1\n").is_none());
+        assert!(parse_proxy_state("v2 10.221.171.82 wlp4s0 - 0 1 1 0\n").is_none());
+        assert!(parse_proxy_state("v2 10.221.171.82 wlp4s0 - 0 1 1 x\n").is_none());
+        assert!(parse_proxy_state("v2 10.221.171.82 wlp4s0 - 0 1 1 1080 extra\n").is_none());
     }
 
     #[test]
     fn proxy_state_serializa_exactamente_y_roundtrip() {
         let st = estado_prueba();
         let texto = serializar_proxy_state(&st);
-        assert_eq!(texto, "10.221.171.82 wlp4s0 192.168.1.1 0 1 1\n");
+        assert_eq!(texto, "v2 10.221.171.82 wlp4s0 192.168.1.1 0 1 1 1080\n");
         assert_eq!(parse_proxy_state(&texto).unwrap(), st);
 
         let mut sin_gw = st.clone();
         sin_gw.upstream_gw = String::new();
         let texto_sin_gw = serializar_proxy_state(&sin_gw);
-        assert_eq!(texto_sin_gw, "10.221.171.82 wlp4s0 - 0 1 1\n");
+        assert_eq!(texto_sin_gw, "v2 10.221.171.82 wlp4s0 - 0 1 1 1080\n");
         assert_eq!(parse_proxy_state(&texto_sin_gw).unwrap(), sin_gw);
 
         let legacy = ProxyState {
@@ -723,7 +777,7 @@ mod tests {
             ..sin_gw
         };
         let texto_legacy = serializar_proxy_state(&legacy);
-        assert_eq!(texto_legacy, "10.221.171.82 wlp4s0 - 0 1 0\n");
+        assert_eq!(texto_legacy, "v2 10.221.171.82 wlp4s0 - 0 1 0 1080\n");
         assert_eq!(parse_proxy_state(&texto_legacy).unwrap(), legacy);
     }
 
@@ -760,4 +814,27 @@ mod tests {
             .unwrap_err()
             .starts_with("IP del servidor"));
     }
+
+    #[test]
+    fn udp_soportado_solo_coincide_si_el_endpoint_actual_coincide() {
+        let mut st = ProxyState {
+            ip: "10.221.171.82".into(),
+            upstream_iface: "wlp4s0".into(),
+            upstream_gw: "192.168.1.1".into(),
+            ipv6: "0".into(),
+            route_added: "1".into(),
+            udp_supported: "1".into(),
+            proxy_port: Some(1080),
+        };
+        assert!(udp_soportado_para_endpoint(&st, "10.221.171.82", 1080));
+        assert!(!udp_soportado_para_endpoint(&st, "10.221.171.82", 2080));
+        assert!(!udp_soportado_para_endpoint(&st, "10.221.171.99", 1080));
+        st.udp_supported = "0".into();
+        assert!(!udp_soportado_para_endpoint(&st, "10.221.171.82", 1080));
+        let legacy = parse_proxy_state("10.221.171.82 wlp4s0 192.168.1.1 0 1 1\n").unwrap();
+        assert_eq!(legacy.proxy_port, None);
+        assert!(!udp_soportado_para_endpoint(&legacy, "10.221.171.82", 1080));
+    }
+
+
 }
