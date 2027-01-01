@@ -80,6 +80,15 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 - Criterio de resolución: existen pruebas que demuestran que un perfil ajeno con
   el nombre esperado no se modifica, que un perfil propio se identifica por su
   UUID/manifiesto y que la adopción legacy requiere confirmación explícita.
+- Progreso de implementación:
+  - NM-01A: modelo puro de propiedad y registro en `src/core/nm.rs` (completado).
+  - NM-01B: pendiente.
+  - NM-01C: pendiente.
+  - NM-01D: pendiente.
+  - NM-01E: pendiente.
+  - NM-01F: pendiente.
+  - NM-01G: pendiente.
+  - NM-01H: pendiente.
 
 ### DNS-01. Clasificación de errores al consultar systemd-resolved
 

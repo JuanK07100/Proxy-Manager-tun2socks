@@ -7,6 +7,7 @@ pub mod ethernet;
 pub mod firewall;
 pub mod hotspot;
 pub mod interfaces;
+pub mod nm;
 pub mod proxy;
 pub mod socks5;
 pub mod state;
