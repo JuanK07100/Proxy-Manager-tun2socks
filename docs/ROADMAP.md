@@ -194,25 +194,25 @@ Los hashes siguientes fueron verificados en el repositorio local y en
 
 ### DNS-01. Clasificación de errores al consultar systemd-resolved
 
-- Estado: PENDIENTE.
+- Estado: COMPLETADO CON PRUEBAS AUTOMATIZADAS; VALIDACIÓN REAL DE SYSTEMD PENDIENTE.
 - Prioridad: MEDIA.
-- Descripción: en `LimpiezaReal::consultar_dns()`, un resultado no
-  satisfactorio de `systemctl is-active --quiet systemd-resolved` se interpreta
-  como servicio inactivo y termina devolviendo `EstadoDns::Ausente`. Eso mezcla
-  un servicio inactivo confirmado con posibles errores de consulta.
-- Evidencia: `src/main.rs`, `LimpiezaReal::consultar_dns()` y la llamada a
-  `systemctl is-active --quiet systemd-resolved`.
-- Objetivo:
-  - distinguir servicio activo, servicio inactivo confirmado y error de
-    consulta;
-  - devolver estado indeterminado cuando no se pueda determinar la condición
-    real;
-  - no permitir que una consulta fallida se interprete como limpieza DNS
-    confirmada.
-- Criterio de resolución: existen pruebas con salida controlada de
-  `systemctl`/consulta que distinguen los tres casos y demuestran que un error
-  de consulta conserva `PIDFILE`/`STATE`, impide retirar protección y no se
-  declara `Ausente`.
+- Problema original: en `LimpiezaReal::consultar_dns()`, `systemctl is-active --quiet systemd-resolved` devolvía fallo tanto para servicio inactivo como para errores de ejecución/comunicación; cualquier código distinto de cero se interpretaba como inactivo y se convertía en `EstadoDns::Ausente`.
+- Investigación y mecanismo elegido:
+  - `systemctl show --property=LoadState,ActiveState --no-pager systemd-resolved.service` sustituye la consulta booleana en `consultar_servicio_resolved_con()`.
+  - Se exige código de salida 0 y salida UTF-8 con `LoadState` y `ActiveState` presentes, únicos y no vacíos; la salida mal formada, ausente o con códigos de salida inesperados produce `Indeterminado`.
+  - Clasificación:
+    - `LoadState=not-found` o `ActiveState=inactive` (con unidad cargada): servicio inactivo confirmado (`InactivoConfirmado`) → `EstadoDns::Ausente`.
+    - `ActiveState=active`: servicio activo → continúa la inspección con `resolvectl status`.
+    - `ActiveState=failed`, `activating`, `deactivating`, `reloading`, `refreshing`, estados desconocidos, `LoadState=error`, error de ejecución/permisos/comunicación, timeout/ausencia de `systemctl`, salida vacía/malformada o propiedades duplicadas: `Indeterminado` → `EstadoDns::Indeterminada`.
+  - Este mecanismo distingue el estado reportado por systemd de un error de consulta y evita convertir cualquier fallo en ausencia confirmada.
+- Integración conservadora:
+  - `EstadoDns::Indeterminada` se propaga como `EstadoRecurso::Indeterminado` en `limpiar_dns_con()` y acumula fallo; impide declarar limpieza total, conserva `PIDFILE`/`STATE`, no elimina el TUN si la restauración DNS necesaria no pudo verificarse y no retira el kill switch en desactivación explícita ni en recuperación residual.
+  - No se modifica la configuración DNS de otros enlaces; `resolvectl` solo se consulta/revierte sobre el TUN gestionado cuando el estado es verificable.
+- Pruebas añadidas:
+  - `systemctl_show_resolved_clasifica_estados_sin_confundir_errores_con_ausencia`: active, inactive, not-found, failed, activating, deactivating, reloading, refreshing, estado desconocido, LoadState=error, salida vacía, mal formada, propiedades faltantes/duplicadas/vacías.
+  - `systemctl_show_falso_distingue_activo_inactivo_y_error_de_consulta`: ejecutable falso para active/inactive, código de salida inesperado, ejecutable inexistente.
+  - Regresión F3-03 ejecutada: `f3_03_dns_fallo_resolvectl_y_verificacion_indeterminada_conservan_estado`, `f3_03_fallo_limpieza_impide_retirar_proteccion_y_conserva_estado`, `f3_03_fallo_retirada_proteccion_conserva_estado_y_reintento_coherente`, entre otras.
+- Limitación pendiente: no se ejecutó contra systemd/systemd-resolved real del P51; el comportamiento de `systemctl show` y `resolvectl` en el host real queda para la fase de validación en VM al final de la estabilización. Los tests simulados no sustituyen esa validación.
 
 ## 3. Limitaciones conocidas
 

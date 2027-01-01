@@ -3497,6 +3497,136 @@ fn ejecutar_resolvectl(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstadoServicioResolved {
+    Activo,
+    InactivoConfirmado,
+    Indeterminado(String),
+}
+
+fn parsear_systemctl_show_resolved(salida: &str) -> EstadoServicioResolved {
+    let mut load_state: Option<String> = None;
+    let mut active_state: Option<String> = None;
+    for line in salida.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((clave, valor)) = line.split_once('=') else {
+            return EstadoServicioResolved::Indeterminado(
+                "salida de systemctl show mal formada".to_string(),
+            );
+        };
+        let valor = valor.trim();
+        if valor.is_empty() {
+            return EstadoServicioResolved::Indeterminado(format!(
+                "propiedad {} vacia en systemctl show",
+                clave
+            ));
+        }
+        match clave {
+            "LoadState" => {
+                if load_state.replace(valor.to_string()).is_some() {
+                    return EstadoServicioResolved::Indeterminado(
+                        "LoadState duplicado en systemctl show".to_string(),
+                    );
+                }
+            }
+            "ActiveState" => {
+                if active_state.replace(valor.to_string()).is_some() {
+                    return EstadoServicioResolved::Indeterminado(
+                        "ActiveState duplicado en systemctl show".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let load = match load_state {
+        Some(v) => v,
+        None => {
+            return EstadoServicioResolved::Indeterminado(
+                "falta LoadState en systemctl show".to_string(),
+            )
+        }
+    };
+    let active = match active_state {
+        Some(v) => v,
+        None => {
+            return EstadoServicioResolved::Indeterminado(
+                "falta ActiveState en systemctl show".to_string(),
+            )
+        }
+    };
+    match load.as_str() {
+        "not-found" => return EstadoServicioResolved::InactivoConfirmado,
+        "error" => {
+            return EstadoServicioResolved::Indeterminado(
+                "systemd no pudo cargar la unidad systemd-resolved".to_string(),
+            )
+        }
+        _ => {}
+    }
+    match active.as_str() {
+        "active" => EstadoServicioResolved::Activo,
+        "inactive" => EstadoServicioResolved::InactivoConfirmado,
+        "failed" => EstadoServicioResolved::Indeterminado(
+            "systemd-resolved en estado failed".to_string(),
+        ),
+        "activating" | "deactivating" | "reloading" | "refreshing" => {
+            EstadoServicioResolved::Indeterminado(format!(
+                "systemd-resolved en estado transitorio {}",
+                active
+            ))
+        }
+        otro => EstadoServicioResolved::Indeterminado(format!(
+            "ActiveState inesperado para systemd-resolved: {}",
+            otro
+        )),
+    }
+}
+
+fn consultar_servicio_resolved_con(programa: &str) -> EstadoServicioResolved {
+    let o = match Command::new(programa)
+        .args([
+            "show",
+            "--property=LoadState,ActiveState",
+            "--no-pager",
+            "systemd-resolved.service",
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return EstadoServicioResolved::Indeterminado(format!(
+                "no se pudo ejecutar systemctl show: {}",
+                e
+            ))
+        }
+    };
+    if !o.status.success() {
+        let code = o
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "desconocido".to_string());
+        return EstadoServicioResolved::Indeterminado(format!(
+            "systemctl show fallo con codigo {}: {}",
+            code,
+            stderr_resumido(&o)
+        ));
+    }
+    let texto = match std::str::from_utf8(&o.stdout) {
+        Ok(t) => t,
+        Err(_) => {
+            return EstadoServicioResolved::Indeterminado(
+                "salida de systemctl show no es UTF-8 valida".to_string(),
+            )
+        }
+    };
+    parsear_systemctl_show_resolved(texto)
+}
+
 struct LimpiezaReal;
 
 impl LimpiezaSistema for LimpiezaReal {
@@ -3598,21 +3728,15 @@ impl LimpiezaSistema for LimpiezaReal {
                 "resolvectl no disponible; no se puede verificar el DNS del tunel".to_string(),
             );
         }
-        let resolved = match Command::new("systemctl")
-            .args(["is-active", "--quiet", "systemd-resolved"])
-            .output()
-        {
-            Ok(o) if o.status.success() => true,
-            Ok(_) => false,
-            Err(e) => {
+        match consultar_servicio_resolved_con("systemctl") {
+            EstadoServicioResolved::Activo => {}
+            EstadoServicioResolved::InactivoConfirmado => return EstadoDns::Ausente,
+            EstadoServicioResolved::Indeterminado(motivo) => {
                 return EstadoDns::Indeterminada(format!(
-                    "no se pudo comprobar systemd-resolved: {}",
-                    e
+                    "no se pudo determinar el estado de systemd-resolved: {}",
+                    motivo
                 ))
             }
-        };
-        if !resolved {
-            return EstadoDns::Ausente;
         }
         let o = match Command::new("resolvectl").args(["status", dev]).output() {
             Ok(o) => o,
@@ -13584,8 +13708,11 @@ basura=1
         let main_src = include_str!("main.rs");
         let sin_tests = main_src.split("#[cfg(test)]").next().unwrap();
         assert!(!sin_tests.contains("Command::new(\"nmcli\")"));
-        assert_eq!(sin_tests.matches("Command::new(programa)").count(), 1);
-        assert!(sin_tests.contains("fn ejecutar_nmcli_programa("));
+        let ini = sin_tests.find("fn ejecutar_nmcli_programa(").unwrap();
+        let fin = sin_tests[ini..].find("\n}\n").unwrap() + ini;
+        let bloque = &sin_tests[ini..fin];
+        assert_eq!(bloque.matches("Command::new(programa)").count(), 1);
+        assert!(!bloque.contains("Command::new(\"nmcli\")"));
         assert!(sin_tests.contains("ejecutar_nmcli_programa(\"nmcli\""));
         assert!(!sin_tests.contains("\"connection\", \"modify\", conn"));
         assert!(sin_tests.contains("\"connection\", \"modify\", \"uuid\""));
@@ -13804,6 +13931,90 @@ basura=1
             psk_presente_en_json_secrets("{\"802-11-wireless-security\": trunca"),
             EstadoPsk::Indeterminate(_)
         ));
+    }
+
+
+    #[test]
+    fn systemctl_show_resolved_clasifica_estados_sin_confundir_errores_con_ausencia() {
+        assert_eq!(
+            parsear_systemctl_show_resolved("LoadState=loaded\nActiveState=active\n"),
+            EstadoServicioResolved::Activo
+        );
+        assert_eq!(
+            parsear_systemctl_show_resolved("LoadState=loaded\nActiveState=inactive\n"),
+            EstadoServicioResolved::InactivoConfirmado
+        );
+        assert_eq!(
+            parsear_systemctl_show_resolved("LoadState=not-found\nActiveState=inactive\n"),
+            EstadoServicioResolved::InactivoConfirmado
+        );
+        for salida in [
+            "LoadState=loaded\nActiveState=failed\n",
+            "LoadState=loaded\nActiveState=activating\n",
+            "LoadState=loaded\nActiveState=deactivating\n",
+            "LoadState=loaded\nActiveState=reloading\n",
+            "LoadState=loaded\nActiveState=refreshing\n",
+            "LoadState=loaded\nActiveState=desconocido\n",
+            "LoadState=error\nActiveState=inactive\n",
+            "",
+            "basura",
+            "LoadState=loaded\n",
+            "ActiveState=active\n",
+            "LoadState=\nActiveState=active\n",
+            "LoadState=loaded\nLoadState=loaded\nActiveState=active\n",
+            "LoadState=loaded\nActiveState=active\nActiveState=active\n",
+        ] {
+            assert!(
+                matches!(
+                    parsear_systemctl_show_resolved(salida),
+                    EstadoServicioResolved::Indeterminado(_)
+                ),
+                "salida deberia ser indeterminada: {:?}",
+                salida
+            );
+        }
+    }
+
+    #[test]
+    fn systemctl_show_falso_distingue_activo_inactivo_y_error_de_consulta() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = dir_temporal_u1a2("dns01-systemctl");
+        let script = base.join("systemctl");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=active\\n'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            consultar_servicio_resolved_con(script.to_str().unwrap()),
+            EstadoServicioResolved::Activo
+        );
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\n'\nexit 3\n",
+        )
+        .unwrap();
+        // La salida valida no se interpreta si el codigo de salida es inesperado.
+        assert!(matches!(
+            consultar_servicio_resolved_con(script.to_str().unwrap()),
+            EstadoServicioResolved::Indeterminado(_)
+        ));
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\n'\nexit 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            consultar_servicio_resolved_con(script.to_str().unwrap()),
+            EstadoServicioResolved::InactivoConfirmado
+        );
+        let inexistente = base.join("no-existe-systemctl");
+        assert!(matches!(
+            consultar_servicio_resolved_con(inexistente.to_str().unwrap()),
+            EstadoServicioResolved::Indeterminado(_)
+        ));
+        let _ = fs::remove_dir_all(&base);
     }
 
 }
